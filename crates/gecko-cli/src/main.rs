@@ -826,19 +826,15 @@ fn list_fasta_files(dir: &Path, allowed_ext: &[String]) -> Result<Vec<PathBuf>> 
 }
 
 #[cfg(feature = "cuda")]
-fn choose_cuda_gpu_streams(
+fn choose_cuda_gpu_streams_from_len(
     requested: Option<usize>,
-    query_genomes: &[Genome],
+    max_q_len: u64,
     free_vram: u64,
+    total_vram: u64,
 ) -> usize {
     if let Some(n) = requested {
         return n.clamp(1, 8);
     }
-    let max_q_len = query_genomes
-        .iter()
-        .map(|g| g.seq.len as u64)
-        .max()
-        .unwrap_or(0);
     // Per-stream tile scratch is <= 64 MiB for small genomes (<4 Mb) and <= 700 MiB for large genomes.
     let est_scratch: u64 = if max_q_len < (4 << 20) {
         64 << 20
@@ -850,11 +846,327 @@ fn choose_cuda_gpu_streams(
     // Keep a generous 2.5 GiB reserve for reference index + CUDA runtime overhead.
     let reserve: u64 = 2_560 << 20;
     let avail = free_vram.saturating_sub(reserve);
+    // On <=18 GiB GPUs (e.g. T4 with 4 MiB L2), cap auto streams at 2 to prevent L2 hash thrashing
+    // and host vCPU contention; allow up to 4 on >=20 GiB GPUs (L4/A100/RTX 4090/H100).
+    let max_auto: u64 = if total_vram <= (18u64 << 30) { 2 } else { 4 };
     if avail < per_stream.saturating_mul(2) {
         1
     } else {
-        (avail / per_stream).clamp(1, 4) as usize
+        (avail / per_stream).clamp(1, max_auto) as usize
     }
+}
+
+#[cfg(feature = "cuda")]
+fn choose_cuda_gpu_streams(
+    requested: Option<usize>,
+    query_genomes: &[Genome],
+    free_vram: u64,
+    total_vram: u64,
+) -> usize {
+    let max_q_len = query_genomes
+        .iter()
+        .map(|g| g.seq.len as u64)
+        .max()
+        .unwrap_or(0);
+    choose_cuda_gpu_streams_from_len(requested, max_q_len, free_vram, total_vram)
+}
+
+#[cfg(feature = "cuda")]
+fn run_cuda_streaming_match_names(
+    args: &AllVsAllArgs,
+    query_files: &[PathBuf],
+    target_files: &[PathBuf],
+    formats: &BTreeSet<OutputFormat>,
+    config: &CompareConfig,
+    t0: Instant,
+) -> Result<()> {
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let mut q_by_name: HashMap<String, Vec<usize>> = HashMap::with_capacity(query_files.len());
+    for (qi, qp) in query_files.iter().enumerate() {
+        q_by_name
+            .entry(gecko_core::seq::file_stem_name(qp))
+            .or_default()
+            .push(qi);
+    }
+
+    let mut total_pairs = 0usize;
+    let mut skipped_prefixes: Vec<String> = Vec::new();
+    let mut needed_pairs: Vec<(usize, usize, u64)> = Vec::new();
+
+    for (ri, rp) in target_files.iter().enumerate() {
+        let r_name = gecko_core::seq::file_stem_name(rp);
+        let Some(q_indices) = q_by_name.get(&r_name) else {
+            continue;
+        };
+        let r_bytes = std::fs::metadata(rp).map(|m| m.len()).unwrap_or(0);
+        for &qi in q_indices {
+            total_pairs += 1;
+            let q_name = gecko_core::seq::file_stem_name(&query_files[qi]);
+            let prefix = format!("{q_name}-{r_name}");
+            if args.skip_existing && args.outdir.join(format!("{prefix}.frags")).exists() {
+                skipped_prefixes.push(prefix);
+            } else {
+                let q_bytes = std::fs::metadata(&query_files[qi])
+                    .map(|m| m.len())
+                    .unwrap_or(0);
+                needed_pairs.push((qi, ri, q_bytes.saturating_add(r_bytes)));
+            }
+        }
+    }
+
+    if total_pairs == 0 {
+        bail!(
+            "no matching genome names found between {} and {} under --match-names",
+            args.dir.display(),
+            args.target_dir.as_ref().unwrap().display()
+        );
+    }
+
+    let mut done = 0usize;
+    for prefix in &skipped_prefixes {
+        done += 1;
+        eprintln!("[{done}/{total_pairs}] Skipping existing {prefix}");
+    }
+
+    if needed_pairs.is_empty() {
+        eprintln!(
+            "All-vs-all complete ({total_pairs} pairs) in {:.3}s (load 0.000s, compute 0.000s) -> {}",
+            t0.elapsed().as_secs_f64(),
+            args.outdir.display()
+        );
+        return Ok(());
+    }
+
+    let t_comp = Instant::now();
+    let info = gecko_cuda::probe_cuda().map_err(|e| anyhow::anyhow!(e))?;
+    let free_vram = gecko_cuda::cuda_mem_info()
+        .map(|(free, _)| free)
+        .unwrap_or(info.vram_bytes);
+    let max_single_bytes = needed_pairs
+        .iter()
+        .map(|&(qi, ri, _)| {
+            let qb = std::fs::metadata(&query_files[qi])
+                .map(|m| m.len())
+                .unwrap_or(0);
+            let rb = std::fs::metadata(&target_files[ri])
+                .map(|m| m.len())
+                .unwrap_or(0);
+            qb.max(rb)
+        })
+        .max()
+        .unwrap_or(0);
+
+    let gpu_streams = choose_cuda_gpu_streams_from_len(
+        args.gpu_streams,
+        max_single_bytes,
+        free_vram,
+        info.vram_bytes,
+    );
+    let n_workers = if gpu_streams > 1 && needed_pairs.len() > 1 {
+        let use_min = config.use_minimizer_seeding(None);
+        let est_ref_bytes = if use_min {
+            max_single_bytes.saturating_mul(6)
+        } else {
+            max_single_bytes.saturating_mul(24)
+        };
+        let est_scratch = if max_single_bytes < (4 << 20) {
+            64u64 << 20
+        } else {
+            700u64 << 20
+        };
+        let per_pair = est_ref_bytes.saturating_add(est_scratch).max(64 << 20);
+        let vram_cap = ((free_vram.saturating_sub(1024 << 20)) / per_pair).max(1) as usize;
+        gpu_streams.min(needed_pairs.len()).min(vram_cap)
+    } else {
+        1
+    };
+    gecko_cuda::CudaScratchPool::set_max_idle(n_workers.max(4));
+
+    // Schedule: kick off the smallest `n_workers` pairs first (~50 ms FASTA load so the GPU starts
+    // immediately), then process remaining pairs largest-first for balanced multi-stream tail latency.
+    needed_pairs.sort_by_key(|&(_, _, sz)| sz);
+    let warmup_n = n_workers.min(needed_pairs.len());
+    needed_pairs[warmup_n..].sort_by_key(|&(_, _, sz)| std::cmp::Reverse(sz));
+
+    eprintln!(
+        "Backend: cuda ({}, SM {}.{}, {} stream{}, 3-stage streaming I/O + overlapped H2D + async finalize)",
+        info.name,
+        info.sm_major,
+        info.sm_minor,
+        n_workers,
+        if n_workers == 1 { "" } else { "s" },
+    );
+
+    struct LoadedPair {
+        q_idx: usize,
+        r_idx: usize,
+        qg: Genome,
+        rg: Genome,
+    }
+    struct StreamWriteJob {
+        q_idx: usize,
+        r_idx: usize,
+        qg: Genome,
+        rg: Genome,
+        raw: gecko_cuda::RawCudaResult,
+    }
+
+    let outdir = &args.outdir;
+    let done_counter = AtomicUsize::new(done);
+    let pairs_ref = &needed_pairs;
+
+    std::thread::scope(|scope| -> Result<()> {
+        // Bounded channels keep at most ~(n_workers + 3) pairs in host RAM (e.g. ~550 MiB RSS for 24 chrs).
+        let (tx_load, rx_load) =
+            std::sync::mpsc::sync_channel::<LoadedPair>((n_workers + 1).max(2));
+        let (tx_write, rx_write) =
+            std::sync::mpsc::sync_channel::<StreamWriteJob>((n_workers * 2).max(3));
+
+        // Stage 1: Background parallel FASTA pair loader.
+        let loader_handle = scope.spawn(move || -> Result<()> {
+            for &(q_idx, r_idx, _) in pairs_ref {
+                let (q_res, r_res) = rayon::join(
+                    || Genome::from_fasta_path(&query_files[q_idx]),
+                    || Genome::from_fasta_path(&target_files[r_idx]),
+                );
+                let qg = q_res?;
+                let rg = r_res?;
+                if tx_load
+                    .send(LoadedPair {
+                        q_idx,
+                        r_idx,
+                        qg,
+                        rg,
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+            }
+            Ok(())
+        });
+
+        // Stage 3: Background CPU finalizer (coordinate map + parallel dedup) & output writer.
+        let writer_handle = scope.spawn(move || -> Result<()> {
+            while let Ok(job) = rx_write.recv() {
+                let res = job.raw.finalize(&job.qg, &job.rg, config);
+                let prefix = format!("{}-{}", job.qg.name, job.rg.name);
+                let q_fname = query_files[job.q_idx]
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("");
+                let r_fname = target_files[job.r_idx]
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("");
+                let meta = res.metadata(q_fname, r_fname, &job.qg, &job.rg, config);
+                write_outputs(
+                    outdir,
+                    &prefix,
+                    formats,
+                    &job.qg,
+                    &job.rg,
+                    &meta,
+                    &res.fragments,
+                    Some(&res.coverage),
+                )?;
+                let completed = done_counter.fetch_add(1, Ordering::Relaxed) + 1;
+                eprintln!(
+                    "[{completed}/{total_pairs}] {prefix}: {} fragments",
+                    res.fragments.len()
+                );
+            }
+            Ok(())
+        });
+
+        // Stage 2: GPU worker(s) overlapping async seqX H2D upload with ref index build.
+        let rx_load_shared = Mutex::new(rx_load);
+        let gpu_result: Result<()> = std::thread::scope(|gpu_scope| {
+            let mut handles = Vec::with_capacity(n_workers);
+            for _ in 0..n_workers {
+                let rx_ref = &rx_load_shared;
+                let tx_w = tx_write.clone();
+                handles.push(gpu_scope.spawn(move || -> Result<()> {
+                    loop {
+                        let pair = {
+                            let guard = rx_ref.lock().unwrap_or_else(|e| e.into_inner());
+                            guard.recv()
+                        };
+                        let Ok(LoadedPair {
+                            q_idx,
+                            r_idx,
+                            qg,
+                            rg,
+                        }) = pair
+                        else {
+                            break;
+                        };
+                        let mut uq =
+                            gecko_cuda::CudaUploadedQuery::upload_async(&qg, config.soft_mask);
+                        let (mut cuda_ref, _info) =
+                            gecko_cuda::CudaPreparedRef::build(&rg, config)?;
+                        let raw = if let Some(ref mut u) = uq {
+                            cuda_ref.query_uploaded_raw(u, &qg, config)?
+                        } else {
+                            cuda_ref.query_raw(&qg, config)?
+                        };
+                        drop(uq);
+                        drop(cuda_ref);
+                        tx_w.send(StreamWriteJob {
+                            q_idx,
+                            r_idx,
+                            qg,
+                            rg,
+                            raw,
+                        })
+                        .map_err(|_| anyhow::anyhow!("output writer thread terminated early"))?;
+                    }
+                    Ok(())
+                }));
+            }
+            let mut first_err: Option<anyhow::Error> = None;
+            for h in handles {
+                match h.join() {
+                    Ok(Ok(())) => {}
+                    Ok(Err(e)) if first_err.is_none() => first_err = Some(e),
+                    Ok(Err(_)) => {}
+                    Err(_) if first_err.is_none() => {
+                        first_err = Some(anyhow::anyhow!("CUDA worker thread panicked"))
+                    }
+                    Err(_) => {}
+                }
+            }
+            if let Some(e) = first_err {
+                Err(e)
+            } else {
+                Ok(())
+            }
+        });
+
+        drop(rx_load_shared);
+        drop(tx_write);
+        let loader_res = loader_handle
+            .join()
+            .map_err(|_| anyhow::anyhow!("FASTA loader thread panicked"))?;
+        let writer_res = writer_handle
+            .join()
+            .map_err(|_| anyhow::anyhow!("output writer thread panicked"))?;
+        loader_res?;
+        gpu_result?;
+        writer_res?;
+        Ok(())
+    })?;
+
+    eprintln!(
+        "All-vs-all complete ({total_pairs} pairs) in {:.3}s (load 0.000s, compute {:.3}s) -> {}",
+        t0.elapsed().as_secs_f64(),
+        t_comp.elapsed().as_secs_f64(),
+        args.outdir.display()
+    );
+    Ok(())
 }
 
 fn cmd_all_vs_all(args: AllVsAllArgs) -> Result<()> {
@@ -916,6 +1228,16 @@ fn cmd_all_vs_all(args: AllVsAllArgs) -> Result<()> {
     config.validate()?;
 
     let selected = backend::resolve_backend(args.backend, args.allow_software_gpu, &config, None)?;
+
+    // Fast 3-stage streaming path for CUDA `--target-dir --match-names`: hides multi-GB FASTA
+    // loading and CPU finalization behind GPU execution while capping host RAM to a few pairs.
+    #[cfg(feature = "cuda")]
+    if selected == SelectedBackend::Cuda
+        && args.match_names
+        && let Some(ref tfiles) = target_files_opt
+    {
+        return run_cuda_streaming_match_names(&args, &query_files, tfiles, &formats, &config, t0);
+    }
 
     // Load all 2-bit packed genomes once in parallel (0.25 B/bp -> ~550 MiB for 10 mammalian chr1s).
     let t_load = Instant::now();
@@ -1061,12 +1383,16 @@ fn cmd_all_vs_all(args: AllVsAllArgs) -> Result<()> {
                     let free_vram = gecko_cuda::cuda_mem_info()
                         .map(|(free, _)| free)
                         .unwrap_or(info.vram_bytes);
-                    let gpu_streams =
-                        choose_cuda_gpu_streams(args.gpu_streams, &query_genomes, free_vram);
+                    let gpu_streams = choose_cuda_gpu_streams(
+                        args.gpu_streams,
+                        &query_genomes,
+                        free_vram,
+                        info.vram_bytes,
+                    );
                     gecko_cuda::CudaScratchPool::set_max_idle(gpu_streams.max(4));
 
                     eprintln!(
-                        "Backend: cuda ({}, SM {}.{}, {} stream{}, VRAM-resident reuse + async I/O; loaded {} genomes in {:.2}s)",
+                        "Backend: cuda ({}, SM {}.{}, {} stream{}, VRAM-resident reuse + async finalize/I/O; loaded {} genomes in {:.2}s)",
                         info.name,
                         info.sm_major,
                         info.sm_minor,
@@ -1078,7 +1404,7 @@ fn cmd_all_vs_all(args: AllVsAllArgs) -> Result<()> {
 
                     // Partition active groups into:
                     //  - multi-query refs (build ref index once, fan out concurrent query streams)
-                    //  - single-query refs (e.g. --match-names per-chromosome; run independent pairs concurrently)
+                    //  - single-query refs (run independent pairs concurrently)
                     let mut multi_query_groups: Vec<&RefGroup> = Vec::new();
                     let mut single_query_pairs: Vec<(usize, usize)> = Vec::new();
                     for g in active_groups {
@@ -1100,7 +1426,7 @@ fn cmd_all_vs_all(args: AllVsAllArgs) -> Result<()> {
                     struct WriteJob {
                         q_idx: usize,
                         r_idx: usize,
-                        res: gecko_core::pipeline::CompareResult,
+                        raw: gecko_cuda::RawCudaResult,
                     }
 
                     let outdir = &args.outdir;
@@ -1119,6 +1445,7 @@ fn cmd_all_vs_all(args: AllVsAllArgs) -> Result<()> {
                             while let Ok(job) = rx.recv() {
                                 let qg = &q_genomes_ref[job.q_idx];
                                 let rg = &r_genomes_ref[job.r_idx];
+                                let res = job.raw.finalize(qg, rg, config_ref);
                                 let prefix = format!("{}-{}", qg.name, rg.name);
                                 let q_fname = q_files_ref[job.q_idx]
                                     .file_name()
@@ -1128,7 +1455,7 @@ fn cmd_all_vs_all(args: AllVsAllArgs) -> Result<()> {
                                     .file_name()
                                     .and_then(|s| s.to_str())
                                     .unwrap_or("");
-                                let meta = job.res.metadata(q_fname, r_fname, qg, rg, config_ref);
+                                let meta = res.metadata(q_fname, r_fname, qg, rg, config_ref);
                                 write_outputs(
                                     outdir,
                                     &prefix,
@@ -1136,13 +1463,13 @@ fn cmd_all_vs_all(args: AllVsAllArgs) -> Result<()> {
                                     qg,
                                     rg,
                                     &meta,
-                                    &job.res.fragments,
-                                    Some(&job.res.coverage),
+                                    &res.fragments,
+                                    Some(&res.coverage),
                                 )?;
                                 let completed = done_counter.fetch_add(1, Ordering::Relaxed) + 1;
                                 eprintln!(
                                     "[{completed}/{total_pairs}] {prefix}: {} fragments",
-                                    job.res.fragments.len()
+                                    res.fragments.len()
                                 );
                             }
                             Ok(())
@@ -1188,10 +1515,34 @@ fn cmd_all_vs_all(args: AllVsAllArgs) -> Result<()> {
                                 }
 
                                 if n_workers == 1 {
-                                    for &q_idx in &g.needed_queries {
-                                        let res =
-                                            cuda_ref.query(&q_genomes_ref[q_idx], config_ref)?;
-                                        tx.send(WriteJob { q_idx, r_idx, res }).map_err(|_| {
+                                    // Double-buffered async H2D prefetch: upload query[k+1] on a
+                                    // non-blocking stream while GPU queries & extends query[k].
+                                    let queries_slice = g.needed_queries.as_slice();
+                                    let mut cur_uq = queries_slice.first().and_then(|&qi| {
+                                        gecko_cuda::CudaUploadedQuery::upload_async(
+                                            &q_genomes_ref[qi],
+                                            config_ref.soft_mask,
+                                        )
+                                    });
+                                    for (pos, &q_idx) in queries_slice.iter().enumerate() {
+                                        let next_uq = queries_slice.get(pos + 1).and_then(|&nqi| {
+                                            gecko_cuda::CudaUploadedQuery::upload_async(
+                                                &q_genomes_ref[nqi],
+                                                config_ref.soft_mask,
+                                            )
+                                        });
+                                        let raw = if let Some(ref mut uq) = cur_uq {
+                                            cuda_ref.query_uploaded_raw(
+                                                uq,
+                                                &q_genomes_ref[q_idx],
+                                                config_ref,
+                                            )?
+                                        } else {
+                                            cuda_ref.query_raw(&q_genomes_ref[q_idx], config_ref)?
+                                        };
+                                        drop(cur_uq);
+                                        cur_uq = next_uq;
+                                        tx.send(WriteJob { q_idx, r_idx, raw }).map_err(|_| {
                                             anyhow::anyhow!("output writer thread terminated early")
                                         })?;
                                     }
@@ -1213,12 +1564,12 @@ fn cmd_all_vs_all(args: AllVsAllArgs) -> Result<()> {
                                                         break;
                                                     }
                                                     let q_idx = queries_slice[pos];
-                                                    let res = cuda_ref_shared.query_with_ctx(
+                                                    let raw = cuda_ref_shared.query_with_ctx_raw(
                                                         &mut ctx,
                                                         &q_genomes_ref[q_idx],
                                                         config_ref,
                                                     )?;
-                                                    tx_w.send(WriteJob { q_idx, r_idx, res })
+                                                    tx_w.send(WriteJob { q_idx, r_idx, raw })
                                                         .map_err(|_| {
                                                             anyhow::anyhow!(
                                                                 "output writer thread terminated early"
@@ -1254,9 +1605,8 @@ fn cmd_all_vs_all(args: AllVsAllArgs) -> Result<()> {
                                 }
                             }
 
-                            // 2. Single-query reference pairs (e.g. per-chromosome `--target-dir --match-names`):
-                            //    run multiple independent `(query, ref)` comparisons concurrently on isolated
-                            //    non-blocking CUDA streams when VRAM comfortably fits multiple references.
+                            // 2. Single-query reference pairs: overlap async query H2D upload with
+                            //    ref index build, running multiple pairs concurrently when VRAM allows.
                             if !single_query_pairs.is_empty() {
                                 let n_workers = if gpu_streams > 1 && single_query_pairs.len() > 1 {
                                     let max_ref_len = single_query_pairs
@@ -1295,12 +1645,27 @@ fn cmd_all_vs_all(args: AllVsAllArgs) -> Result<()> {
 
                                 if n_workers == 1 {
                                     for &(q_idx, r_idx) in &single_query_pairs {
-                                        let (res, _info) = gecko_cuda::compare_cuda(
+                                        let mut uq = gecko_cuda::CudaUploadedQuery::upload_async(
                                             &q_genomes_ref[q_idx],
-                                            &r_genomes_ref[r_idx],
-                                            config_ref,
-                                        )?;
-                                        tx.send(WriteJob { q_idx, r_idx, res }).map_err(|_| {
+                                            config_ref.soft_mask,
+                                        );
+                                        let (mut cuda_ref, _info) =
+                                            gecko_cuda::CudaPreparedRef::build(
+                                                &r_genomes_ref[r_idx],
+                                                config_ref,
+                                            )?;
+                                        let raw = if let Some(ref mut u) = uq {
+                                            cuda_ref.query_uploaded_raw(
+                                                u,
+                                                &q_genomes_ref[q_idx],
+                                                config_ref,
+                                            )?
+                                        } else {
+                                            cuda_ref.query_raw(&q_genomes_ref[q_idx], config_ref)?
+                                        };
+                                        drop(uq);
+                                        drop(cuda_ref);
+                                        tx.send(WriteJob { q_idx, r_idx, raw }).map_err(|_| {
                                             anyhow::anyhow!("output writer thread terminated early")
                                         })?;
                                     }
@@ -1320,12 +1685,13 @@ fn cmd_all_vs_all(args: AllVsAllArgs) -> Result<()> {
                                                         break;
                                                     }
                                                     let (q_idx, r_idx) = pairs_slice[pos];
-                                                    let (res, _info) = gecko_cuda::compare_cuda(
-                                                        &q_genomes_ref[q_idx],
-                                                        &r_genomes_ref[r_idx],
-                                                        config_ref,
-                                                    )?;
-                                                    tx_w.send(WriteJob { q_idx, r_idx, res })
+                                                    let (raw, _info) =
+                                                        gecko_cuda::compare_cuda_raw(
+                                                            &q_genomes_ref[q_idx],
+                                                            &r_genomes_ref[r_idx],
+                                                            config_ref,
+                                                        )?;
+                                                    tx_w.send(WriteJob { q_idx, r_idx, raw })
                                                         .map_err(|_| {
                                                             anyhow::anyhow!(
                                                                 "output writer thread terminated early"

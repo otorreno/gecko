@@ -1098,6 +1098,92 @@ struct CudaEventScope {
     }
 };
 
+/* Stream-ordered CUDA memory pool helpers (CUDA 11.2+): eliminates global driver-lock
+ * synchronization stalls from cudaMalloc/cudaFree during concurrent multi-stream and
+ * per-tile transient allocations while keeping up to 1 GiB warm for sub-microsecond reuse. */
+static inline bool gecko_cuda_mempool_supported() {
+    static int cached = -1;
+    if (cached < 0) {
+        int dev = 0, sup = 0;
+        if (cudaGetDevice(&dev) == cudaSuccess &&
+            cudaDeviceGetAttribute(&sup, cudaDevAttrMemoryPoolsSupported, dev) == cudaSuccess &&
+            sup != 0) {
+            cudaMemPool_t pool = nullptr;
+            if (cudaDeviceGetDefaultMemPool(&pool, dev) == cudaSuccess && pool) {
+                uint64_t threshold = 1ULL << 30; /* 1 GiB warm pool */
+                (void)cudaMemPoolSetAttribute(pool, cudaMemPoolAttrReleaseThreshold, &threshold);
+            }
+            cached = 1;
+        } else {
+            (void)cudaGetLastError();
+            cached = 0;
+        }
+    }
+    return cached == 1;
+}
+
+static inline void gecko_cuda_trim_mempool(size_t min_bytes_to_keep = 0) {
+    if (!gecko_cuda_mempool_supported()) return;
+    int dev = 0;
+    cudaMemPool_t pool = nullptr;
+    if (cudaGetDevice(&dev) == cudaSuccess &&
+        cudaDeviceGetDefaultMemPool(&pool, dev) == cudaSuccess && pool) {
+        (void)cudaMemPoolTrimTo(pool, min_bytes_to_keep);
+    }
+}
+
+static inline bool gecko_cuda_vram_info(size_t &out_avail, size_t &out_total) {
+    size_t free_b = 0, total_b = 0;
+    if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess) {
+        (void)cudaGetLastError();
+        return false;
+    }
+    uint64_t avail = (uint64_t)free_b;
+    if (gecko_cuda_mempool_supported()) {
+        int dev = 0;
+        cudaMemPool_t pool = nullptr;
+        if (cudaGetDevice(&dev) == cudaSuccess &&
+            cudaDeviceGetDefaultMemPool(&pool, dev) == cudaSuccess && pool) {
+            uint64_t reserved = 0, used = 0;
+            if (cudaMemPoolGetAttribute(pool, cudaMemPoolAttrReservedMemCurrent, &reserved) == cudaSuccess &&
+                cudaMemPoolGetAttribute(pool, cudaMemPoolAttrUsedMemCurrent, &used) == cudaSuccess &&
+                reserved > used) {
+                avail += (reserved - used);
+            }
+        }
+    }
+    out_avail = (size_t)avail;
+    out_total = total_b;
+    return true;
+}
+
+template <typename T>
+static inline cudaError_t gecko_cuda_malloc_async(T **ptr, size_t bytes, cudaStream_t stream) {
+    if (gecko_cuda_mempool_supported()) {
+        return cudaMallocAsync(reinterpret_cast<void **>(ptr), bytes, stream);
+    }
+    return cudaMalloc(reinterpret_cast<void **>(ptr), bytes);
+}
+
+static inline cudaError_t gecko_cuda_free_async(void *ptr, cudaStream_t stream) {
+    if (!ptr) return cudaSuccess;
+    if (gecko_cuda_mempool_supported()) {
+        return cudaFreeAsync(ptr, stream);
+    }
+    return cudaFree(ptr);
+}
+
+template <typename T>
+static inline cudaError_t gecko_cuda_malloc_persistent(T **ptr, size_t bytes) {
+    cudaError_t err = cudaMalloc(reinterpret_cast<void **>(ptr), bytes);
+    if (err != cudaSuccess && gecko_cuda_mempool_supported()) {
+        (void)cudaGetLastError();
+        gecko_cuda_trim_mempool(0);
+        err = cudaMalloc(reinterpret_cast<void **>(ptr), bytes);
+    }
+    return err;
+}
+
 static inline void gpu_ensure_cub_temp(void *&d_temp, size_t &cap, size_t needed) {
     if (needed <= cap) return;
     if (d_temp) {
@@ -1107,7 +1193,11 @@ static inline void gpu_ensure_cub_temp(void *&d_temp, size_t &cap, size_t needed
     }
     size_t align = (needed < (1ULL << 20)) ? (64ULL << 10) : (4ULL << 20);
     size_t alloc_bytes = (needed + align - 1ULL) & ~(align - 1ULL);
-    CUDA_CHECK_VOID(cudaMalloc(&d_temp, alloc_bytes));
+    if (cudaMalloc(&d_temp, alloc_bytes) != cudaSuccess) {
+        (void)cudaGetLastError();
+        gecko_cuda_trim_mempool(0);
+        CUDA_CHECK_VOID(cudaMalloc(&d_temp, alloc_bytes));
+    }
     cap = alloc_bytes;
 }
 

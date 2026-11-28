@@ -233,7 +233,9 @@ static int download_d2h_staged(
 }
 
 /* W3-F12a + W3-F12b: Stream-ordered PackedSeq upload + GPU fill_runs_bitmap materialization.
- * Uses ONLY cudaMemcpyAsync + cudaMemsetAsync + stream-ordered fill_runs_bitmap_kernel. */
+ * Uses ONLY cudaMemcpyAsync + cudaMemsetAsync + stream-ordered fill_runs_bitmap_kernel.
+ * When use_async_pool is true, allocates all device buffers via stream-ordered cudaMallocAsync
+ * (eliminating global driver-lock stalls across concurrent GPU streams). */
 static int upload_packed_seq_stream(
     const GeckoPackedSeqHost *src,
     GpuSeqBuf &dst,
@@ -242,16 +244,24 @@ static int upload_packed_seq_stream(
     bool wait_host_done,
     cudaEvent_t bm_ev_start = nullptr,
     cudaEvent_t bm_ev_stop = nullptr,
-    bool *bm_recorded = nullptr
+    bool *bm_recorded = nullptr,
+    bool use_async_pool = false
 ) {
     memset(&dst, 0, sizeof(dst));
     dst.len = src->len;
     dst.n_seps = src->n_seps;
     dst.n_iupac = src->n_iupac;
 
+    auto alloc_dev = [&](auto **ptr, size_t bytes) -> cudaError_t {
+        if (use_async_pool) {
+            return gecko_cuda_malloc_async(ptr, bytes, stream);
+        }
+        return gecko_cuda_malloc_persistent(ptr, bytes);
+    };
+
     size_t bits_words = (size_t)((src->len + 31ULL) / 32ULL) + 2;
     size_t copy_words = (src->bits_words < bits_words) ? (size_t)src->bits_words : bits_words;
-    CUDA_CHECK(cudaMalloc(&dst.d_bits, bits_words * sizeof(uint64_t)));
+    CUDA_CHECK(alloc_dev(&dst.d_bits, bits_words * sizeof(uint64_t)));
     if (copy_words > 0 && src->bits) {
         if (upload_h2d_staged_stream(dst.d_bits, src->bits, copy_words * sizeof(uint64_t), stager, stream) != 0) {
             return -1;
@@ -267,7 +277,7 @@ static int upload_packed_seq_stream(
     size_t bm_words  = (size_t)((src->len + 31ULL) / 32ULL) + 2;
 
     if (has_special) {
-        CUDA_CHECK(cudaMalloc(&dst.d_special_runs, (size_t)src->n_special_runs * sizeof(GeckoRun)));
+        CUDA_CHECK(alloc_dev(&dst.d_special_runs, (size_t)src->n_special_runs * sizeof(GeckoRun)));
         if (upload_h2d_staged_stream(
                 dst.d_special_runs, src->special_runs,
                 (size_t)src->n_special_runs * sizeof(GeckoRun), stager, stream) != 0) {
@@ -275,7 +285,7 @@ static int upload_packed_seq_stream(
         }
     }
     if (has_soft) {
-        CUDA_CHECK(cudaMalloc(&dst.d_soft_runs, (size_t)src->n_soft_runs * sizeof(GeckoRun)));
+        CUDA_CHECK(alloc_dev(&dst.d_soft_runs, (size_t)src->n_soft_runs * sizeof(GeckoRun)));
         if (upload_h2d_staged_stream(
                 dst.d_soft_runs, src->soft_runs,
                 (size_t)src->n_soft_runs * sizeof(GeckoRun), stager, stream) != 0) {
@@ -287,7 +297,7 @@ static int upload_packed_seq_stream(
         if (bm_ev_start) (void)cudaEventRecord(bm_ev_start, stream);
         if (has_special && !has_soft) {
             /* Case (true, false): d_invalid_bm aliases d_special_bm */
-            CUDA_CHECK(cudaMalloc(&dst.d_special_bm, bm_words * sizeof(uint32_t)));
+            CUDA_CHECK(alloc_dev(&dst.d_special_bm, bm_words * sizeof(uint32_t)));
             CUDA_CHECK(cudaMemsetAsync(dst.d_special_bm, 0, bm_words * sizeof(uint32_t), stream));
             if (gpu_fill_runs_bitmap(dst.d_special_runs, src->n_special_runs, src->len, dst.d_special_bm, stream) != 0) {
                 return -1;
@@ -296,7 +306,7 @@ static int upload_packed_seq_stream(
             dst.owns_invalid_bm = false;
         } else if (!has_special && has_soft) {
             /* Case (false, true): d_special_bm = nullptr; d_invalid_bm from soft_runs */
-            CUDA_CHECK(cudaMalloc(&dst.d_invalid_bm, bm_words * sizeof(uint32_t)));
+            CUDA_CHECK(alloc_dev(&dst.d_invalid_bm, bm_words * sizeof(uint32_t)));
             dst.owns_invalid_bm = true;
             CUDA_CHECK(cudaMemsetAsync(dst.d_invalid_bm, 0, bm_words * sizeof(uint32_t), stream));
             if (gpu_fill_runs_bitmap(dst.d_soft_runs, src->n_soft_runs, src->len, dst.d_invalid_bm, stream) != 0) {
@@ -304,13 +314,13 @@ static int upload_packed_seq_stream(
             }
         } else {
             /* Case (true, true): separate d_special_bm and d_invalid_bm = special | soft */
-            CUDA_CHECK(cudaMalloc(&dst.d_special_bm, bm_words * sizeof(uint32_t)));
+            CUDA_CHECK(alloc_dev(&dst.d_special_bm, bm_words * sizeof(uint32_t)));
             CUDA_CHECK(cudaMemsetAsync(dst.d_special_bm, 0, bm_words * sizeof(uint32_t), stream));
             if (gpu_fill_runs_bitmap(dst.d_special_runs, src->n_special_runs, src->len, dst.d_special_bm, stream) != 0) {
                 return -1;
             }
 
-            CUDA_CHECK(cudaMalloc(&dst.d_invalid_bm, bm_words * sizeof(uint32_t)));
+            CUDA_CHECK(alloc_dev(&dst.d_invalid_bm, bm_words * sizeof(uint32_t)));
             dst.owns_invalid_bm = true;
             CUDA_CHECK(cudaMemsetAsync(dst.d_invalid_bm, 0, bm_words * sizeof(uint32_t), stream));
             if (gpu_fill_runs_bitmap(dst.d_special_runs, src->n_special_runs, src->len, dst.d_invalid_bm, stream) != 0) {
@@ -327,7 +337,7 @@ static int upload_packed_seq_stream(
     }
 
     if (src->n_seps > 0 && src->sep_pos) {
-        CUDA_CHECK(cudaMalloc(&dst.d_sep_pos, (size_t)src->n_seps * sizeof(uint64_t)));
+        CUDA_CHECK(alloc_dev(&dst.d_sep_pos, (size_t)src->n_seps * sizeof(uint64_t)));
         if (upload_h2d_staged_stream(
                 dst.d_sep_pos, src->sep_pos,
                 (size_t)src->n_seps * sizeof(uint64_t), stager, stream) != 0) {
@@ -335,8 +345,8 @@ static int upload_packed_seq_stream(
         }
     }
     if (src->n_iupac > 0 && src->iupac_pos && src->iupac_byte) {
-        CUDA_CHECK(cudaMalloc(&dst.d_iupac_pos, (size_t)src->n_iupac * sizeof(uint64_t)));
-        CUDA_CHECK(cudaMalloc(&dst.d_iupac_byte, (size_t)src->n_iupac * sizeof(uint8_t)));
+        CUDA_CHECK(alloc_dev(&dst.d_iupac_pos, (size_t)src->n_iupac * sizeof(uint64_t)));
+        CUDA_CHECK(alloc_dev(&dst.d_iupac_byte, (size_t)src->n_iupac * sizeof(uint8_t)));
         if (upload_h2d_staged_stream(
                 dst.d_iupac_pos, src->iupac_pos,
                 (size_t)src->n_iupac * sizeof(uint64_t), stager, stream) != 0) {
@@ -367,6 +377,18 @@ static void free_gpu_seq(GpuSeqBuf &s) {
     memset(&s, 0, sizeof(s));
 }
 
+static void free_gpu_seq_async(GpuSeqBuf &s, cudaStream_t stream) {
+    if (s.d_bits) (void)gecko_cuda_free_async(s.d_bits, stream);
+    if (s.d_special_bm) (void)gecko_cuda_free_async(s.d_special_bm, stream);
+    if (s.owns_invalid_bm && s.d_invalid_bm) (void)gecko_cuda_free_async(s.d_invalid_bm, stream);
+    if (s.d_special_runs) (void)gecko_cuda_free_async(s.d_special_runs, stream);
+    if (s.d_soft_runs) (void)gecko_cuda_free_async(s.d_soft_runs, stream);
+    if (s.d_sep_pos) (void)gecko_cuda_free_async(s.d_sep_pos, stream);
+    if (s.d_iupac_pos) (void)gecko_cuda_free_async(s.d_iupac_pos, stream);
+    if (s.d_iupac_byte) (void)gecko_cuda_free_async(s.d_iupac_byte, stream);
+    memset(&s, 0, sizeof(s));
+}
+
 /* F15 + W3-F11b: Dynamic small-genome scratch sizing (19 MiB for 4 kb TYLCV, <= 608 MiB max:
  * d_hits 256 + d_hits_sorted 256 + d_out_frags 96; d_hit_flags & d_filt_count eliminated!) */
 static int ensure_scratch(GeckoCudaScratch &sc, uint64_t lenX) {
@@ -394,13 +416,13 @@ static int ensure_scratch(GeckoCudaScratch &sc, uint64_t lenX) {
     sc.frags_cap = 0U;
     sc.allocated = false;
 
-    CUDA_CHECK(cudaMalloc(&sc.d_hits, (size_t)want_hits * sizeof(uint64_t)));
-    CUDA_CHECK(cudaMalloc(&sc.d_hits_sorted, (size_t)want_hits * sizeof(uint64_t)));
-    CUDA_CHECK(cudaMalloc(&sc.d_out_frags, (size_t)want_frags * sizeof(GpuFrag)));
-    if (!sc.d_hit_count)  CUDA_CHECK(cudaMalloc(&sc.d_hit_count, sizeof(uint32_t)));
-    if (!sc.d_long_count) CUDA_CHECK(cudaMalloc(&sc.d_long_count, sizeof(uint32_t)));
-    if (!sc.d_frag_count) CUDA_CHECK(cudaMalloc(&sc.d_frag_count, sizeof(uint32_t)));
-    if (!sc.d_stats_buf)  CUDA_CHECK(cudaMalloc(&sc.d_stats_buf, 2 * sizeof(uint32_t)));
+    CUDA_CHECK(gecko_cuda_malloc_persistent(&sc.d_hits, (size_t)want_hits * sizeof(uint64_t)));
+    CUDA_CHECK(gecko_cuda_malloc_persistent(&sc.d_hits_sorted, (size_t)want_hits * sizeof(uint64_t)));
+    CUDA_CHECK(gecko_cuda_malloc_persistent(&sc.d_out_frags, (size_t)want_frags * sizeof(GpuFrag)));
+    if (!sc.d_hit_count)  CUDA_CHECK(gecko_cuda_malloc_persistent(&sc.d_hit_count, sizeof(uint32_t)));
+    if (!sc.d_long_count) CUDA_CHECK(gecko_cuda_malloc_persistent(&sc.d_long_count, sizeof(uint32_t)));
+    if (!sc.d_frag_count) CUDA_CHECK(gecko_cuda_malloc_persistent(&sc.d_frag_count, sizeof(uint32_t)));
+    if (!sc.d_stats_buf)  CUDA_CHECK(gecko_cuda_malloc_persistent(&sc.d_stats_buf, 2 * sizeof(uint32_t)));
     sc.hits_cap = want_hits;
     sc.frags_cap = want_frags;
     sc.allocated = true;
@@ -528,7 +550,7 @@ static uint32_t choose_cuda_slab_count(
 
     if (max_kmers_per_slab == 0ULL) {
         size_t free_vram = 0, total_vram = 0;
-        if (cudaMemGetInfo(&free_vram, &total_vram) == cudaSuccess) {
+        if (gecko_cuda_vram_info(free_vram, total_vram)) {
             /* Reserve VRAM for query sequence, aliased tile scratch (<= 640 MiB max:
              * d_hits 256 + d_hits_sorted 256 + d_out_frags 128), CUB temp, and bitmaps,
              * avoiding double-counting already-owned pooled scratch bytes. */
@@ -587,8 +609,7 @@ extern "C" int gecko_cuda_mem_info(uint64_t *free_bytes, uint64_t *total_bytes) 
         return -1;
     }
     size_t f = 0, t = 0;
-    if (cudaMemGetInfo(&f, &t) != cudaSuccess) {
-        (void)cudaGetLastError();
+    if (!gecko_cuda_vram_info(f, t)) {
         return -1;
     }
     if (free_bytes) *free_bytes = (uint64_t)f;
@@ -617,9 +638,11 @@ extern "C" int gecko_cuda_warmup(void) {
 static void destroy_uploaded_query(GeckoCudaUploadedQuery *uq) {
     if (!uq) return;
     if (uq->stream) {
+        free_gpu_seq_async(uq->seqX, uq->stream);
         (void)cudaStreamSynchronize(uq->stream);
+    } else {
+        free_gpu_seq(uq->seqX);
     }
-    free_gpu_seq(uq->seqX);
     uq->stager.destroy();
     if (uq->ready_ev)      { cudaEventDestroy(uq->ready_ev);      uq->ready_ev = nullptr; }
     if (uq->prof_start)    { cudaEventDestroy(uq->prof_start);    uq->prof_start = nullptr; }
@@ -668,7 +691,8 @@ extern "C" GeckoCudaUploadedQuery *gecko_cuda_upload_query_async(
     if (upload_packed_seq_stream(
             query_seq, uq->seqX, &uq->stager, uq->stream,
             /*wait_host_done=*/false,
-            uq->prof_bm_start, uq->prof_bm_stop, &uq->prof_bm_recorded) != 0) {
+            uq->prof_bm_start, uq->prof_bm_stop, &uq->prof_bm_recorded,
+            /*use_async_pool=*/true) != 0) {
         (void)cudaGetLastError();
         destroy_uploaded_query(uq);
         return nullptr;
@@ -730,7 +754,7 @@ extern "C" GeckoCudaRefHandle *gecko_cuda_prepare_ref(
     /* Evict any OTHER idle pool entries if free VRAM is below 2 GiB */
     if (get_scratch_pool().idle_count() > 0) {
         size_t free_vram = 0, total_vram = 0;
-        if (cudaMemGetInfo(&free_vram, &total_vram) == cudaSuccess && free_vram < (2ULL << 30)) {
+        if (gecko_cuda_vram_info(free_vram, total_vram) && free_vram < (2ULL << 30)) {
             get_scratch_pool().release_all();
         }
     }
@@ -795,12 +819,12 @@ extern "C" GeckoCudaRefHandle *gecko_cuda_prepare_ref(
         h->seqY_rc.n_iupac = ref_seq->n_iupac;
 
         size_t bits_words = (size_t)((ref_seq->len + 31ULL) / 32ULL) + 2;
-        CUDA_CHECK_VOID(cudaMalloc(&h->seqY_rc.d_bits, bits_words * sizeof(uint64_t)));
+        CUDA_CHECK_VOID(gecko_cuda_malloc_persistent(&h->seqY_rc.d_bits, bits_words * sizeof(uint64_t)));
         CUDA_CHECK_VOID(cudaMemsetAsync(h->seqY_rc.d_bits + (bits_words - 2), 0, 2 * sizeof(uint64_t), h->stream));
 
         if (h->seqY.d_special_bm) {
             size_t bm_words = (size_t)((ref_seq->len + 31ULL) / 32ULL) + 2;
-            CUDA_CHECK_VOID(cudaMalloc(&h->seqY_rc.d_special_bm, bm_words * sizeof(uint32_t)));
+            CUDA_CHECK_VOID(gecko_cuda_malloc_persistent(&h->seqY_rc.d_special_bm, bm_words * sizeof(uint32_t)));
             CUDA_CHECK_VOID(cudaMemsetAsync(h->seqY_rc.d_special_bm + (bm_words - 2), 0, 2 * sizeof(uint32_t), h->stream));
         }
 
@@ -818,7 +842,7 @@ extern "C" GeckoCudaRefHandle *gecko_cuda_prepare_ref(
             for (uint32_t k = 0; k < ref_seq->n_seps; k++) {
                 rev_seps[k] = ref_seq->len - 1ULL - ref_seq->sep_pos[ref_seq->n_seps - 1U - k];
             }
-            CUDA_CHECK_VOID(cudaMalloc(&h->seqY_rc.d_sep_pos, (size_t)ref_seq->n_seps * sizeof(uint64_t)));
+            CUDA_CHECK_VOID(gecko_cuda_malloc_persistent(&h->seqY_rc.d_sep_pos, (size_t)ref_seq->n_seps * sizeof(uint64_t)));
             (void)upload_h2d_staged_stream(
                 h->seqY_rc.d_sep_pos, rev_seps.data(),
                 (size_t)ref_seq->n_seps * sizeof(uint64_t), &h->scratch.stager, h->stream);
@@ -832,8 +856,8 @@ extern "C" GeckoCudaRefHandle *gecko_cuda_prepare_ref(
                 rev_pos[k] = ref_seq->len - 1ULL - ref_seq->iupac_pos[src_i];
                 rev_byte[k] = comp_iupac_host(ref_seq->iupac_byte[src_i]);
             }
-            CUDA_CHECK_VOID(cudaMalloc(&h->seqY_rc.d_iupac_pos, (size_t)ref_seq->n_iupac * sizeof(uint64_t)));
-            CUDA_CHECK_VOID(cudaMalloc(&h->seqY_rc.d_iupac_byte, (size_t)ref_seq->n_iupac * sizeof(uint8_t)));
+            CUDA_CHECK_VOID(gecko_cuda_malloc_persistent(&h->seqY_rc.d_iupac_pos, (size_t)ref_seq->n_iupac * sizeof(uint64_t)));
+            CUDA_CHECK_VOID(gecko_cuda_malloc_persistent(&h->seqY_rc.d_iupac_byte, (size_t)ref_seq->n_iupac * sizeof(uint8_t)));
             (void)upload_h2d_staged_stream(
                 h->seqY_rc.d_iupac_pos, rev_pos.data(),
                 (size_t)ref_seq->n_iupac * sizeof(uint64_t), &h->scratch.stager, h->stream);
@@ -847,7 +871,7 @@ extern "C" GeckoCudaRefHandle *gecko_cuda_prepare_ref(
     /* Extreme VRAM pressure guard: release large pooled tile buffers before index build if < 512 MiB free */
     if (h->scratch.allocated) {
         size_t free_vram = 0, total_vram = 0;
-        if (cudaMemGetInfo(&free_vram, &total_vram) == cudaSuccess && free_vram < (512ULL << 20)) {
+        if (gecko_cuda_vram_info(free_vram, total_vram) && free_vram < (512ULL << 20)) {
             if (h->scratch.d_hits)        { (void)cudaFree(h->scratch.d_hits);        h->scratch.d_hits = nullptr; }
             if (h->scratch.d_hits_sorted) { (void)cudaFree(h->scratch.d_hits_sorted); h->scratch.d_hits_sorted = nullptr; }
             if (h->scratch.d_out_frags)   { (void)cudaFree(h->scratch.d_out_frags);   h->scratch.d_out_frags = nullptr; }
@@ -1021,6 +1045,7 @@ static int run_query_and_extend_impl(
     GeckoCudaProfile &prof,
     bool &scratch_healthy,
     cudaStream_t stream,
+    int l2_cache_budget,
     const GeckoPackedSeqHost *query_seq,
     GeckoCudaUploadedQuery *uq,
     const GeckoCudaConfig *cfg,
@@ -1093,7 +1118,8 @@ static int run_query_and_extend_impl(
             has_transient_idx = false;
         }
         if (owns_local_seqX) {
-            free_gpu_seq(local_seqX);
+            free_gpu_seq_async(local_seqX, stream);
+            (void)cudaStreamSynchronize(stream);
             owns_local_seqX = false;
         }
         return -1;
@@ -1108,7 +1134,8 @@ static int run_query_and_extend_impl(
                 /*wait_host_done=*/false,
                 prof.enabled ? prof.h2d_bm_start : nullptr,
                 prof.enabled ? prof.h2d_bm_stop : nullptr,
-                &prof.h2d_bm_recorded) != 0) {
+                &prof.h2d_bm_recorded,
+                /*use_async_pool=*/true) != 0) {
             return fail_cleanup("upload_packed_seq_stream(seqX)", cudaSuccess);
         }
         if (prof.enabled) {
@@ -1215,7 +1242,7 @@ static int run_query_and_extend_impl(
                 viewX, viewY, h->min_idx,
                 h->wl, h->compare_reverse,
                 tile_start, tile_end, key_layout,
-                h->l2_cache_bytes, env_query_mode,
+                l2_cache_budget, env_query_mode,
                 d_hits, d_hits_sorted, d_hit_count,
                 scratch.d_cub_temp, scratch.cub_temp_cap,
                 hits_cap, raw_leftmax, hit_overflow,
@@ -1346,7 +1373,7 @@ static int run_query_and_extend_impl(
                     viewX, viewY, viewY_rc, *active_idx,
                     h->wl, h->seed_mask, h->compare_reverse, two_hit_window,
                     tile_start, tile_end, key_layout,
-                    h->l2_cache_bytes, run_mode,
+                    l2_cache_budget, run_mode,
                     want_stats ? d_stats_buf : nullptr,
                     d_hits, d_hits_sorted, d_out_frags, d_hit_count,
                     scratch.d_cub_temp, scratch.cub_temp_cap,
@@ -1500,7 +1527,10 @@ static int run_query_and_extend_impl(
     }
 
     if (owns_local_seqX) {
-        free_gpu_seq(local_seqX);
+        if (!waited_seqx && seqx_ready_ev) {
+            (void)cudaStreamWaitEvent(stream, seqx_ready_ev, 0);
+        }
+        free_gpu_seq_async(local_seqX, stream);
     }
 
     if (!all_frags.empty()) {
@@ -1521,7 +1551,7 @@ extern "C" int gecko_cuda_query_and_extend(
     if (!h) return -1;
     return run_query_and_extend_impl(
         h, h->scratch, h->prof, h->scratch_healthy, h->stream,
-        query_seq, nullptr, cfg, out);
+        h->l2_cache_bytes, query_seq, nullptr, cfg, out);
 }
 
 extern "C" int gecko_cuda_query_and_extend_uploaded(
@@ -1533,7 +1563,7 @@ extern "C" int gecko_cuda_query_and_extend_uploaded(
     if (!h) return -1;
     return run_query_and_extend_impl(
         h, h->scratch, h->prof, h->scratch_healthy, h->stream,
-        nullptr, uq, cfg, out);
+        h->l2_cache_bytes, nullptr, uq, cfg, out);
 }
 
 extern "C" int gecko_cuda_query_and_extend_ctx(
@@ -1544,9 +1574,11 @@ extern "C" int gecko_cuda_query_and_extend_ctx(
     GeckoCudaResult *out
 ) {
     if (!h || !ctx) return -1;
+    /* Partition L2 cache budget across concurrent streams to prevent L2 hash thrashing on 4 MiB T4 */
+    int shared_l2 = std::max(512 * 1024, h->l2_cache_bytes / 2);
     return run_query_and_extend_impl(
         h, ctx->scratch, ctx->prof, ctx->scratch_healthy, ctx->stream,
-        query_seq, nullptr, cfg, out);
+        shared_l2, query_seq, nullptr, cfg, out);
 }
 
 extern "C" void gecko_cuda_free_ref(GeckoCudaRefHandle *h) {
@@ -1595,6 +1627,7 @@ extern "C" void gecko_cuda_free_frags(GpuFrag *frags) {
 /* ---- W3-F15a: Persistent CudaScratchPool Control & Telemetry FFI ---- */
 extern "C" void gecko_cuda_scratch_pool_release(void) {
     get_scratch_pool().release_all();
+    gecko_cuda_trim_mempool(0);
 }
 
 extern "C" void gecko_cuda_scratch_pool_stats(GeckoCudaScratchPoolStats *out) {

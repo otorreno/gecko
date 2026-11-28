@@ -40,13 +40,13 @@ static __device__ __forceinline__ void stage_hit_dev(
 }
 
 /* ---- F14 + F16: Monolithic / Direct-CSR / Unique-Bypass Tiled Query Kernel ---- */
-template <bool DIRECT_CSR, bool USE_UNIQUE_BM>
+template <bool DIRECT_CSR, bool USE_UNIQUE_BM, typename ValT, typename PosT>
 static __global__ void query_left_maximal_kernel(
     GpuSeqView seqX,
     GpuSeqView seqY,
     const uint32_t * __restrict__ bucket_off,
     const uint32_t * __restrict__ idx_tags,
-    const uint32_t * __restrict__ idx_vals,
+    const ValT * __restrict__ idx_vals,
     const uint32_t * __restrict__ dropped_bitmap,
     const uint32_t * __restrict__ ref_non_unique_bm,
     int shift_bits,
@@ -100,10 +100,10 @@ static __global__ void query_left_maximal_kernel(
     uint64_t kf = 0ULL, kr = 0ULL;
     int valid = 0;
 
-    /* F16: Per-thread active-diagonal bypass state (zero smem, 3 registers) */
+    /* F16: Per-thread active-diagonal bypass state */
     bool act_valid = false;
     uint32_t act_strand = 0U;
-    uint32_t act_posY_prev = 0U;
+    PosT act_posY_prev = (PosT)0;
     uint32_t valid_q_local = 0U;
     uint32_t bypassed_local = 0U;
 
@@ -135,7 +135,7 @@ static __global__ void query_left_maximal_kernel(
                         kr = (kr >> 2) | ((b ^ 3ULL) << rc_shift);
                         uint64_t cur_i = i + k;
                         if (++valid >= wl && cur_i >= t_start) {
-                            uint32_t posX = (uint32_t)(cur_i + 1ULL - (uint64_t)wl);
+                            PosT posX = (PosT)(cur_i + 1ULL - (uint64_t)wl);
                             uint64_t sf = kf & eff_mask;
                             uint64_t sr = kr & eff_mask;
                             uint32_t x_strand = (sf <= sr) ? 0U : 1U;
@@ -147,18 +147,18 @@ static __global__ void query_left_maximal_kernel(
                             if constexpr (USE_UNIQUE_BM) {
                                 if (act_valid) {
                                     bool ext_ok = false;
-                                    uint32_t cand_y = 0U;
+                                    PosT cand_y = (PosT)0;
                                     if (act_strand == 0U) {
-                                        cand_y = act_posY_prev + 1U;
+                                        cand_y = act_posY_prev + (PosT)1;
                                         uint64_t new_y = (uint64_t)cand_y + (uint64_t)(wl - 1);
                                         if (new_y < seqY.len &&
-                                            !is_bit_set(seqY.invalid_bm, (uint32_t)new_y) &&
-                                            base_2bit_dev(seqY.bits, (uint32_t)new_y) == (uint32_t)b) {
+                                            !is_bit_set(seqY.invalid_bm, (PosT)new_y) &&
+                                            base_2bit_dev(seqY.bits, (PosT)new_y) == (uint32_t)b) {
                                             ext_ok = true;
                                         }
                                     } else {
-                                        if (act_posY_prev > 0U) {
-                                            cand_y = act_posY_prev - 1U;
+                                        if (act_posY_prev > (PosT)0) {
+                                            cand_y = act_posY_prev - (PosT)1;
                                             if (!is_bit_set(seqY.invalid_bm, cand_y) &&
                                                 (base_2bit_dev(seqY.bits, cand_y) ^ 3U) == (uint32_t)b) {
                                                 ext_ok = true;
@@ -173,7 +173,7 @@ static __global__ void query_left_maximal_kernel(
                                             bool emit = skip_lr;
                                             if (!emit) {
                                                 if (act_strand == 0U) {
-                                                    bool left_ext = !is_bit_set(dropped_bitmap, cand_y - 1U);
+                                                    bool left_ext = !is_bit_set(dropped_bitmap, (PosT)(cand_y - (PosT)1));
                                                     if (!left_ext) {
                                                         emit = true;
                                                     } else {
@@ -184,18 +184,18 @@ static __global__ void query_left_maximal_kernel(
                                                             next_x_2bit = (uint32_t)(bword & 3ULL);
                                                         } else {
                                                             next_x_valid = ((uint64_t)posX + (uint64_t)wl < seqX.len) &&
-                                                                           !is_bit_set(seqX.invalid_bm, posX + (uint32_t)wl);
-                                                            next_x_2bit = next_x_valid ? base_2bit_dev(seqX.bits, posX + (uint32_t)wl) : 4U;
+                                                                           !is_bit_set(seqX.invalid_bm, (PosT)(posX + (PosT)wl));
+                                                            next_x_2bit = next_x_valid ? base_2bit_dev(seqX.bits, (PosT)(posX + (PosT)wl)) : 4U;
                                                         }
                                                         bool right_ext = next_x_valid &&
                                                                          ((uint64_t)cand_y + (uint64_t)wl < seqY.len) &&
-                                                                         !is_bit_set(seqY.invalid_bm, cand_y + (uint32_t)wl) &&
-                                                                         (base_2bit_dev(seqY.bits, cand_y + (uint32_t)wl) == next_x_2bit) &&
-                                                                         !is_bit_set(dropped_bitmap, cand_y + 1U);
+                                                                         !is_bit_set(seqY.invalid_bm, (PosT)(cand_y + (PosT)wl)) &&
+                                                                         (base_2bit_dev(seqY.bits, (PosT)(cand_y + (PosT)wl)) == next_x_2bit) &&
+                                                                         !is_bit_set(dropped_bitmap, (PosT)(cand_y + (PosT)1));
                                                         emit = !right_ext;
                                                     }
                                                 } else {
-                                                    bool left_ext = !is_bit_set(dropped_bitmap, cand_y + 1U);
+                                                    bool left_ext = !is_bit_set(dropped_bitmap, (PosT)(cand_y + (PosT)1));
                                                     if (!left_ext) {
                                                         emit = true;
                                                     } else {
@@ -206,13 +206,13 @@ static __global__ void query_left_maximal_kernel(
                                                             next_x_2bit = (uint32_t)(bword & 3ULL);
                                                         } else {
                                                             next_x_valid = ((uint64_t)posX + (uint64_t)wl < seqX.len) &&
-                                                                           !is_bit_set(seqX.invalid_bm, posX + (uint32_t)wl);
-                                                            next_x_2bit = next_x_valid ? base_2bit_dev(seqX.bits, posX + (uint32_t)wl) : 4U;
+                                                                           !is_bit_set(seqX.invalid_bm, (PosT)(posX + (PosT)wl));
+                                                            next_x_2bit = next_x_valid ? base_2bit_dev(seqX.bits, (PosT)(posX + (PosT)wl)) : 4U;
                                                         }
-                                                        bool right_ext = next_x_valid && (cand_y > 0U) &&
-                                                                         !is_bit_set(seqY.invalid_bm, cand_y - 1U) &&
-                                                                         ((base_2bit_dev(seqY.bits, cand_y - 1U) ^ 3U) == next_x_2bit) &&
-                                                                         !is_bit_set(dropped_bitmap, cand_y - 1U);
+                                                        bool right_ext = next_x_valid && (cand_y > (PosT)0) &&
+                                                                         !is_bit_set(seqY.invalid_bm, (PosT)(cand_y - (PosT)1)) &&
+                                                                         ((base_2bit_dev(seqY.bits, (PosT)(cand_y - (PosT)1)) ^ 3U) == next_x_2bit) &&
+                                                                         !is_bit_set(dropped_bitmap, (PosT)(cand_y - (PosT)1));
                                                         emit = !right_ext;
                                                     }
                                                 }
@@ -220,11 +220,11 @@ static __global__ void query_left_maximal_kernel(
                                             if (emit) {
                                                 if (act_strand == 0U) {
                                                     stage_hit_dev(s_hits, &s_cnt, out_hits, hit_count, max_hits,
-                                                                  pack_hit_key_tile(key_layout, 0U, posX, cand_y));
+                                                                  pack_hit_key_tile<PosT>(key_layout, 0U, posX, cand_y));
                                                 } else {
-                                                    uint32_t posY_rc = (uint32_t)(seqY.len - (uint64_t)cand_y - (uint64_t)wl);
+                                                    PosT posY_rc = (PosT)(seqY.len - (uint64_t)cand_y - (uint64_t)wl);
                                                     stage_hit_dev(s_hits, &s_cnt, out_hits, hit_count, max_hits,
-                                                                  pack_hit_key_tile(key_layout, 1U, posX, posY_rc));
+                                                                  pack_hit_key_tile<PosT>(key_layout, 1U, posX, posY_rc));
                                                 }
                                             }
                                             if (stats_buf) bypassed_local++;
@@ -276,8 +276,8 @@ static __global__ void query_left_maximal_kernel(
                                 x_seed_lsb = load_32_2bit(seqX.bits, posX) & eff_mask;
                             }
 
-                            bool prev_x_valid = !skip_lr && (posX > 0U) && !is_bit_set(seqX.invalid_bm, posX - 1U);
-                            uint32_t prev_x_2bit = prev_x_valid ? base_2bit_dev(seqX.bits, posX - 1U) : 4U;
+                            bool prev_x_valid = !skip_lr && (posX > (PosT)0) && !is_bit_set(seqX.invalid_bm, (PosT)(posX - (PosT)1));
+                            uint32_t prev_x_2bit = prev_x_valid ? base_2bit_dev(seqX.bits, (PosT)(posX - (PosT)1)) : 4U;
                             bool next_x_valid = false;
                             uint32_t next_x_2bit = 4U;
                             if (!skip_lr) {
@@ -286,15 +286,15 @@ static __global__ void query_left_maximal_kernel(
                                     next_x_2bit = (uint32_t)(bword & 3ULL);
                                 } else {
                                     next_x_valid = ((uint64_t)posX + (uint64_t)wl < seqX.len) &&
-                                                   !is_bit_set(seqX.invalid_bm, posX + (uint32_t)wl);
-                                    next_x_2bit = next_x_valid ? base_2bit_dev(seqX.bits, posX + (uint32_t)wl) : 4U;
+                                                   !is_bit_set(seqX.invalid_bm, (PosT)(posX + (PosT)wl));
+                                    next_x_2bit = next_x_valid ? base_2bit_dev(seqX.bits, (PosT)(posX + (PosT)wl)) : 4U;
                                 }
                             }
 
                             while (j < en && (DIRECT_CSR || __ldg(&idx_tags[j]) == tag)) {
-                                uint32_t ps = __ldg(&idx_vals[j]);
-                                uint32_t posY_orig = ps >> 1;
-                                uint32_t y_strand = ps & 1U;
+                                ValT ps = __ldg(&idx_vals[j]);
+                                PosT posY_orig = (PosT)(ps >> 1);
+                                uint32_t y_strand = (uint32_t)ps & 1U;
                                 uint64_t y_word = 0ULL;
                                 if constexpr (!DIRECT_CSR) {
                                     y_word = load_32_2bit(seqY.bits, posY_orig);
@@ -312,23 +312,23 @@ static __global__ void query_left_maximal_kernel(
                                         }
                                         bool emit = skip_lr;
                                         if (!emit) {
-                                            bool left_ext = prev_x_valid && (posY_orig > 0U) &&
-                                                            !is_bit_set(seqY.invalid_bm, posY_orig - 1U) &&
-                                                            (base_2bit_dev(seqY.bits, posY_orig - 1U) == prev_x_2bit) &&
-                                                            !is_bit_set(dropped_bitmap, posY_orig - 1U);
+                                            bool left_ext = prev_x_valid && (posY_orig > (PosT)0) &&
+                                                            !is_bit_set(seqY.invalid_bm, (PosT)(posY_orig - (PosT)1)) &&
+                                                            (base_2bit_dev(seqY.bits, (PosT)(posY_orig - (PosT)1)) == prev_x_2bit) &&
+                                                            !is_bit_set(dropped_bitmap, (PosT)(posY_orig - (PosT)1));
                                             if (!left_ext) {
                                                 emit = true;
                                             } else {
                                                 bool right_ext = next_x_valid && ((uint64_t)posY_orig + (uint64_t)wl < seqY.len) &&
-                                                                 !is_bit_set(seqY.invalid_bm, posY_orig + (uint32_t)wl) &&
-                                                                 (base_2bit_dev(seqY.bits, posY_orig + (uint32_t)wl) == next_x_2bit) &&
-                                                                 !is_bit_set(dropped_bitmap, posY_orig + 1U);
+                                                                 !is_bit_set(seqY.invalid_bm, (PosT)(posY_orig + (PosT)wl)) &&
+                                                                 (base_2bit_dev(seqY.bits, (PosT)(posY_orig + (PosT)wl)) == next_x_2bit) &&
+                                                                 !is_bit_set(dropped_bitmap, (PosT)(posY_orig + (PosT)1));
                                                 emit = !right_ext;
                                             }
                                         }
                                         if (emit) {
                                             stage_hit_dev(s_hits, &s_cnt, out_hits, hit_count, max_hits,
-                                                          pack_hit_key_tile(key_layout, 0U, posX, posY_orig));
+                                                          pack_hit_key_tile<PosT>(key_layout, 0U, posX, posY_orig));
                                         }
                                     }
                                 }
@@ -346,26 +346,26 @@ static __global__ void query_left_maximal_kernel(
                                                 act_posY_prev = posY_orig;
                                             }
                                         }
-                                        uint32_t posY_rc = (uint32_t)(seqY.len - (uint64_t)posY_orig - (uint64_t)wl);
+                                        PosT posY_rc = (PosT)(seqY.len - (uint64_t)posY_orig - (uint64_t)wl);
                                         bool emit = skip_lr;
                                         if (!emit) {
-                                            bool left_ext = prev_x_valid && (posY_rc > 0U) &&
-                                                            !is_bit_set(seqY.invalid_bm, posY_orig + (uint32_t)wl) &&
-                                                            ((base_2bit_dev(seqY.bits, posY_orig + (uint32_t)wl) ^ 3U) == prev_x_2bit) &&
-                                                            !is_bit_set(dropped_bitmap, posY_orig + 1U);
+                                            bool left_ext = prev_x_valid && (posY_rc > (PosT)0) &&
+                                                            !is_bit_set(seqY.invalid_bm, (PosT)(posY_orig + (PosT)wl)) &&
+                                                            ((base_2bit_dev(seqY.bits, (PosT)(posY_orig + (PosT)wl)) ^ 3U) == prev_x_2bit) &&
+                                                            !is_bit_set(dropped_bitmap, (PosT)(posY_orig + (PosT)1));
                                             if (!left_ext) {
                                                 emit = true;
                                             } else {
-                                                bool right_ext = next_x_valid && (posY_orig > 0U) &&
-                                                                 !is_bit_set(seqY.invalid_bm, posY_orig - 1U) &&
-                                                                 ((base_2bit_dev(seqY.bits, posY_orig - 1U) ^ 3U) == next_x_2bit) &&
-                                                                 !is_bit_set(dropped_bitmap, posY_orig - 1U);
+                                                bool right_ext = next_x_valid && (posY_orig > (PosT)0) &&
+                                                                 !is_bit_set(seqY.invalid_bm, (PosT)(posY_orig - (PosT)1)) &&
+                                                                 ((base_2bit_dev(seqY.bits, (PosT)(posY_orig - (PosT)1)) ^ 3U) == next_x_2bit) &&
+                                                                 !is_bit_set(dropped_bitmap, (PosT)(posY_orig - (PosT)1));
                                                 emit = !right_ext;
                                             }
                                         }
                                         if (emit) {
                                             stage_hit_dev(s_hits, &s_cnt, out_hits, hit_count, max_hits,
-                                                          pack_hit_key_tile(key_layout, 1U, posX, posY_rc));
+                                                          pack_hit_key_tile<PosT>(key_layout, 1U, posX, posY_rc));
                                         }
                                     }
                                 }
@@ -477,12 +477,13 @@ static inline L2PartPlan choose_l2_part_plan(const GpuRefIndex &idx, int l2_cach
  *  - Sets d_q_bypass_bm bit = 1 for: invalid seqX k-mers, anchor misses, and unique
  *    non-palindromic hits emitted directly here. Leaves bit = 0 for all remaining
  *    queries to be handled cleanly by L2_PART. */
+template <typename ValT, typename PosT>
 static __global__ void l2_pre_bypass_kernel(
     GpuSeqView seqX,
     GpuSeqView seqY,
     const uint32_t * __restrict__ bucket_off,
     const uint32_t * __restrict__ idx_tags,
-    const uint32_t * __restrict__ idx_vals,
+    const ValT * __restrict__ idx_vals,
     const uint32_t * __restrict__ dropped_bitmap,
     const uint32_t * __restrict__ ref_non_unique_bm,
     int shift_bits,
@@ -519,7 +520,7 @@ static __global__ void l2_pre_bypass_kernel(
 
     bool act_valid = false;
     uint32_t act_strand = 0U;
-    uint32_t act_posY_prev = 0U;
+    PosT act_posY_prev = (PosT)0;
     uint32_t valid_q_local = 0U;
     uint32_t bypassed_local = 0U;
 
@@ -528,18 +529,18 @@ static __global__ void l2_pre_bypass_kernel(
         if (w_out < bp_words) {
             uint32_t w_rel0 = w_out << 5;
             uint32_t w_cnt = (num_pos - w_rel0 < 32U) ? (num_pos - w_rel0) : 32U;
-            uint32_t pos0 = key_layout.min_x + w_rel0;
+            PosT pos0 = (PosT)(key_layout.min_x + (uint64_t)w_rel0);
 
             uint32_t inv_lo = seqX.invalid_bm ? load_32_1bit(seqX.invalid_bm, pos0) : 0U;
             uint32_t inv_hi = (seqX.invalid_bm && ((uint64_t)pos0 + 32ULL < seqX.len))
-                                  ? load_32_1bit(seqX.invalid_bm, pos0 + 32U)
+                                  ? load_32_1bit(seqX.invalid_bm, (PosT)(pos0 + (PosT)32))
                                   : 0U;
             uint64_t inv64 = ((uint64_t)inv_hi << 32) | (uint64_t)inv_lo;
 
             uint32_t bp_word = (w_cnt < 32U) ? (~0U << w_cnt) : 0U;
 
             for (uint32_t s = 0U; s < w_cnt; s++) {
-                uint32_t posX = pos0 + s;
+                PosT posX = (PosT)(pos0 + (PosT)s);
                 /* Case 1: Invalid k-mer in seqX — mark done so L2_PART skips completely */
                 if (((uint32_t)(inv64 >> s) & valid_mask_wl) != 0U) {
                     act_valid = false;
@@ -550,20 +551,20 @@ static __global__ void l2_pre_bypass_kernel(
 
                 /* Case 2 & 3: Active-diagonal 1-bp extension */
                 if (act_valid) {
-                    uint32_t b = base_2bit_dev(seqX.bits, posX + (uint32_t)(wl - 1));
+                    uint32_t b = base_2bit_dev(seqX.bits, (PosT)(posX + (PosT)(wl - 1)));
                     bool ext_ok = false;
-                    uint32_t cand_y = 0U;
+                    PosT cand_y = (PosT)0;
                     if (act_strand == 0U) {
-                        cand_y = act_posY_prev + 1U;
+                        cand_y = act_posY_prev + (PosT)1;
                         uint64_t new_y = (uint64_t)cand_y + (uint64_t)(wl - 1);
                         if (new_y < seqY.len &&
-                            !is_bit_set(seqY.invalid_bm, (uint32_t)new_y) &&
-                            base_2bit_dev(seqY.bits, (uint32_t)new_y) == b) {
+                            !is_bit_set(seqY.invalid_bm, (PosT)new_y) &&
+                            base_2bit_dev(seqY.bits, (PosT)new_y) == b) {
                             ext_ok = true;
                         }
                     } else {
-                        if (act_posY_prev > 0U) {
-                            cand_y = act_posY_prev - 1U;
+                        if (act_posY_prev > (PosT)0) {
+                            cand_y = act_posY_prev - (PosT)1;
                             if (!is_bit_set(seqY.invalid_bm, cand_y) &&
                                 (base_2bit_dev(seqY.bits, cand_y) ^ 3U) == b) {
                                 ext_ok = true;
@@ -578,7 +579,7 @@ static __global__ void l2_pre_bypass_kernel(
                             /* Case 2: Unique non-palindromic kept match on active diagonal */
                             bool emit = false;
                             if (act_strand == 0U) {
-                                bool left_ext = !is_bit_set(dropped_bitmap, cand_y - 1U);
+                                bool left_ext = !is_bit_set(dropped_bitmap, (PosT)(cand_y - (PosT)1));
                                 if (!left_ext) {
                                     emit = true;
                                 } else {
@@ -586,34 +587,34 @@ static __global__ void l2_pre_bypass_kernel(
                                                         (((inv64 >> (s + (uint32_t)wl)) & 1ULL) == 0ULL);
                                     bool right_ext = next_x_valid &&
                                                      ((uint64_t)cand_y + (uint64_t)wl < seqY.len) &&
-                                                     !is_bit_set(seqY.invalid_bm, cand_y + (uint32_t)wl) &&
-                                                     (base_2bit_dev(seqY.bits, cand_y + (uint32_t)wl) ==
-                                                      base_2bit_dev(seqX.bits, posX + (uint32_t)wl)) &&
-                                                     !is_bit_set(dropped_bitmap, cand_y + 1U);
+                                                     !is_bit_set(seqY.invalid_bm, (PosT)(cand_y + (PosT)wl)) &&
+                                                     (base_2bit_dev(seqY.bits, (PosT)(cand_y + (PosT)wl)) ==
+                                                      base_2bit_dev(seqX.bits, (PosT)(posX + (PosT)wl))) &&
+                                                     !is_bit_set(dropped_bitmap, (PosT)(cand_y + (PosT)1));
                                     emit = !right_ext;
                                 }
                                 if (emit) {
                                     stage_hit_dev(s_hits, &s_cnt, out_hits, hit_count, max_hits,
-                                                  pack_hit_key_tile(key_layout, 0U, posX, cand_y));
+                                                  pack_hit_key_tile<PosT>(key_layout, 0U, posX, cand_y));
                                 }
                             } else {
-                                bool left_ext = !is_bit_set(dropped_bitmap, cand_y + 1U);
+                                bool left_ext = !is_bit_set(dropped_bitmap, (PosT)(cand_y + (PosT)1));
                                 if (!left_ext) {
                                     emit = true;
                                 } else {
                                     bool next_x_valid = ((uint64_t)posX + (uint64_t)wl < seqX.len) &&
                                                         (((inv64 >> (s + (uint32_t)wl)) & 1ULL) == 0ULL);
-                                    bool right_ext = next_x_valid && (cand_y > 0U) &&
-                                                     !is_bit_set(seqY.invalid_bm, cand_y - 1U) &&
-                                                     ((base_2bit_dev(seqY.bits, cand_y - 1U) ^ 3U) ==
-                                                      base_2bit_dev(seqX.bits, posX + (uint32_t)wl)) &&
-                                                     !is_bit_set(dropped_bitmap, cand_y - 1U);
+                                    bool right_ext = next_x_valid && (cand_y > (PosT)0) &&
+                                                     !is_bit_set(seqY.invalid_bm, (PosT)(cand_y - (PosT)1)) &&
+                                                     ((base_2bit_dev(seqY.bits, (PosT)(cand_y - (PosT)1)) ^ 3U) ==
+                                                      base_2bit_dev(seqX.bits, (PosT)(posX + (PosT)wl))) &&
+                                                     !is_bit_set(dropped_bitmap, (PosT)(cand_y - (PosT)1));
                                     emit = !right_ext;
                                 }
                                 if (emit) {
-                                    uint32_t posY_rc = (uint32_t)(seqY.len - (uint64_t)cand_y - (uint64_t)wl);
+                                    PosT posY_rc = (PosT)(seqY.len - (uint64_t)cand_y - (uint64_t)wl);
                                     stage_hit_dev(s_hits, &s_cnt, out_hits, hit_count, max_hits,
-                                                  pack_hit_key_tile(key_layout, 1U, posX, posY_rc));
+                                                  pack_hit_key_tile<PosT>(key_layout, 1U, posX, posY_rc));
                                 }
                             }
                             bp_word |= (1U << s);
@@ -640,7 +641,7 @@ static __global__ void l2_pre_bypass_kernel(
                     uint32_t en = __ldg(&bucket_off[bkt + 1U]);
 
                     bool found = false;
-                    uint32_t m_posY = 0U;
+                    PosT m_posY = (PosT)0;
                     uint32_t m_strand = 0U;
 
                     if (st != en) {
@@ -660,9 +661,9 @@ static __global__ void l2_pre_bypass_kernel(
                         if (j < en && __ldg(&idx_tags[j]) == tag) {
                             uint64_t x_seed_lsb = w_lsb & mask;
                             while (j < en && __ldg(&idx_tags[j]) == tag) {
-                                uint32_t ps = __ldg(&idx_vals[j]);
-                                uint32_t posY_orig = ps >> 1;
-                                uint32_t y_strand = ps & 1U;
+                                ValT ps = __ldg(&idx_vals[j]);
+                                PosT posY_orig = (PosT)(ps >> 1);
+                                uint32_t y_strand = (uint32_t)ps & 1U;
                                 uint64_t y_word = load_32_2bit(seqY.bits, posY_orig);
                                 if (is_pal || (x_strand == y_strand)) {
                                     if (((y_word ^ x_seed_lsb) & mask) == 0ULL) {
@@ -697,46 +698,46 @@ static __global__ void l2_pre_bypass_kernel(
 
                         if (!is_pal && !is_bit_set(ref_non_unique_bm, m_posY)) {
                             /* Subcase 4b: Unique non-palindromic anchor match — FULL left_ext & right_ext! */
-                            bool prev_x_valid = (posX > 0U) && !is_bit_set(seqX.invalid_bm, posX - 1U);
-                            uint32_t prev_x_2bit = prev_x_valid ? base_2bit_dev(seqX.bits, posX - 1U) : 4U;
+                            bool prev_x_valid = (posX > (PosT)0) && !is_bit_set(seqX.invalid_bm, (PosT)(posX - (PosT)1));
+                            uint32_t prev_x_2bit = prev_x_valid ? base_2bit_dev(seqX.bits, (PosT)(posX - (PosT)1)) : 4U;
                             bool next_x_valid = ((uint64_t)posX + (uint64_t)wl < seqX.len) &&
                                                 (((inv64 >> (s + (uint32_t)wl)) & 1ULL) == 0ULL);
-                            uint32_t next_x_2bit = next_x_valid ? base_2bit_dev(seqX.bits, posX + (uint32_t)wl) : 4U;
+                            uint32_t next_x_2bit = next_x_valid ? base_2bit_dev(seqX.bits, (PosT)(posX + (PosT)wl)) : 4U;
 
                             if (m_strand == 0U) {
-                                bool left_ext = prev_x_valid && (m_posY > 0U) &&
-                                                !is_bit_set(seqY.invalid_bm, m_posY - 1U) &&
-                                                (base_2bit_dev(seqY.bits, m_posY - 1U) == prev_x_2bit) &&
-                                                !is_bit_set(dropped_bitmap, m_posY - 1U);
+                                bool left_ext = prev_x_valid && (m_posY > (PosT)0) &&
+                                                !is_bit_set(seqY.invalid_bm, (PosT)(m_posY - (PosT)1)) &&
+                                                (base_2bit_dev(seqY.bits, (PosT)(m_posY - (PosT)1)) == prev_x_2bit) &&
+                                                !is_bit_set(dropped_bitmap, (PosT)(m_posY - (PosT)1));
                                 bool emit = !left_ext;
                                 if (!emit) {
                                     bool right_ext = next_x_valid && ((uint64_t)m_posY + (uint64_t)wl < seqY.len) &&
-                                                     !is_bit_set(seqY.invalid_bm, m_posY + (uint32_t)wl) &&
-                                                     (base_2bit_dev(seqY.bits, m_posY + (uint32_t)wl) == next_x_2bit) &&
-                                                     !is_bit_set(dropped_bitmap, m_posY + 1U);
+                                                     !is_bit_set(seqY.invalid_bm, (PosT)(m_posY + (PosT)wl)) &&
+                                                     (base_2bit_dev(seqY.bits, (PosT)(m_posY + (PosT)wl)) == next_x_2bit) &&
+                                                     !is_bit_set(dropped_bitmap, (PosT)(m_posY + (PosT)1));
                                     emit = !right_ext;
                                 }
                                 if (emit) {
                                     stage_hit_dev(s_hits, &s_cnt, out_hits, hit_count, max_hits,
-                                                  pack_hit_key_tile(key_layout, 0U, posX, m_posY));
+                                                  pack_hit_key_tile<PosT>(key_layout, 0U, posX, m_posY));
                                 }
                             } else {
-                                uint32_t posY_rc = (uint32_t)(seqY.len - (uint64_t)m_posY - (uint64_t)wl);
-                                bool left_ext = prev_x_valid && (posY_rc > 0U) &&
-                                                !is_bit_set(seqY.invalid_bm, m_posY + (uint32_t)wl) &&
-                                                ((base_2bit_dev(seqY.bits, m_posY + (uint32_t)wl) ^ 3U) == prev_x_2bit) &&
-                                                !is_bit_set(dropped_bitmap, m_posY + 1U);
+                                PosT posY_rc = (PosT)(seqY.len - (uint64_t)m_posY - (uint64_t)wl);
+                                bool left_ext = prev_x_valid && (posY_rc > (PosT)0) &&
+                                                !is_bit_set(seqY.invalid_bm, (PosT)(m_posY + (PosT)wl)) &&
+                                                ((base_2bit_dev(seqY.bits, (PosT)(m_posY + (PosT)wl)) ^ 3U) == prev_x_2bit) &&
+                                                !is_bit_set(dropped_bitmap, (PosT)(m_posY + (PosT)1));
                                 bool emit = !left_ext;
                                 if (!emit) {
-                                    bool right_ext = next_x_valid && (m_posY > 0U) &&
-                                                     !is_bit_set(seqY.invalid_bm, m_posY - 1U) &&
-                                                     ((base_2bit_dev(seqY.bits, m_posY - 1U) ^ 3U) == next_x_2bit) &&
-                                                     !is_bit_set(dropped_bitmap, m_posY - 1U);
+                                    bool right_ext = next_x_valid && (m_posY > (PosT)0) &&
+                                                     !is_bit_set(seqY.invalid_bm, (PosT)(m_posY - (PosT)1)) &&
+                                                     ((base_2bit_dev(seqY.bits, (PosT)(m_posY - (PosT)1)) ^ 3U) == next_x_2bit) &&
+                                                     !is_bit_set(dropped_bitmap, (PosT)(m_posY - (PosT)1));
                                     emit = !right_ext;
                                 }
                                 if (emit) {
                                     stage_hit_dev(s_hits, &s_cnt, out_hits, hit_count, max_hits,
-                                                  pack_hit_key_tile(key_layout, 1U, posX, posY_rc));
+                                                  pack_hit_key_tile<PosT>(key_layout, 1U, posX, posY_rc));
                                 }
                             }
                             bp_word |= (1U << s);
@@ -803,7 +804,7 @@ static __global__ void l2_pre_bypass_kernel(
     }
 }
 
-template <bool USE_BYPASS_BM>
+template <bool USE_BYPASS_BM, typename PosT>
 static __global__ void l2_count_query_parts_kernel(
     GpuSeqView seqX,
     int shift_bits,
@@ -841,7 +842,7 @@ static __global__ void l2_count_query_parts_kernel(
                 uint32_t s = (uint32_t)(__ffs((int)todo) - 1);
                 todo &= (todo - 1U);
                 uint32_t rel_x = (w << 5) + s;
-                uint32_t posX = key_layout.min_x + rel_x;
+                PosT posX = (PosT)(key_layout.min_x + (uint64_t)rel_x);
                 uint64_t w_lsb = load_32_2bit(seqX.bits, posX);
                 uint64_t kf = reverse_32_2bit_dev(w_lsb) >> rev_rshift;
                 uint64_t kr = (~w_lsb) & mask;
@@ -981,7 +982,7 @@ static __global__ void l2_prefix_sum_parts_kernel(
  * Phase 1 histograms CTA queries via smem ATOMS; Phase 1.5 reserves 1 contiguous global slice
  * per non-empty partition per CTA (~32x fewer global ATOMG); Phase 2 scatters into contiguous
  * cache-line bursts via smem ATOMS. NO early return before __syncthreads()! */
-template <bool USE_BYPASS_BM>
+template <bool USE_BYPASS_BM, typename PosT>
 static __global__ void l2_scatter_query_parts_kernel(
     GpuSeqView seqX,
     int shift_bits,
@@ -1023,7 +1024,7 @@ static __global__ void l2_scatter_query_parts_kernel(
                 uint32_t s = (uint32_t)(__ffs((int)todo) - 1);
                 todo &= (todo - 1U);
                 uint32_t rel_x = (w << 5) + s;
-                uint32_t posX = key_layout.min_x + rel_x;
+                PosT posX = (PosT)(key_layout.min_x + (uint64_t)rel_x);
                 uint64_t w_lsb = load_32_2bit(seqX.bits, posX);
                 uint64_t kf = reverse_32_2bit_dev(w_lsb) >> rev_rshift;
                 uint64_t kr = (~w_lsb) & mask;
@@ -1054,7 +1055,7 @@ static __global__ void l2_scatter_query_parts_kernel(
                 uint32_t s = (uint32_t)(__ffs((int)todo) - 1);
                 todo &= (todo - 1U);
                 uint32_t rel_x = (w << 5) + s;
-                uint32_t posX = key_layout.min_x + rel_x;
+                PosT posX = (PosT)(key_layout.min_x + (uint64_t)rel_x);
                 uint64_t w_lsb = load_32_2bit(seqX.bits, posX);
                 uint64_t kf = reverse_32_2bit_dev(w_lsb) >> rev_rshift;
                 uint64_t kr = (~w_lsb) & mask;
@@ -1169,7 +1170,7 @@ static __global__ void l2_scatter_query_parts_kernel(
                         kr = (kr >> 2) | ((b ^ 3ULL) << rc_shift);
                         uint64_t cur_i = i + k;
                         if (++valid >= wl && cur_i >= t_start) {
-                            uint32_t posX = (uint32_t)(cur_i + 1ULL - (uint64_t)wl);
+                            uint64_t posX_64 = cur_i + 1ULL - (uint64_t)wl;
                             uint64_t sf = kf & eff_mask;
                             uint64_t sr = kr & eff_mask;
                             uint32_t x_strand = (sf <= sr) ? 0U : 1U;
@@ -1183,7 +1184,7 @@ static __global__ void l2_scatter_query_parts_kernel(
                             uint32_t bkt = (uint32_t)(h >> shift_bits) - bucket_base;
                             uint32_t part = bkt >> part_shift;
                             uint32_t slot = atomicAdd(&s_cnt[part], 1U);
-                            uint32_t rel_x = posX - key_layout.min_x;
+                            uint32_t rel_x = (uint32_t)(posX_64 - key_layout.min_x);
                             d_q_hash[slot] = h;
                             d_q_meta[slot] = (rel_x << 2) | ((uint32_t)is_pal << 1) | x_strand;
                         }
@@ -1199,12 +1200,13 @@ static __global__ void l2_scatter_query_parts_kernel(
     }
 }
 
+template <typename ValT, typename PosT>
 static __global__ void l2_probe_partitioned_kernel(
     GpuSeqView seqX,
     GpuSeqView seqY,
     const uint32_t * __restrict__ bucket_off,
     const uint32_t * __restrict__ idx_tags,
-    const uint32_t * __restrict__ idx_vals,
+    const ValT * __restrict__ idx_vals,
     const uint32_t * __restrict__ dropped_bitmap,
     int shift_bits,
     int tag_shift,
@@ -1279,70 +1281,70 @@ static __global__ void l2_probe_partitioned_kernel(
                 int rev_rshift = 64 - 2 * wl;
 
                 uint32_t meta = d_q_meta[q_idx];
-                uint32_t posX = key_layout.min_x + (meta >> 2);
+                PosT posX = (PosT)(key_layout.min_x + (uint64_t)(meta >> 2));
                 bool is_pal = ((meta >> 1) & 1U) != 0U;
                 uint32_t x_strand = meta & 1U;
 
                 uint64_t x_seed_lsb = load_32_2bit(seqX.bits, posX) & eff_mask;
-                bool prev_x_valid = !skip_lr && (posX > 0U) && !is_bit_set(seqX.invalid_bm, posX - 1U);
-                uint32_t prev_x_2bit = prev_x_valid ? base_2bit_dev(seqX.bits, posX - 1U) : 4U;
+                bool prev_x_valid = !skip_lr && (posX > (PosT)0) && !is_bit_set(seqX.invalid_bm, (PosT)(posX - (PosT)1));
+                uint32_t prev_x_2bit = prev_x_valid ? base_2bit_dev(seqX.bits, (PosT)(posX - (PosT)1)) : 4U;
                 bool next_x_valid = !skip_lr && ((uint64_t)posX + (uint64_t)wl < seqX.len) &&
-                                    !is_bit_set(seqX.invalid_bm, posX + (uint32_t)wl);
-                uint32_t next_x_2bit = next_x_valid ? base_2bit_dev(seqX.bits, posX + (uint32_t)wl) : 4U;
+                                    !is_bit_set(seqX.invalid_bm, (PosT)(posX + (PosT)wl));
+                uint32_t next_x_2bit = next_x_valid ? base_2bit_dev(seqX.bits, (PosT)(posX + (PosT)wl)) : 4U;
 
                 while (j < en && __ldg(&idx_tags[j]) == tag) {
-                    uint32_t ps = __ldg(&idx_vals[j]);
-                    uint32_t posY_orig = ps >> 1;
-                    uint32_t y_strand = ps & 1U;
+                    ValT ps = __ldg(&idx_vals[j]);
+                    PosT posY_orig = (PosT)(ps >> 1);
+                    uint32_t y_strand = (uint32_t)ps & 1U;
                     uint64_t y_word = load_32_2bit(seqY.bits, posY_orig);
 
                     if (is_pal || (x_strand == y_strand)) {
                         if (((y_word ^ x_seed_lsb) & eff_mask) == 0ULL) {
                             bool emit = skip_lr;
                             if (!emit) {
-                                bool left_ext = prev_x_valid && (posY_orig > 0U) &&
-                                                !is_bit_set(seqY.invalid_bm, posY_orig - 1U) &&
-                                                (base_2bit_dev(seqY.bits, posY_orig - 1U) == prev_x_2bit) &&
-                                                !is_bit_set(dropped_bitmap, posY_orig - 1U);
+                                bool left_ext = prev_x_valid && (posY_orig > (PosT)0) &&
+                                                !is_bit_set(seqY.invalid_bm, (PosT)(posY_orig - (PosT)1)) &&
+                                                (base_2bit_dev(seqY.bits, (PosT)(posY_orig - (PosT)1)) == prev_x_2bit) &&
+                                                !is_bit_set(dropped_bitmap, (PosT)(posY_orig - (PosT)1));
                                 if (!left_ext) {
                                     emit = true;
                                 } else {
                                     bool right_ext = next_x_valid && ((uint64_t)posY_orig + (uint64_t)wl < seqY.len) &&
-                                                     !is_bit_set(seqY.invalid_bm, posY_orig + (uint32_t)wl) &&
-                                                     (base_2bit_dev(seqY.bits, posY_orig + (uint32_t)wl) == next_x_2bit) &&
-                                                     !is_bit_set(dropped_bitmap, posY_orig + 1U);
+                                                     !is_bit_set(seqY.invalid_bm, (PosT)(posY_orig + (PosT)wl)) &&
+                                                     (base_2bit_dev(seqY.bits, (PosT)(posY_orig + (PosT)wl)) == next_x_2bit) &&
+                                                     !is_bit_set(dropped_bitmap, (PosT)(posY_orig + (PosT)1));
                                     emit = !right_ext;
                                 }
                             }
                             if (emit) {
                                 stage_hit_dev(s_hits, &s_cnt, out_hits, hit_count, max_hits,
-                                              pack_hit_key_tile(key_layout, 0U, posX, posY_orig));
+                                              pack_hit_key_tile<PosT>(key_layout, 0U, posX, posY_orig));
                             }
                         }
                     }
                     if (compare_reverse && (is_pal || (x_strand != y_strand))) {
                         uint64_t y_rc_lsb = (~reverse_32_2bit_dev(y_word)) >> rev_rshift;
                         if (((y_rc_lsb ^ x_seed_lsb) & eff_mask) == 0ULL) {
-                            uint32_t posY_rc = (uint32_t)(seqY.len - (uint64_t)posY_orig - (uint64_t)wl);
+                            PosT posY_rc = (PosT)(seqY.len - (uint64_t)posY_orig - (uint64_t)wl);
                             bool emit = skip_lr;
                             if (!emit) {
-                                bool left_ext = prev_x_valid && (posY_rc > 0U) &&
-                                                !is_bit_set(seqY.invalid_bm, posY_orig + (uint32_t)wl) &&
-                                                ((base_2bit_dev(seqY.bits, posY_orig + (uint32_t)wl) ^ 3U) == prev_x_2bit) &&
-                                                !is_bit_set(dropped_bitmap, posY_orig + 1U);
+                                bool left_ext = prev_x_valid && (posY_rc > (PosT)0) &&
+                                                !is_bit_set(seqY.invalid_bm, (PosT)(posY_orig + (PosT)wl)) &&
+                                                ((base_2bit_dev(seqY.bits, (PosT)(posY_orig + (PosT)wl)) ^ 3U) == prev_x_2bit) &&
+                                                !is_bit_set(dropped_bitmap, (PosT)(posY_orig + (PosT)1));
                                 if (!left_ext) {
                                     emit = true;
                                 } else {
-                                    bool right_ext = next_x_valid && (posY_orig > 0U) &&
-                                                     !is_bit_set(seqY.invalid_bm, posY_orig - 1U) &&
-                                                     ((base_2bit_dev(seqY.bits, posY_orig - 1U) ^ 3U) == next_x_2bit) &&
-                                                     !is_bit_set(dropped_bitmap, posY_orig - 1U);
+                                    bool right_ext = next_x_valid && (posY_orig > (PosT)0) &&
+                                                     !is_bit_set(seqY.invalid_bm, (PosT)(posY_orig - (PosT)1)) &&
+                                                     ((base_2bit_dev(seqY.bits, (PosT)(posY_orig - (PosT)1)) ^ 3U) == next_x_2bit) &&
+                                                     !is_bit_set(dropped_bitmap, (PosT)(posY_orig - (PosT)1));
                                     emit = !right_ext;
                                 }
                             }
                             if (emit) {
                                 stage_hit_dev(s_hits, &s_cnt, out_hits, hit_count, max_hits,
-                                              pack_hit_key_tile(key_layout, 1U, posX, posY_rc));
+                                              pack_hit_key_tile<PosT>(key_layout, 1U, posX, posY_rc));
                             }
                         }
                     }
@@ -1375,10 +1377,8 @@ static __global__ void l2_probe_partitioned_kernel(
     }
 }
 
-/* W3-F15b: 0-stack BLAST/LASTZ sorted-diagonal two-hit filter kernel.
- * Checks backward on the same (strand, diag) for any prior non-overlapping hit within
- * [wl, wl + two_hit_window], plus a 4-instruction backward self-2hit check for contiguous
- * L/R-maximal MEMs (L >= 2*wl) whose interior seeds were suppressed. */
+/* W3-F15b: 0-stack BLAST/LASTZ sorted-diagonal two-hit filter kernel. */
+template <typename PosT>
 static __global__ void two_hit_filter_kernel(
     const uint64_t * __restrict__ sorted_hits,
     uint32_t n_hits,
@@ -1402,7 +1402,7 @@ static __global__ void two_hit_filter_kernel(
     uint64_t max_dist = wl_u64 + (uint64_t)two_hit_window;
     uint8_t keep = gecko_two_hit_scan_backward(sorted_hits, i, lay, wl_u64, max_dist);
     if (!keep && check_self_prev) {
-        keep = gecko_two_hit_self_prev(
+        keep = gecko_two_hit_self_prev<PosT>(
             sorted_hits[i], lay, wl,
             seqX_bits, seqX_invalid_bm,
             seqY_bits, seqY_invalid_bm, seqY_rc_bits,
@@ -1411,11 +1411,13 @@ static __global__ void two_hit_filter_kernel(
     out_flags[i] = keep;
 }
 
-uint32_t gpu_query_tile_left_maximal(
+template <typename ValT, typename PosT>
+static uint32_t gpu_query_tile_left_maximal_impl(
     const GpuSeqView &seqX,
     const GpuSeqView &seqY,
     const GpuSeqView &seqY_rc,
     const GpuRefIndex &idx,
+    const ValT *idx_vals,
     int wl,
     uint64_t seed_mask,
     bool compare_reverse,
@@ -1440,7 +1442,8 @@ uint32_t gpu_query_tile_left_maximal(
     uint64_t *out_valid_q,
     uint64_t *out_bypassed_q,
     uint32_t *out_two_hit_dropped,
-    GeckoCudaProfile *prof
+    GeckoCudaProfile *prof,
+    cudaStream_t stream
 ) {
     out_overflowed = false;
     out_raw_leftmax = 0U;
@@ -1456,7 +1459,7 @@ uint32_t gpu_query_tile_left_maximal(
     if (num_pos == 0U) return 0U;
 
     /* Zero d_hit_count ONCE per tile (both l2_pre_bypass and l2_probe append to d_hits) */
-    CUDA_CHECK_VOID(cudaMemset(d_hit_count, 0, sizeof(uint32_t)));
+    CUDA_CHECK_VOID(cudaMemsetAsync(d_hit_count, 0, sizeof(uint32_t), stream));
 
     uint64_t tile_len = tile_end - tile_start;
     bool ran_l2_part = false;
@@ -1502,15 +1505,15 @@ uint32_t gpu_query_tile_left_maximal(
                 if (use_pre_bypass) {
                     uint32_t *use_stats = (out_valid_q && out_bypassed_q && d_stats_buf) ? d_stats_buf : nullptr;
                     if (use_stats) {
-                        CUDA_CHECK_VOID(cudaMemset(use_stats, 0, 2 * sizeof(uint32_t)));
+                        CUDA_CHECK_VOID(cudaMemsetAsync(use_stats, 0, 2 * sizeof(uint32_t), stream));
                     }
                     uint32_t n_threads_bp = (bp_words + 3U) >> 2;
                     uint32_t grid_bp = (n_threads_bp + 255U) >> 8;
                     {
-                        CudaEventScope ev(prof, prof ? &prof->l2_pre_bypass_ms : nullptr);
-                        l2_pre_bypass_kernel<<<grid_bp, 256>>>(
+                        CudaEventScope ev(prof, prof ? &prof->l2_pre_bypass_ms : nullptr, stream);
+                        l2_pre_bypass_kernel<ValT, PosT><<<grid_bp, 256, 0, stream>>>(
                             seqX, seqY,
-                            idx.d_bucket_off, idx.d_tags, idx.d_vals,
+                            idx.d_bucket_off, idx.d_tags, idx_vals,
                             idx.d_dropped_bitmap, idx.d_ref_non_unique_bm,
                             idx.shift_bits, idx.tag_shift, idx.bucket_base,
                             wl, compare_reverse, num_pos, bp_words, key_layout,
@@ -1519,52 +1522,54 @@ uint32_t gpu_query_tile_left_maximal(
                     }
                     if (use_stats) {
                         uint32_t h_stats[2] = {0U, 0U};
-                        CUDA_CHECK_VOID(cudaMemcpy(h_stats, use_stats, 2 * sizeof(uint32_t), cudaMemcpyDeviceToHost));
+                        CUDA_CHECK_VOID(cudaMemcpyAsync(h_stats, use_stats, 2 * sizeof(uint32_t), cudaMemcpyDeviceToHost, stream));
+                        CUDA_CHECK_VOID(cudaStreamSynchronize(stream));
                         *out_valid_q = (uint64_t)h_stats[0];
                         *out_bypassed_q = (uint64_t)h_stats[1];
                     }
                 }
 
-                CUDA_CHECK_VOID(cudaMemset(d_part_counts, 0, (size_t)plan.P * sizeof(uint32_t)));
+                CUDA_CHECK_VOID(cudaMemsetAsync(d_part_counts, 0, (size_t)plan.P * sizeof(uint32_t), stream));
                 uint32_t grid_p1 = use_pre_bypass
                     ? (((bp_words + 1U) >> 1) + 255U) >> 8
                     : (uint32_t)((((tile_len + 63ULL) / 64ULL) + 255ULL) / 256ULL);
 
                 {
-                    CudaEventScope ev(prof, prof ? &prof->l2_count_ms : nullptr);
+                    CudaEventScope ev(prof, prof ? &prof->l2_count_ms : nullptr, stream);
                     if (use_pre_bypass) {
-                        l2_count_query_parts_kernel<true><<<grid_p1, 256>>>(
+                        l2_count_query_parts_kernel<true, PosT><<<grid_p1, 256, 0, stream>>>(
                             seqX, idx.shift_bits, idx.part_start, idx.part_end, idx.bucket_base,
                             plan.P, plan.part_shift, wl, seed_mask, tile_start, tile_end,
                             key_layout, d_q_bypass_bm, bp_words, d_part_counts);
                     } else {
-                        l2_count_query_parts_kernel<false><<<grid_p1, 256>>>(
+                        l2_count_query_parts_kernel<false, PosT><<<grid_p1, 256, 0, stream>>>(
                             seqX, idx.shift_bits, idx.part_start, idx.part_end, idx.bucket_base,
                             plan.P, plan.part_shift, wl, seed_mask, tile_start, tile_end,
                             key_layout, nullptr, 0U, d_part_counts);
                     }
                     CUDA_CHECK_VOID(cudaGetLastError());
 
-                    l2_prefix_sum_parts_kernel<<<1, 256>>>(
+                    l2_prefix_sum_parts_kernel<<<1, 256, 0, stream>>>(
                         d_part_counts, plan.P, d_part_offsets, d_part_cursor, d_part_block_off, d_totals);
                     CUDA_CHECK_VOID(cudaGetLastError());
                 }
 
                 uint32_t h_totals[2] = {0U, 0U};
-                CUDA_CHECK_VOID(cudaMemcpy(h_totals, d_totals, 2 * sizeof(uint32_t), cudaMemcpyDeviceToHost));
+                CUDA_CHECK_VOID(cudaMemcpyAsync(h_totals, d_totals, 2 * sizeof(uint32_t), cudaMemcpyDeviceToHost, stream));
+                CUDA_CHECK_VOID(cudaStreamSynchronize(stream));
 
                 /* CRITICAL: When h_totals[0] == 0U (e.g. 100% bypassed by l2_pre_bypass_kernel),
                  * skip scatter & probe and FALL THROUGH to read d_hit_count + SortKeys! */
                 if (h_totals[0] > 0U && h_totals[1] > 0U) {
                     {
-                        CudaEventScope ev(prof, prof ? &prof->l2_scatter_ms : nullptr);
+                        CudaEventScope ev(prof, prof ? &prof->l2_scatter_ms : nullptr, stream);
                         if (use_pre_bypass) {
-                            l2_scatter_query_parts_kernel<true><<<grid_p1, 256>>>(
+                            l2_scatter_query_parts_kernel<true, PosT><<<grid_p1, 256, 0, stream>>>(
                                 seqX, idx.shift_bits, idx.part_start, idx.part_end, idx.bucket_base,
                                 plan.P, plan.part_shift, wl, seed_mask, tile_start, tile_end,
                                 key_layout, d_q_bypass_bm, bp_words, d_part_cursor, d_q_hash, d_q_meta);
                         } else {
-                            l2_scatter_query_parts_kernel<false><<<grid_p1, 256>>>(
+                            l2_scatter_query_parts_kernel<false, PosT><<<grid_p1, 256, 0, stream>>>(
                                 seqX, idx.shift_bits, idx.part_start, idx.part_end, idx.bucket_base,
                                 plan.P, plan.part_shift, wl, seed_mask, tile_start, tile_end,
                                 key_layout, nullptr, 0U, d_part_cursor, d_q_hash, d_q_meta);
@@ -1573,10 +1578,10 @@ uint32_t gpu_query_tile_left_maximal(
                     }
 
                     {
-                        CudaEventScope ev(prof, prof ? &prof->l2_probe_ms : nullptr);
-                        l2_probe_partitioned_kernel<<<h_totals[1], 256>>>(
+                        CudaEventScope ev(prof, prof ? &prof->l2_probe_ms : nullptr, stream);
+                        l2_probe_partitioned_kernel<ValT, PosT><<<h_totals[1], 256, 0, stream>>>(
                             seqX, seqY,
-                            idx.d_bucket_off, idx.d_tags, idx.d_vals, idx.d_dropped_bitmap,
+                            idx.d_bucket_off, idx.d_tags, idx_vals, idx.d_dropped_bitmap,
                             idx.shift_bits, idx.tag_shift, idx.part_start, idx.part_end, idx.bucket_base,
                             plan.P, wl, seed_mask, compare_reverse, idx.has_global_dropped_bm,
                             key_layout, d_part_offsets, d_part_block_off, d_q_hash, d_q_meta,
@@ -1597,31 +1602,31 @@ uint32_t gpu_query_tile_left_maximal(
 
         uint32_t *use_stats = (out_valid_q && out_bypassed_q && d_stats_buf) ? d_stats_buf : nullptr;
         if (use_stats) {
-            CUDA_CHECK_VOID(cudaMemset(use_stats, 0, 2 * sizeof(uint32_t)));
+            CUDA_CHECK_VOID(cudaMemsetAsync(use_stats, 0, 2 * sizeof(uint32_t), stream));
         }
 
         {
-            CudaEventScope ev(prof, prof ? &prof->mono_probe_ms : nullptr);
+            CudaEventScope ev(prof, prof ? &prof->mono_probe_ms : nullptr, stream);
             if (idx.is_direct_csr) {
-                query_left_maximal_kernel<true, false><<<grid, 256>>>(
+                query_left_maximal_kernel<true, false, ValT, PosT><<<grid, 256, 0, stream>>>(
                     seqX, seqY,
-                    idx.d_bucket_off, nullptr, idx.d_vals, idx.d_dropped_bitmap, nullptr,
+                    idx.d_bucket_off, nullptr, idx_vals, idx.d_dropped_bitmap, nullptr,
                     0, 0, 0U, 256U, 0U,
                     wl, seed_mask, compare_reverse, idx.has_global_dropped_bm,
                     tile_start, tile_end, num_waves, key_layout,
                     d_hits, d_hit_count, max_hits, use_stats);
             } else if (idx.d_ref_non_unique_bm != nullptr) {
-                query_left_maximal_kernel<false, true><<<grid, 256>>>(
+                query_left_maximal_kernel<false, true, ValT, PosT><<<grid, 256, 0, stream>>>(
                     seqX, seqY,
-                    idx.d_bucket_off, idx.d_tags, idx.d_vals, idx.d_dropped_bitmap, idx.d_ref_non_unique_bm,
+                    idx.d_bucket_off, idx.d_tags, idx_vals, idx.d_dropped_bitmap, idx.d_ref_non_unique_bm,
                     idx.shift_bits, idx.tag_shift, idx.part_start, idx.part_end, idx.bucket_base,
                     wl, seed_mask, compare_reverse, idx.has_global_dropped_bm,
                     tile_start, tile_end, num_waves, key_layout,
                     d_hits, d_hit_count, max_hits, use_stats);
             } else {
-                query_left_maximal_kernel<false, false><<<grid, 256>>>(
+                query_left_maximal_kernel<false, false, ValT, PosT><<<grid, 256, 0, stream>>>(
                     seqX, seqY,
-                    idx.d_bucket_off, idx.d_tags, idx.d_vals, idx.d_dropped_bitmap, nullptr,
+                    idx.d_bucket_off, idx.d_tags, idx_vals, idx.d_dropped_bitmap, nullptr,
                     idx.shift_bits, idx.tag_shift, idx.part_start, idx.part_end, idx.bucket_base,
                     wl, seed_mask, compare_reverse, idx.has_global_dropped_bm,
                     tile_start, tile_end, num_waves, key_layout,
@@ -1632,14 +1637,16 @@ uint32_t gpu_query_tile_left_maximal(
 
         if (use_stats) {
             uint32_t h_stats[2] = {0U, 0U};
-            CUDA_CHECK_VOID(cudaMemcpy(h_stats, use_stats, 2 * sizeof(uint32_t), cudaMemcpyDeviceToHost));
+            CUDA_CHECK_VOID(cudaMemcpyAsync(h_stats, use_stats, 2 * sizeof(uint32_t), cudaMemcpyDeviceToHost, stream));
+            CUDA_CHECK_VOID(cudaStreamSynchronize(stream));
             *out_valid_q = (uint64_t)h_stats[0];
             *out_bypassed_q = (uint64_t)h_stats[1];
         }
     }
 
     uint32_t h_nhits = 0U;
-    CUDA_CHECK_VOID(cudaMemcpy(&h_nhits, d_hit_count, sizeof(uint32_t), cudaMemcpyDeviceToHost));
+    CUDA_CHECK_VOID(cudaMemcpyAsync(&h_nhits, d_hit_count, sizeof(uint32_t), cudaMemcpyDeviceToHost, stream));
+    CUDA_CHECK_VOID(cudaStreamSynchronize(stream));
     if (h_nhits > max_hits) {
         out_overflowed = true;
         return 0U;
@@ -1659,25 +1666,22 @@ uint32_t gpu_query_tile_left_maximal(
     uint64_t *sorted_buf = d_hits;
     uint64_t *alt_buf = d_hits_sorted;
 
-    /* F14 + W3-F11b: Tile-relative bit-bounded CUB DoubleBuffer SortKeys (CCCL 3.0 safe 6-arg).
-     * Hands Current() to extend and Alternate() as d_long_seeds with zero extra VRAM and zero
-     * min_gap heuristic loss. */
+    /* F14 + W3-F11b: Tile-relative bit-bounded CUB DoubleBuffer SortKeys */
     if (h_nhits > 1U) {
         int end_bit = (int)key_layout.end_bit;
         cub::DoubleBuffer<uint64_t> d_keys_buf(d_hits, d_hits_sorted);
         size_t sort_bytes = 0;
-        cub::DeviceRadixSort::SortKeys(nullptr, sort_bytes, d_keys_buf, (int)h_nhits, 0, end_bit);
+        cub::DeviceRadixSort::SortKeys(nullptr, sort_bytes, d_keys_buf, (int)h_nhits, 0, end_bit, stream);
         gpu_ensure_cub_temp(d_cub_temp, cub_temp_cap, sort_bytes);
         {
-            CudaEventScope ev(prof, prof ? &prof->sort_hits_ms : nullptr);
-            cub::DeviceRadixSort::SortKeys(d_cub_temp, sort_bytes, d_keys_buf, (int)h_nhits, 0, end_bit);
+            CudaEventScope ev(prof, prof ? &prof->sort_hits_ms : nullptr, stream);
+            cub::DeviceRadixSort::SortKeys(d_cub_temp, sort_bytes, d_keys_buf, (int)h_nhits, 0, end_bit, stream);
         }
         sorted_buf = d_keys_buf.Current();
         alt_buf = d_keys_buf.Alternate();
     }
 
-    /* W3-F15b: Optional sorted-diagonal --two-hit [WINDOW] filter using idle d_out_frags as
-     * 1-byte/hit flag buffer (0 B extra permanent VRAM; frags_cap * 24 >= 3 * max_hits bytes). */
+    /* W3-F15b: Optional sorted-diagonal --two-hit [WINDOW] filter using idle d_out_frags */
     if (two_hit_window > 0U) {
         uint64_t span_mask = (wl == 32) ? ~0ULL : ((1ULL << (2 * wl)) - 1ULL);
         bool is_spaced = (seed_mask != 0ULL && seed_mask != span_mask);
@@ -1687,12 +1691,12 @@ uint32_t gpu_query_tile_left_maximal(
 
         size_t sel_bytes = 0;
         cub::DeviceSelect::Flagged(
-            nullptr, sel_bytes, sorted_buf, d_flags, alt_buf, d_hit_count, (int)h_nhits);
+            nullptr, sel_bytes, sorted_buf, d_flags, alt_buf, d_hit_count, (int)h_nhits, stream);
         gpu_ensure_cub_temp(d_cub_temp, cub_temp_cap, sel_bytes);
 
         {
-            CudaEventScope ev(prof, prof ? &prof->two_hit_ms : nullptr);
-            two_hit_filter_kernel<<<(h_nhits + 255U) / 256U, 256>>>(
+            CudaEventScope ev(prof, prof ? &prof->two_hit_ms : nullptr, stream);
+            two_hit_filter_kernel<PosT><<<(h_nhits + 255U) / 256U, 256, 0, stream>>>(
                 sorted_buf, h_nhits, key_layout, wl, two_hit_window, check_self_prev,
                 seqX.bits, seqX.invalid_bm,
                 seqY.bits, seqY.invalid_bm, seqY_rc.bits,
@@ -1700,11 +1704,12 @@ uint32_t gpu_query_tile_left_maximal(
             CUDA_CHECK_VOID(cudaGetLastError());
 
             cub::DeviceSelect::Flagged(
-                d_cub_temp, sel_bytes, sorted_buf, d_flags, alt_buf, d_hit_count, (int)h_nhits);
+                d_cub_temp, sel_bytes, sorted_buf, d_flags, alt_buf, d_hit_count, (int)h_nhits, stream);
         }
 
         uint32_t h_kept = 0U;
-        CUDA_CHECK_VOID(cudaMemcpy(&h_kept, d_hit_count, sizeof(uint32_t), cudaMemcpyDeviceToHost));
+        CUDA_CHECK_VOID(cudaMemcpyAsync(&h_kept, d_hit_count, sizeof(uint32_t), cudaMemcpyDeviceToHost, stream));
+        CUDA_CHECK_VOID(cudaStreamSynchronize(stream));
         if (out_two_hit_dropped) {
             *out_two_hit_dropped = h_nhits - h_kept;
         }
@@ -1716,4 +1721,64 @@ uint32_t gpu_query_tile_left_maximal(
     out_sorted_hits = sorted_buf;
     out_alt_buf = alt_buf;
     return h_nhits;
+}
+
+uint32_t gpu_query_tile_left_maximal(
+    const GpuSeqView &seqX,
+    const GpuSeqView &seqY,
+    const GpuSeqView &seqY_rc,
+    const GpuRefIndex &idx,
+    int wl,
+    uint64_t seed_mask,
+    bool compare_reverse,
+    uint32_t two_hit_window,
+    uint64_t tile_start,
+    uint64_t tile_end,
+    HitKeyLayout key_layout,
+    int l2_cache_bytes,
+    int query_mode,
+    uint32_t *d_stats_buf,
+    uint64_t *d_hits,
+    uint64_t *d_hits_sorted,
+    GpuFrag *d_out_frags,
+    uint32_t *d_hit_count,
+    void *&d_cub_temp,
+    size_t &cub_temp_cap,
+    uint32_t max_hits,
+    uint32_t &out_raw_leftmax,
+    bool &out_overflowed,
+    uint64_t *&out_sorted_hits,
+    uint64_t *&out_alt_buf,
+    bool use_wide_coords,
+    uint64_t *out_valid_q,
+    uint64_t *out_bypassed_q,
+    uint32_t *out_two_hit_dropped,
+    GeckoCudaProfile *prof,
+    cudaStream_t stream
+) {
+    if (!idx.is_wide_vals && !use_wide_coords) {
+        return gpu_query_tile_left_maximal_impl<uint32_t, uint32_t>(
+            seqX, seqY, seqY_rc, idx, idx.d_vals, wl, seed_mask, compare_reverse,
+            two_hit_window, tile_start, tile_end, key_layout, l2_cache_bytes, query_mode,
+            d_stats_buf, d_hits, d_hits_sorted, d_out_frags, d_hit_count,
+            d_cub_temp, cub_temp_cap, max_hits, out_raw_leftmax, out_overflowed,
+            out_sorted_hits, out_alt_buf, out_valid_q, out_bypassed_q,
+            out_two_hit_dropped, prof, stream);
+    } else if (!idx.is_wide_vals) {
+        return gpu_query_tile_left_maximal_impl<uint32_t, uint64_t>(
+            seqX, seqY, seqY_rc, idx, idx.d_vals, wl, seed_mask, compare_reverse,
+            two_hit_window, tile_start, tile_end, key_layout, l2_cache_bytes, query_mode,
+            d_stats_buf, d_hits, d_hits_sorted, d_out_frags, d_hit_count,
+            d_cub_temp, cub_temp_cap, max_hits, out_raw_leftmax, out_overflowed,
+            out_sorted_hits, out_alt_buf, out_valid_q, out_bypassed_q,
+            out_two_hit_dropped, prof, stream);
+    } else {
+        return gpu_query_tile_left_maximal_impl<uint64_t, uint64_t>(
+            seqX, seqY, seqY_rc, idx, idx.d_vals64, wl, seed_mask, compare_reverse,
+            two_hit_window, tile_start, tile_end, key_layout, l2_cache_bytes, query_mode,
+            d_stats_buf, d_hits, d_hits_sorted, d_out_frags, d_hit_count,
+            d_cub_temp, cub_temp_cap, max_hits, out_raw_leftmax, out_overflowed,
+            out_sorted_hits, out_alt_buf, out_valid_q, out_bypassed_q,
+            out_two_hit_dropped, prof, stream);
+    }
 }

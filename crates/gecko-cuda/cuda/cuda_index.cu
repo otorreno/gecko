@@ -8,8 +8,12 @@
  * freq_limit compaction + fused word-coalesced 1-bit dropped bitmap + inverted
  * 1-bit non-unique/palindromic ref k-mer bitmap (W3-F13a), fused
  * thrust::transform_iterator tag selection, and warp-aggregated pure-GPU CSR scan.
+ *
+ * Dual-path ValT = uint32_t (< 2^31 bp fast path) | uint64_t (>= 2^31 bp wide path)
+ * + fully stream-aware (cudaStream_t) execution for multi-stream concurrency.
  */
 
+#include <type_traits>
 #include <utility>
 #include <cub/cub.cuh>
 #include <thrust/iterator/transform_iterator.h>
@@ -34,7 +38,7 @@ static __global__ void revcomp_2bit_kernel(
 
     uint64_t out_end = (uint64_t)(w + 1U) * 32ULL;
     if (out_end <= len) {
-        uint32_t src_start = (uint32_t)(len - out_end);
+        uint64_t src_start = len - out_end;
         uint64_t fwd = load_32_2bit(src_bits, src_start);
         dst_bits[w] = ~reverse_32_2bit_dev(fwd);
     } else {
@@ -60,7 +64,7 @@ static __global__ void rev_bitmap_kernel(
 
     uint64_t out_end = (uint64_t)(w + 1U) * 32ULL;
     if (out_end <= len) {
-        uint32_t src_start = (uint32_t)(len - out_end);
+        uint64_t src_start = len - out_end;
         uint32_t fwd = load_32_1bit(src_bm, src_start);
         dst_bm[w] = __brev(fwd);
     } else {
@@ -70,14 +74,14 @@ static __global__ void rev_bitmap_kernel(
     }
 }
 
-/* W3-F12b: Warp-cooperative GPU run-to-bitmap kernel.
+/* W3-F12b: Warp-cooperative GPU run-to-bitmap kernel (supports >2.1 Gb runs).
  * Boundary partial words use atomicOr; strictly interior words belong exclusively
  * to this run (32-bp aligned splits + disjoint sorted runs) and use direct 0xFFFFFFFFU
  * stores. Long runs (> 16 interior words) are filled cooperatively across all 32 warp lanes. */
 static __global__ void fill_runs_bitmap_kernel(
     const GeckoRun * __restrict__ runs,
     uint32_t n_runs,
-    uint32_t len,
+    uint64_t len,
     uint32_t * __restrict__ bm
 ) {
     uint32_t idx = blockIdx.x * blockDim.x + threadIdx.x;
@@ -123,7 +127,7 @@ static __global__ void count_valid_kmers_kernel(
     GpuSeqView seq,
     int wl,
     uint32_t num_chunks,
-    uint32_t * __restrict__ chunk_counts
+    uint64_t * __restrict__ chunk_counts
 ) {
     uint32_t cid = blockIdx.x * blockDim.x + threadIdx.x;
     if (cid >= num_chunks) return;
@@ -135,7 +139,7 @@ static __global__ void count_valid_kmers_kernel(
     uint64_t scan_from = (c_start >= (uint64_t)(wl - 1)) ? (c_start - (uint64_t)(wl - 1)) : 0ULL;
     if (!seq.invalid_bm) {
         uint64_t first_emit = (c_start >= (uint64_t)(wl - 1)) ? c_start : (uint64_t)(wl - 1);
-        chunk_counts[cid] = (c_end > first_emit) ? (uint32_t)(c_end - first_emit) : 0U;
+        chunk_counts[cid] = (c_end > first_emit) ? (c_end - first_emit) : 0ULL;
         return;
     }
 
@@ -175,7 +179,7 @@ static __global__ void count_valid_kmers_kernel(
         }
         i += avail;
     }
-    chunk_counts[cid] = cnt;
+    chunk_counts[cid] = (uint64_t)cnt;
 }
 
 static __global__ void count_valid_kmers_slab_kernel(
@@ -185,7 +189,7 @@ static __global__ void count_valid_kmers_slab_kernel(
     uint32_t part_start,
     uint32_t part_end,
     uint32_t num_chunks,
-    uint32_t * __restrict__ chunk_counts
+    uint64_t * __restrict__ chunk_counts
 ) {
     uint32_t cid = blockIdx.x * blockDim.x + threadIdx.x;
     if (cid >= num_chunks) return;
@@ -239,29 +243,29 @@ static __global__ void count_valid_kmers_slab_kernel(
         }
         i += avail;
     }
-    chunk_counts[cid] = cnt;
+    chunk_counts[cid] = (uint64_t)cnt;
 }
 
 /* F15: CTA-cooperative coalesced k-mer extractor (1 CTA = 1 4,096-bp chunk,
- * 4 sequential 1,024-bp waves, compile-time r=0..3 register staging => 0 B stack,
- * 12.1 KiB smem for Hash-CSR / 8.1 KiB for Direct-CSR => 100% smem occupancy). */
-template <typename KeyT, bool IS_DIRECT>
+ * 4 sequential 1,024-bp waves, compile-time r=0..3 register staging => 0 B stack).
+ * Templated on ValT = uint32_t (fast path) | uint64_t (wide >2.1 Gb path). */
+template <typename KeyT, typename ValT, bool IS_DIRECT>
 static __global__ void extract_kmers_coalesced_kernel(
     GpuSeqView seq,
     int wl,
     uint64_t eff_mask,
     uint32_t part_start,
     uint32_t part_end,
-    const uint32_t * __restrict__ chunk_offsets,
+    const uint64_t * __restrict__ chunk_offsets,
     KeyT * __restrict__ out_keys,
-    uint32_t * __restrict__ out_vals
+    ValT * __restrict__ out_vals
 ) {
     uint32_t cid = blockIdx.x;
-    uint32_t chunk_dst = chunk_offsets[cid];
-    if (chunk_dst == chunk_offsets[cid + 1U]) return; /* uniform across CTA */
+    uint32_t chunk_dst = (uint32_t)chunk_offsets[cid];
+    if (chunk_dst == (uint32_t)chunk_offsets[cid + 1U]) return; /* uniform across CTA */
 
     __shared__ KeyT s_keys[1024];
-    __shared__ uint32_t s_vals[1024];
+    __shared__ ValT s_vals[1024];
     __shared__ uint32_t s_warp_totals[8];
     __shared__ uint32_t s_warp_prefix[8];
     __shared__ uint32_t s_wave_total;
@@ -287,14 +291,14 @@ static __global__ void extract_kmers_coalesced_kernel(
 
         uint64_t t_start = w_start + (uint64_t)tid * 4ULL;
         KeyT lk[4];
-        uint32_t lv[4];
+        ValT lv[4];
         uint32_t ok_mask = 0U;
 
         #pragma unroll
         for (uint32_t r = 0U; r < 4U; r++) {
             uint64_t cur_i = t_start + r;
             if (cur_i < w_end && cur_i >= (uint64_t)(wl - 1)) {
-                uint32_t pos = (uint32_t)(cur_i + 1ULL - (uint64_t)wl);
+                ValT pos = (ValT)(cur_i + 1ULL - (uint64_t)wl);
                 if (!seq.invalid_bm || (load_32_1bit(seq.invalid_bm, pos) & valid_mask_wl) == 0U) {
                     uint64_t w_lsb = load_32_2bit(seq.bits, pos);
                     uint64_t kf = reverse_32_2bit_dev(w_lsb) >> rev_rshift;
@@ -305,14 +309,14 @@ static __global__ void extract_kmers_coalesced_kernel(
                     uint64_t canon = strand ? sr : sf;
                     if constexpr (IS_DIRECT) {
                         lk[r] = (KeyT)canon;
-                        lv[r] = (pos << 1) | strand;
+                        lv[r] = (pos << 1) | (ValT)strand;
                         ok_mask |= (1U << r);
                     } else {
                         uint64_t h = fmix64(canon);
                         if (!part_filter ||
                             (((uint32_t)(h >> 56) >= part_start) && ((uint32_t)(h >> 56) < part_end))) {
                             lk[r] = (KeyT)h;
-                            lv[r] = (pos << 1) | strand;
+                            lv[r] = (pos << 1) | (ValT)strand;
                             ok_mask |= (1U << r);
                         }
                     }
@@ -372,10 +376,10 @@ static __global__ void extract_kmers_coalesced_kernel(
  * - Non-leaders of run_len >= 2 mark ref_non_unique_bm in O(1) parallel.
  * - ~90% unique non-palindromic k-mers (run_len == 1) do ZERO vals[i] loads and ZERO atomics.
  * - Accepts keep_flags == nullptr for gpu_build_global_dropped_bitmap (eliminates d_keep). */
-template <typename KeyT, bool IS_DIRECT>
+template <typename KeyT, typename ValT, bool IS_DIRECT>
 static __global__ void mark_freq_filter_kernel(
     const KeyT * __restrict__ keys,
-    const uint32_t * __restrict__ vals,
+    const ValT * __restrict__ vals,
     uint32_t n,
     uint32_t freq_limit,
     int wl,
@@ -392,8 +396,8 @@ static __global__ void mark_freq_filter_kernel(
     bool same_prev = (i > 0U && keys[i - 1U] == k);
     if (same_prev) {
         if (ref_non_unique_bm) {
-            uint32_t pos = vals[i] >> 1;
-            atomicOr(&ref_non_unique_bm[pos >> 5], 1U << (pos & 31U));
+            ValT pos = vals[i] >> 1;
+            atomicOr(&ref_non_unique_bm[(uint32_t)(pos >> 5)], 1U << ((uint32_t)pos & 31U));
         }
         return;
     }
@@ -406,8 +410,8 @@ static __global__ void mark_freq_filter_kernel(
                 ? is_palindromic_canon((uint64_t)k, wl, eff_mask)
                 : is_palindromic_canon(fmix64_inv((uint64_t)k), wl, eff_mask);
             if (is_pal) {
-                uint32_t pos = vals[i] >> 1;
-                atomicOr(&ref_non_unique_bm[pos >> 5], 1U << (pos & 31U));
+                ValT pos = vals[i] >> 1;
+                atomicOr(&ref_non_unique_bm[(uint32_t)(pos >> 5)], 1U << ((uint32_t)pos & 31U));
             }
         }
         return;
@@ -415,8 +419,8 @@ static __global__ void mark_freq_filter_kernel(
 
     /* Run leader of run_len >= 2: mark leader's own bit in ref_non_unique_bm */
     if (ref_non_unique_bm) {
-        uint32_t pos = vals[i] >> 1;
-        atomicOr(&ref_non_unique_bm[pos >> 5], 1U << (pos & 31U));
+        ValT pos = vals[i] >> 1;
+        atomicOr(&ref_non_unique_bm[(uint32_t)(pos >> 5)], 1U << ((uint32_t)pos & 31U));
     }
 
     uint32_t step = 1U;
@@ -444,7 +448,7 @@ static __global__ void mark_freq_filter_kernel(
 
     uint32_t c0 = 0U, c1 = 0U;
     for (uint32_t m = i; m < run_end; m++) {
-        if (vals[m] & 1U) c1++;
+        if ((uint32_t)vals[m] & 1U) c1++;
         else c0++;
         /* break (NOT return) so dropped_bitmap + any_dropped are still marked for every element! */
         if (c0 > freq_limit && c1 > freq_limit) break;
@@ -456,17 +460,17 @@ static __global__ void mark_freq_filter_kernel(
         if (any_dropped && *any_dropped == 0U) {
             *any_dropped = 1U;
         }
-        /* Single merged pass: set keep_flags (pre-zeroed) + word-coalesced dropped_bitmap REDG */
+        /* Single merged pass: set keep_flags (pre-zeroed) + word-coalesced dropped_bitmap */
         uint32_t cur_w = 0xFFFFFFFFU;
         uint32_t cur_mask = 0U;
         for (uint32_t m = i; m < run_end; m++) {
-            uint32_t v = vals[m];
-            uint8_t keep = (v & 1U) ? k1 : k0;
+            ValT v = vals[m];
+            uint8_t keep = ((uint32_t)v & 1U) ? k1 : k0;
             if (keep_flags && keep) keep_flags[m] = 1;
             if (!keep) {
-                uint32_t pos = v >> 1;
-                uint32_t w = pos >> 5;
-                uint32_t bit = 1U << (pos & 31U);
+                ValT pos = v >> 1;
+                uint32_t w = (uint32_t)(pos >> 5);
+                uint32_t bit = 1U << ((uint32_t)pos & 31U);
                 if (w == cur_w) {
                     cur_mask |= bit;
                 } else {
@@ -479,7 +483,7 @@ static __global__ void mark_freq_filter_kernel(
         if (cur_mask != 0U) atomicOr(&dropped_bitmap[cur_w], cur_mask);
     } else if (keep_flags && (k0 || k1)) {
         for (uint32_t m = i; m < run_end; m++) {
-            uint8_t keep = (vals[m] & 1U) ? k1 : k0;
+            uint8_t keep = ((uint32_t)vals[m] & 1U) ? k1 : k0;
             if (keep) keep_flags[m] = 1;
         }
     }
@@ -487,10 +491,10 @@ static __global__ void mark_freq_filter_kernel(
 
 /* F15 + W3-F13a: Warp-aggregated bucket count kernel via sm_70+ __match_any_sync.
  * Also writes 32-bit tags and inverted 1-bit ref_non_unique_bm inline on the zero-drop fast path. */
-template <typename KeyT, bool IS_DIRECT>
+template <typename KeyT, typename ValT, bool IS_DIRECT>
 static __global__ void count_kept_per_bucket_kernel(
     const KeyT * __restrict__ keys,
-    const uint32_t * __restrict__ vals,       /* non-null ONLY when keep_flags == nullptr */
+    const ValT * __restrict__ vals,           /* non-null ONLY when keep_flags == nullptr */
     const uint8_t * __restrict__ keep_flags,  /* non-null when freq_limit < n_valid */
     uint32_t n,
     int shift_bits,
@@ -532,8 +536,8 @@ static __global__ void count_kept_per_bucket_kernel(
                 : is_palindromic_canon(fmix64_inv((uint64_t)k), wl, eff_mask);
         }
         if (non_unique) {
-            uint32_t pos = vals[i] >> 1;
-            atomicOr(&ref_non_unique_bm[pos >> 5], 1U << (pos & 31U));
+            ValT pos = vals[i] >> 1;
+            atomicOr(&ref_non_unique_bm[(uint32_t)(pos >> 5)], 1U << ((uint32_t)pos & 31U));
         }
     }
 }
@@ -547,7 +551,7 @@ int gpu_fill_runs_bitmap(
 ) {
     if (!d_runs || !d_bm || n_runs == 0U || len == 0ULL) return 0;
     uint32_t grid = (n_runs + 255U) / 256U;
-    fill_runs_bitmap_kernel<<<grid, 256, 0, stream>>>(d_runs, n_runs, (uint32_t)len, d_bm);
+    fill_runs_bitmap_kernel<<<grid, 256, 0, stream>>>(d_runs, n_runs, len, d_bm);
     CUDA_CHECK(cudaGetLastError());
     return 0;
 }
@@ -558,16 +562,17 @@ void gpu_build_revcomp_2bit(
     const uint32_t *d_src_special_bm,
     uint32_t *d_dst_special_bm,
     uint64_t len,
-    GeckoCudaProfile *prof
+    GeckoCudaProfile *prof,
+    cudaStream_t stream
 ) {
     if (len == 0) return;
-    CudaEventScope ev(prof, prof ? &prof->revcomp_ms : nullptr);
+    CudaEventScope ev(prof, prof ? &prof->revcomp_ms : nullptr, stream);
     uint32_t n_words = (uint32_t)((len + 31ULL) / 32ULL);
     uint32_t grid = (n_words + 255U) / 256U;
-    revcomp_2bit_kernel<<<grid, 256>>>(d_src_bits, d_dst_bits, len, n_words);
+    revcomp_2bit_kernel<<<grid, 256, 0, stream>>>(d_src_bits, d_dst_bits, len, n_words);
     CUDA_CHECK_VOID(cudaGetLastError());
     if (d_src_special_bm && d_dst_special_bm) {
-        rev_bitmap_kernel<<<grid, 256>>>(d_src_special_bm, d_dst_special_bm, len, n_words);
+        rev_bitmap_kernel<<<grid, 256, 0, stream>>>(d_src_special_bm, d_dst_special_bm, len, n_words);
         CUDA_CHECK_VOID(cudaGetLastError());
     }
 }
@@ -577,9 +582,10 @@ uint64_t gpu_count_valid_kmers(
     int wl,
     void *&d_cub_temp,
     size_t &cub_temp_cap,
-    uint32_t *&out_d_chunk_offsets,
+    uint64_t *&out_d_chunk_offsets,
     uint32_t &out_num_chunks,
-    GeckoCudaProfile *prof
+    GeckoCudaProfile *prof,
+    cudaStream_t stream
 ) {
     out_d_chunk_offsets = nullptr;
     out_num_chunks = 0U;
@@ -588,33 +594,35 @@ uint64_t gpu_count_valid_kmers(
     uint32_t num_chunks = (uint32_t)((lenY + GECKO_EXTRACT_CHUNK_BP - 1) / GECKO_EXTRACT_CHUNK_BP);
     if (num_chunks == 0U) return 0ULL;
 
-    uint32_t *d_chunk_counts = nullptr;
-    uint32_t *d_chunk_offsets = nullptr;
-    CUDA_CHECK_VOID(cudaMalloc(&d_chunk_counts, (size_t)num_chunks * sizeof(uint32_t)));
-    CUDA_CHECK_VOID(cudaMalloc(&d_chunk_offsets, (size_t)(num_chunks + 1U) * sizeof(uint32_t)));
+    uint64_t *d_chunk_counts = nullptr;
+    uint64_t *d_chunk_offsets = nullptr;
+    CUDA_CHECK_VOID(cudaMalloc(&d_chunk_counts, (size_t)num_chunks * sizeof(uint64_t)));
+    CUDA_CHECK_VOID(cudaMalloc(&d_chunk_offsets, (size_t)(num_chunks + 1U) * sizeof(uint64_t)));
 
     size_t temp_bytes = 0;
-    cub::DeviceScan::ExclusiveSum(nullptr, temp_bytes, d_chunk_counts, d_chunk_offsets, (int)num_chunks);
+    cub::DeviceScan::ExclusiveSum(nullptr, temp_bytes, d_chunk_counts, d_chunk_offsets, (int)num_chunks, stream);
     gpu_ensure_cub_temp(d_cub_temp, cub_temp_cap, temp_bytes);
 
     {
-        CudaEventScope ev(prof, prof ? &prof->count_valid_ms : nullptr);
-        count_valid_kmers_kernel<<<(num_chunks + 255U) / 256U, 256>>>(
+        CudaEventScope ev(prof, prof ? &prof->count_valid_ms : nullptr, stream);
+        count_valid_kmers_kernel<<<(num_chunks + 255U) / 256U, 256, 0, stream>>>(
             seqY, wl, num_chunks, d_chunk_counts);
         CUDA_CHECK_VOID(cudaGetLastError());
-        cub::DeviceScan::ExclusiveSum(d_cub_temp, temp_bytes, d_chunk_counts, d_chunk_offsets, (int)num_chunks);
+        cub::DeviceScan::ExclusiveSum(d_cub_temp, temp_bytes, d_chunk_counts, d_chunk_offsets, (int)num_chunks, stream);
     }
 
-    uint32_t last_off = 0U, last_cnt = 0U;
-    CUDA_CHECK_VOID(cudaMemcpy(&last_off, d_chunk_offsets + (num_chunks - 1U), sizeof(uint32_t), cudaMemcpyDeviceToHost));
-    CUDA_CHECK_VOID(cudaMemcpy(&last_cnt, d_chunk_counts + (num_chunks - 1U), sizeof(uint32_t), cudaMemcpyDeviceToHost));
-    uint32_t total = last_off + last_cnt;
-    CUDA_CHECK_VOID(cudaMemcpy(d_chunk_offsets + num_chunks, &total, sizeof(uint32_t), cudaMemcpyHostToDevice));
+    uint64_t last_off = 0ULL, last_cnt = 0ULL;
+    CUDA_CHECK_VOID(cudaMemcpyAsync(&last_off, d_chunk_offsets + (num_chunks - 1U), sizeof(uint64_t), cudaMemcpyDeviceToHost, stream));
+    CUDA_CHECK_VOID(cudaMemcpyAsync(&last_cnt, d_chunk_counts + (num_chunks - 1U), sizeof(uint64_t), cudaMemcpyDeviceToHost, stream));
+    CUDA_CHECK_VOID(cudaStreamSynchronize(stream));
+    uint64_t total = last_off + last_cnt;
+    CUDA_CHECK_VOID(cudaMemcpyAsync(d_chunk_offsets + num_chunks, &total, sizeof(uint64_t), cudaMemcpyHostToDevice, stream));
+    CUDA_CHECK_VOID(cudaStreamSynchronize(stream));
     CUDA_CHECK_VOID(cudaFree(d_chunk_counts));
 
     out_d_chunk_offsets = d_chunk_offsets;
     out_num_chunks = num_chunks;
-    return (uint64_t)total;
+    return total;
 }
 
 static inline int compute_slab_sort_end_bit(uint32_t part_start, uint32_t part_end) {
@@ -627,7 +635,8 @@ static inline int compute_slab_sort_end_bit(uint32_t part_start, uint32_t part_e
     return 64 - shared_top_bits;
 }
 
-uint32_t *gpu_build_global_dropped_bitmap(
+template <typename ValT>
+static uint32_t *gpu_build_global_dropped_bitmap_impl(
     const GpuSeqView &seqY,
     int wl,
     uint64_t seed_mask,
@@ -635,7 +644,8 @@ uint32_t *gpu_build_global_dropped_bitmap(
     uint32_t num_slabs,
     void *&d_cub_temp,
     size_t &cub_temp_cap,
-    GeckoCudaProfile *prof
+    GeckoCudaProfile *prof,
+    cudaStream_t stream
 ) {
     uint64_t lenY = seqY.len;
     if (freq_limit == 0U || lenY < (uint64_t)wl || num_slabs <= 1U) return nullptr;
@@ -651,80 +661,86 @@ uint32_t *gpu_build_global_dropped_bitmap(
     uint32_t *d_global_bm = nullptr;
     uint32_t *d_any_dropped = nullptr;
     CUDA_CHECK_VOID(cudaMalloc(&d_global_bm, bm_words * sizeof(uint32_t)));
-    CUDA_CHECK_VOID(cudaMemset(d_global_bm, 0, bm_words * sizeof(uint32_t)));
+    CUDA_CHECK_VOID(cudaMemsetAsync(d_global_bm, 0, bm_words * sizeof(uint32_t), stream));
     CUDA_CHECK_VOID(cudaMalloc(&d_any_dropped, sizeof(uint32_t)));
-    CUDA_CHECK_VOID(cudaMemset(d_any_dropped, 0, sizeof(uint32_t)));
+    CUDA_CHECK_VOID(cudaMemsetAsync(d_any_dropped, 0, sizeof(uint32_t), stream));
 
-    uint32_t *d_chunk_counts = nullptr;
-    uint32_t *d_chunk_offsets = nullptr;
-    CUDA_CHECK_VOID(cudaMalloc(&d_chunk_counts, (size_t)num_chunks * sizeof(uint32_t)));
-    CUDA_CHECK_VOID(cudaMalloc(&d_chunk_offsets, (size_t)(num_chunks + 1U) * sizeof(uint32_t)));
+    uint64_t *d_chunk_counts = nullptr;
+    uint64_t *d_chunk_offsets = nullptr;
+    CUDA_CHECK_VOID(cudaMalloc(&d_chunk_counts, (size_t)num_chunks * sizeof(uint64_t)));
+    CUDA_CHECK_VOID(cudaMalloc(&d_chunk_offsets, (size_t)(num_chunks + 1U) * sizeof(uint64_t)));
 
     for (uint32_t slab = 0U; slab < num_slabs; slab++) {
         uint32_t part_start = (slab * 256U) / num_slabs;
         uint32_t part_end = ((slab + 1U) * 256U) / num_slabs;
         if (part_start >= part_end) continue;
 
-        CudaEventScope ev_slab(prof, prof ? &prof->global_dropped_ms : nullptr);
+        CudaEventScope ev_slab(prof, prof ? &prof->global_dropped_ms : nullptr, stream);
 
-        count_valid_kmers_slab_kernel<<<(num_chunks + 255U) / 256U, 256>>>(
+        count_valid_kmers_slab_kernel<<<(num_chunks + 255U) / 256U, 256, 0, stream>>>(
             seqY, wl, eff_mask, part_start, part_end, num_chunks, d_chunk_counts);
         CUDA_CHECK_VOID(cudaGetLastError());
 
         size_t scan_bytes = 0;
-        cub::DeviceScan::ExclusiveSum(nullptr, scan_bytes, d_chunk_counts, d_chunk_offsets, (int)num_chunks);
+        cub::DeviceScan::ExclusiveSum(nullptr, scan_bytes, d_chunk_counts, d_chunk_offsets, (int)num_chunks, stream);
         gpu_ensure_cub_temp(d_cub_temp, cub_temp_cap, scan_bytes);
-        cub::DeviceScan::ExclusiveSum(d_cub_temp, scan_bytes, d_chunk_counts, d_chunk_offsets, (int)num_chunks);
+        cub::DeviceScan::ExclusiveSum(d_cub_temp, scan_bytes, d_chunk_counts, d_chunk_offsets, (int)num_chunks, stream);
 
-        uint32_t last_off = 0U, last_cnt = 0U;
-        CUDA_CHECK_VOID(cudaMemcpy(&last_off, d_chunk_offsets + (num_chunks - 1U), sizeof(uint32_t), cudaMemcpyDeviceToHost));
-        CUDA_CHECK_VOID(cudaMemcpy(&last_cnt, d_chunk_counts + (num_chunks - 1U), sizeof(uint32_t), cudaMemcpyDeviceToHost));
-        uint32_t n_valid = last_off + last_cnt;
-        if (n_valid == 0U) continue;
-        CUDA_CHECK_VOID(cudaMemcpy(d_chunk_offsets + num_chunks, &n_valid, sizeof(uint32_t), cudaMemcpyHostToDevice));
+        uint64_t last_off = 0ULL, last_cnt = 0ULL;
+        CUDA_CHECK_VOID(cudaMemcpyAsync(&last_off, d_chunk_offsets + (num_chunks - 1U), sizeof(uint64_t), cudaMemcpyDeviceToHost, stream));
+        CUDA_CHECK_VOID(cudaMemcpyAsync(&last_cnt, d_chunk_counts + (num_chunks - 1U), sizeof(uint64_t), cudaMemcpyDeviceToHost, stream));
+        CUDA_CHECK_VOID(cudaStreamSynchronize(stream));
+        uint64_t n_valid_64 = last_off + last_cnt;
+        if (n_valid_64 == 0ULL) continue;
+        uint32_t n_valid = (uint32_t)n_valid_64;
+        CUDA_CHECK_VOID(cudaMemcpyAsync(d_chunk_offsets + num_chunks, &n_valid_64, sizeof(uint64_t), cudaMemcpyHostToDevice, stream));
 
         uint64_t *d_keys_a = nullptr, *d_keys_b = nullptr;
-        uint32_t *d_vals_a = nullptr, *d_vals_b = nullptr;
+        ValT *d_vals_a = nullptr, *d_vals_b = nullptr;
         CUDA_CHECK_VOID(cudaMalloc(&d_keys_a, (size_t)n_valid * sizeof(uint64_t)));
-        CUDA_CHECK_VOID(cudaMalloc(&d_vals_a, (size_t)n_valid * sizeof(uint32_t)));
+        CUDA_CHECK_VOID(cudaMalloc(&d_vals_a, (size_t)n_valid * sizeof(ValT)));
 
-        extract_kmers_coalesced_kernel<uint64_t, false><<<num_chunks, 256>>>(
+        extract_kmers_coalesced_kernel<uint64_t, ValT, false><<<num_chunks, 256, 0, stream>>>(
             seqY, wl, eff_mask, part_start, part_end, d_chunk_offsets, d_keys_a, d_vals_a);
         CUDA_CHECK_VOID(cudaGetLastError());
 
         CUDA_CHECK_VOID(cudaMalloc(&d_keys_b, (size_t)n_valid * sizeof(uint64_t)));
-        CUDA_CHECK_VOID(cudaMalloc(&d_vals_b, (size_t)n_valid * sizeof(uint32_t)));
+        CUDA_CHECK_VOID(cudaMalloc(&d_vals_b, (size_t)n_valid * sizeof(ValT)));
         cub::DoubleBuffer<uint64_t> db_keys(d_keys_a, d_keys_b);
-        cub::DoubleBuffer<uint32_t> db_vals(d_vals_a, d_vals_b);
+        cub::DoubleBuffer<ValT> db_vals(d_vals_a, d_vals_b);
 
         if (n_valid > 1U) {
             int sort_end_bit = compute_slab_sort_end_bit(part_start, part_end);
             size_t sort_bytes = 0;
-            cub::DeviceRadixSort::SortPairs(nullptr, sort_bytes, db_keys, db_vals, (int)n_valid, 0, sort_end_bit);
+            cub::DeviceRadixSort::SortPairs(nullptr, sort_bytes, db_keys, db_vals, (int)n_valid, 0, sort_end_bit, stream);
             gpu_ensure_cub_temp(d_cub_temp, cub_temp_cap, sort_bytes);
-            cub::DeviceRadixSort::SortPairs(d_cub_temp, sort_bytes, db_keys, db_vals, (int)n_valid, 0, sort_end_bit);
+            cub::DeviceRadixSort::SortPairs(d_cub_temp, sort_bytes, db_keys, db_vals, (int)n_valid, 0, sort_end_bit, stream);
         }
 
         uint64_t *d_sorted_keys = db_keys.Current();
-        uint32_t *d_sorted_vals = db_vals.Current();
+        ValT *d_sorted_vals = db_vals.Current();
+        CUDA_CHECK_VOID(cudaStreamSynchronize(stream));
         CUDA_CHECK_VOID(cudaFree(db_keys.Alternate()));
         CUDA_CHECK_VOID(cudaFree(db_vals.Alternate()));
 
         /* W3-F13a: Fused single-pass global dropped bitmap marking (zero d_keep allocation!) */
-        mark_freq_filter_kernel<uint64_t, false><<<(n_valid + 255U) / 256U, 256>>>(
+        mark_freq_filter_kernel<uint64_t, ValT, false><<<(n_valid + 255U) / 256U, 256, 0, stream>>>(
             d_sorted_keys, d_sorted_vals, n_valid, freq_limit, wl, eff_mask,
             nullptr, nullptr, d_global_bm, d_any_dropped);
         CUDA_CHECK_VOID(cudaGetLastError());
 
+        CUDA_CHECK_VOID(cudaStreamSynchronize(stream));
         CUDA_CHECK_VOID(cudaFree(d_sorted_keys));
         CUDA_CHECK_VOID(cudaFree(d_sorted_vals));
     }
 
+    CUDA_CHECK_VOID(cudaStreamSynchronize(stream));
     CUDA_CHECK_VOID(cudaFree(d_chunk_counts));
     CUDA_CHECK_VOID(cudaFree(d_chunk_offsets));
 
     uint32_t h_any_dropped = 0U;
-    CUDA_CHECK_VOID(cudaMemcpy(&h_any_dropped, d_any_dropped, sizeof(uint32_t), cudaMemcpyDeviceToHost));
+    CUDA_CHECK_VOID(cudaMemcpyAsync(&h_any_dropped, d_any_dropped, sizeof(uint32_t), cudaMemcpyDeviceToHost, stream));
+    CUDA_CHECK_VOID(cudaStreamSynchronize(stream));
     CUDA_CHECK_VOID(cudaFree(d_any_dropped));
 
     if (h_any_dropped == 0U) {
@@ -734,7 +750,28 @@ uint32_t *gpu_build_global_dropped_bitmap(
     return d_global_bm;
 }
 
-GpuRefIndex gpu_build_ref_index(
+uint32_t *gpu_build_global_dropped_bitmap(
+    const GpuSeqView &seqY,
+    int wl,
+    uint64_t seed_mask,
+    uint32_t freq_limit,
+    uint32_t num_slabs,
+    void *&d_cub_temp,
+    size_t &cub_temp_cap,
+    bool is_wide_vals,
+    GeckoCudaProfile *prof,
+    cudaStream_t stream
+) {
+    if (!is_wide_vals) {
+        return gpu_build_global_dropped_bitmap_impl<uint32_t>(
+            seqY, wl, seed_mask, freq_limit, num_slabs, d_cub_temp, cub_temp_cap, prof, stream);
+    }
+    return gpu_build_global_dropped_bitmap_impl<uint64_t>(
+        seqY, wl, seed_mask, freq_limit, num_slabs, d_cub_temp, cub_temp_cap, prof, stream);
+}
+
+template <typename ValT>
+static GpuRefIndex gpu_build_ref_index_impl(
     const GpuSeqView &seqY,
     int wl,
     uint64_t seed_mask,
@@ -743,14 +780,17 @@ GpuRefIndex gpu_build_ref_index(
     size_t &cub_temp_cap,
     uint32_t part_start,
     uint32_t part_end,
-    const uint32_t *precomp_chunk_offsets,
+    const uint64_t *precomp_chunk_offsets,
     uint32_t precomp_n_valid,
     bool build_dropped_bm,
-    GeckoCudaProfile *prof
+    GeckoCudaProfile *prof,
+    cudaStream_t stream
 ) {
+    constexpr bool IS_WIDE = (sizeof(ValT) == 8);
     GpuRefIndex idx{};
     idx.part_start = part_start;
     idx.part_end = part_end;
+    idx.is_wide_vals = IS_WIDE;
 
     uint64_t span_mask = (wl == 32) ? ~0ULL : ((1ULL << (2 * wl)) - 1ULL);
     uint64_t eff_mask = (seed_mask != 0ULL) ? seed_mask : span_mask;
@@ -761,39 +801,42 @@ GpuRefIndex gpu_build_ref_index(
     idx.has_global_dropped_bm = (!part_filter || freq_limit == 0U || (uint64_t)freq_limit >= lenY);
     uint32_t num_chunks = (uint32_t)((lenY + GECKO_EXTRACT_CHUNK_BP - 1) / GECKO_EXTRACT_CHUNK_BP);
 
-    const uint32_t *d_chunk_offsets_ro = nullptr;
-    uint32_t *d_chunk_offsets_owned = nullptr;
+    const uint64_t *d_chunk_offsets_ro = nullptr;
+    uint64_t *d_chunk_offsets_owned = nullptr;
 
     if (precomp_chunk_offsets != nullptr && !part_filter) {
         d_chunk_offsets_ro = precomp_chunk_offsets;
         idx.n_valid = precomp_n_valid;
     } else if (num_chunks > 0U) {
-        uint32_t *d_chunk_counts = nullptr;
-        CUDA_CHECK_VOID(cudaMalloc(&d_chunk_counts, (size_t)num_chunks * sizeof(uint32_t)));
-        CUDA_CHECK_VOID(cudaMalloc(&d_chunk_offsets_owned, (size_t)(num_chunks + 1U) * sizeof(uint32_t)));
+        uint64_t *d_chunk_counts = nullptr;
+        CUDA_CHECK_VOID(cudaMalloc(&d_chunk_counts, (size_t)num_chunks * sizeof(uint64_t)));
+        CUDA_CHECK_VOID(cudaMalloc(&d_chunk_offsets_owned, (size_t)(num_chunks + 1U) * sizeof(uint64_t)));
 
         size_t scan_bytes = 0;
-        cub::DeviceScan::ExclusiveSum(nullptr, scan_bytes, d_chunk_counts, d_chunk_offsets_owned, (int)num_chunks);
+        cub::DeviceScan::ExclusiveSum(nullptr, scan_bytes, d_chunk_counts, d_chunk_offsets_owned, (int)num_chunks, stream);
         gpu_ensure_cub_temp(d_cub_temp, cub_temp_cap, scan_bytes);
 
         {
-            CudaEventScope ev(prof, prof ? &prof->count_valid_ms : nullptr);
+            CudaEventScope ev(prof, prof ? &prof->count_valid_ms : nullptr, stream);
             if (part_filter) {
-                count_valid_kmers_slab_kernel<<<(num_chunks + 255U) / 256U, 256>>>(
+                count_valid_kmers_slab_kernel<<<(num_chunks + 255U) / 256U, 256, 0, stream>>>(
                     seqY, wl, eff_mask, part_start, part_end, num_chunks, d_chunk_counts);
             } else {
-                count_valid_kmers_kernel<<<(num_chunks + 255U) / 256U, 256>>>(
+                count_valid_kmers_kernel<<<(num_chunks + 255U) / 256U, 256, 0, stream>>>(
                     seqY, wl, num_chunks, d_chunk_counts);
             }
             CUDA_CHECK_VOID(cudaGetLastError());
-            cub::DeviceScan::ExclusiveSum(d_cub_temp, scan_bytes, d_chunk_counts, d_chunk_offsets_owned, (int)num_chunks);
+            cub::DeviceScan::ExclusiveSum(d_cub_temp, scan_bytes, d_chunk_counts, d_chunk_offsets_owned, (int)num_chunks, stream);
         }
 
-        uint32_t last_off = 0U, last_cnt = 0U;
-        CUDA_CHECK_VOID(cudaMemcpy(&last_off, d_chunk_offsets_owned + (num_chunks - 1U), sizeof(uint32_t), cudaMemcpyDeviceToHost));
-        CUDA_CHECK_VOID(cudaMemcpy(&last_cnt, d_chunk_counts + (num_chunks - 1U), sizeof(uint32_t), cudaMemcpyDeviceToHost));
-        idx.n_valid = last_off + last_cnt;
-        CUDA_CHECK_VOID(cudaMemcpy(d_chunk_offsets_owned + num_chunks, &idx.n_valid, sizeof(uint32_t), cudaMemcpyHostToDevice));
+        uint64_t last_off = 0ULL, last_cnt = 0ULL;
+        CUDA_CHECK_VOID(cudaMemcpyAsync(&last_off, d_chunk_offsets_owned + (num_chunks - 1U), sizeof(uint64_t), cudaMemcpyDeviceToHost, stream));
+        CUDA_CHECK_VOID(cudaMemcpyAsync(&last_cnt, d_chunk_counts + (num_chunks - 1U), sizeof(uint64_t), cudaMemcpyDeviceToHost, stream));
+        CUDA_CHECK_VOID(cudaStreamSynchronize(stream));
+        uint64_t total_valid_64 = last_off + last_cnt;
+        idx.n_valid = (uint32_t)total_valid_64;
+        CUDA_CHECK_VOID(cudaMemcpyAsync(d_chunk_offsets_owned + num_chunks, &total_valid_64, sizeof(uint64_t), cudaMemcpyHostToDevice, stream));
+        CUDA_CHECK_VOID(cudaStreamSynchronize(stream));
         CUDA_CHECK_VOID(cudaFree(d_chunk_counts));
         d_chunk_offsets_ro = d_chunk_offsets_owned;
     }
@@ -806,9 +849,10 @@ GpuRefIndex gpu_build_ref_index(
         uint32_t bucket_base = part_start << sub_bits;
         uint32_t num_buckets = n_parts << sub_bits;
         CUDA_CHECK_VOID(cudaMalloc(&idx.d_bucket_off, (size_t)(num_buckets + 1U) * sizeof(uint32_t)));
-        CUDA_CHECK_VOID(cudaMemset(idx.d_bucket_off, 0, (size_t)(num_buckets + 1U) * sizeof(uint32_t)));
+        CUDA_CHECK_VOID(cudaMemsetAsync(idx.d_bucket_off, 0, (size_t)(num_buckets + 1U) * sizeof(uint32_t), stream));
         idx.d_tags = nullptr;
         idx.d_vals = nullptr;
+        idx.d_vals64 = nullptr;
         idx.d_ref_non_unique_bm = nullptr;
         idx.d_dropped_bitmap = nullptr;
         idx.owns_dropped_bitmap = false;
@@ -825,8 +869,7 @@ GpuRefIndex gpu_build_ref_index(
 
     bool no_freq_drops = (freq_limit >= idx.n_valid);
 
-    /* F14: Direct-CSR for contiguous wl in 8..=12 (single-slab, non-empty).
-     * Never check seed_mask == 0ULL (bridge normalizes seed_mask = span_mask)! */
+    /* F14: Direct-CSR for contiguous wl in 8..=12 (single-slab, non-empty). */
     bool is_direct = !is_spaced && !part_filter && idx.n_valid > 0U
                      && wl >= 8 && wl <= 12
                      && (wl <= 10 || ((1ULL << (2 * wl)) <= 4ULL * (uint64_t)idx.n_valid));
@@ -834,75 +877,78 @@ GpuRefIndex gpu_build_ref_index(
     if (is_direct) {
         size_t n_alloc = (size_t)idx.n_valid;
         uint32_t *d_keys_a = nullptr, *d_keys_b = nullptr;
-        uint32_t *d_vals_a = nullptr, *d_vals_b = nullptr;
+        ValT *d_vals_a = nullptr, *d_vals_b = nullptr;
         CUDA_CHECK_VOID(cudaMalloc(&d_keys_a, n_alloc * sizeof(uint32_t)));
-        CUDA_CHECK_VOID(cudaMalloc(&d_vals_a, n_alloc * sizeof(uint32_t)));
+        CUDA_CHECK_VOID(cudaMalloc(&d_vals_a, n_alloc * sizeof(ValT)));
 
         {
-            CudaEventScope ev(prof, prof ? &prof->extract_kmers_ms : nullptr);
-            extract_kmers_coalesced_kernel<uint32_t, true><<<num_chunks, 256>>>(
+            CudaEventScope ev(prof, prof ? &prof->extract_kmers_ms : nullptr, stream);
+            extract_kmers_coalesced_kernel<uint32_t, ValT, true><<<num_chunks, 256, 0, stream>>>(
                 seqY, wl, eff_mask, 0U, 256U, d_chunk_offsets_ro, d_keys_a, d_vals_a);
             CUDA_CHECK_VOID(cudaGetLastError());
         }
         if (d_chunk_offsets_owned) {
+            CUDA_CHECK_VOID(cudaStreamSynchronize(stream));
             CUDA_CHECK_VOID(cudaFree(d_chunk_offsets_owned));
             d_chunk_offsets_owned = nullptr;
         }
 
         CUDA_CHECK_VOID(cudaMalloc(&d_keys_b, n_alloc * sizeof(uint32_t)));
-        CUDA_CHECK_VOID(cudaMalloc(&d_vals_b, n_alloc * sizeof(uint32_t)));
+        CUDA_CHECK_VOID(cudaMalloc(&d_vals_b, n_alloc * sizeof(ValT)));
         cub::DoubleBuffer<uint32_t> db_keys(d_keys_a, d_keys_b);
-        cub::DoubleBuffer<uint32_t> db_vals(d_vals_a, d_vals_b);
+        cub::DoubleBuffer<ValT> db_vals(d_vals_a, d_vals_b);
 
         if (idx.n_valid > 1U) {
             size_t sort_bytes = 0;
-            cub::DeviceRadixSort::SortPairs(nullptr, sort_bytes, db_keys, db_vals, (int)idx.n_valid, 0, 2 * wl);
+            cub::DeviceRadixSort::SortPairs(nullptr, sort_bytes, db_keys, db_vals, (int)idx.n_valid, 0, 2 * wl, stream);
             gpu_ensure_cub_temp(d_cub_temp, cub_temp_cap, sort_bytes);
-            CudaEventScope ev(prof, prof ? &prof->sort_pairs_ms : nullptr);
-            cub::DeviceRadixSort::SortPairs(d_cub_temp, sort_bytes, db_keys, db_vals, (int)idx.n_valid, 0, 2 * wl);
+            CudaEventScope ev(prof, prof ? &prof->sort_pairs_ms : nullptr, stream);
+            cub::DeviceRadixSort::SortPairs(d_cub_temp, sort_bytes, db_keys, db_vals, (int)idx.n_valid, 0, 2 * wl, stream);
         }
 
         uint32_t *d_sorted_keys = db_keys.Current();
-        uint32_t *d_sorted_vals = db_vals.Current();
-        uint32_t *d_alt_vals = db_vals.Alternate();
+        ValT *d_sorted_vals = db_vals.Current();
+        ValT *d_alt_vals = db_vals.Alternate();
+        CUDA_CHECK_VOID(cudaStreamSynchronize(stream));
         CUDA_CHECK_VOID(cudaFree(db_keys.Alternate()));
 
         uint32_t num_buckets = 1U << (2 * wl);
         uint32_t *d_bucket_off = nullptr;
         CUDA_CHECK_VOID(cudaMalloc(&d_bucket_off, (size_t)(num_buckets + 1U) * sizeof(uint32_t)));
-        CUDA_CHECK_VOID(cudaMemset(d_bucket_off, 0, (size_t)(num_buckets + 1U) * sizeof(uint32_t)));
+        CUDA_CHECK_VOID(cudaMemsetAsync(d_bucket_off, 0, (size_t)(num_buckets + 1U) * sizeof(uint32_t), stream));
 
-        uint32_t *d_final_vals = nullptr;
+        ValT *d_final_vals = nullptr;
         if (!no_freq_drops) {
             uint8_t *d_keep = nullptr;
             uint32_t *d_num_out = nullptr;
             CUDA_CHECK_VOID(cudaMalloc(&d_keep, n_alloc * sizeof(uint8_t)));
-            CUDA_CHECK_VOID(cudaMemset(d_keep, 0, n_alloc * sizeof(uint8_t)));
+            CUDA_CHECK_VOID(cudaMemsetAsync(d_keep, 0, n_alloc * sizeof(uint8_t), stream));
             CUDA_CHECK_VOID(cudaMalloc(&d_num_out, sizeof(uint32_t)));
 
             if (build_dropped_bm && lenY > 0ULL) {
                 size_t bm_words = (size_t)((lenY + 31ULL) / 32ULL) + 2;
                 CUDA_CHECK_VOID(cudaMalloc(&idx.d_dropped_bitmap, bm_words * sizeof(uint32_t)));
-                CUDA_CHECK_VOID(cudaMemset(idx.d_dropped_bitmap, 0, bm_words * sizeof(uint32_t)));
+                CUDA_CHECK_VOID(cudaMemsetAsync(idx.d_dropped_bitmap, 0, bm_words * sizeof(uint32_t), stream));
                 idx.owns_dropped_bitmap = true;
             }
 
             {
-                CudaEventScope ev(prof, prof ? &prof->freq_filter_ms : nullptr);
-                mark_freq_filter_kernel<uint32_t, true><<<(idx.n_valid + 255U) / 256U, 256>>>(
+                CudaEventScope ev(prof, prof ? &prof->freq_filter_ms : nullptr, stream);
+                mark_freq_filter_kernel<uint32_t, ValT, true><<<(idx.n_valid + 255U) / 256U, 256, 0, stream>>>(
                     d_sorted_keys, d_sorted_vals, idx.n_valid, freq_limit, wl, eff_mask,
                     d_keep, nullptr, idx.d_dropped_bitmap, nullptr);
                 CUDA_CHECK_VOID(cudaGetLastError());
             }
 
             size_t sel_bytes = 0;
-            cub::DeviceSelect::Flagged(nullptr, sel_bytes, d_sorted_vals, d_keep, d_alt_vals, d_num_out, (int)idx.n_valid);
+            cub::DeviceSelect::Flagged(nullptr, sel_bytes, d_sorted_vals, d_keep, d_alt_vals, d_num_out, (int)idx.n_valid, stream);
             gpu_ensure_cub_temp(d_cub_temp, cub_temp_cap, sel_bytes);
             {
-                CudaEventScope ev(prof, prof ? &prof->select_vals_ms : nullptr);
-                cub::DeviceSelect::Flagged(d_cub_temp, sel_bytes, d_sorted_vals, d_keep, d_alt_vals, d_num_out, (int)idx.n_valid);
+                CudaEventScope ev(prof, prof ? &prof->select_vals_ms : nullptr, stream);
+                cub::DeviceSelect::Flagged(d_cub_temp, sel_bytes, d_sorted_vals, d_keep, d_alt_vals, d_num_out, (int)idx.n_valid, stream);
             }
-            CUDA_CHECK_VOID(cudaMemcpy(&idx.n_kept, d_num_out, sizeof(uint32_t), cudaMemcpyDeviceToHost));
+            CUDA_CHECK_VOID(cudaMemcpyAsync(&idx.n_kept, d_num_out, sizeof(uint32_t), cudaMemcpyDeviceToHost, stream));
+            CUDA_CHECK_VOID(cudaStreamSynchronize(stream));
 
             if (idx.d_dropped_bitmap && idx.n_kept == idx.n_valid) {
                 CUDA_CHECK_VOID(cudaFree(idx.d_dropped_bitmap));
@@ -916,16 +962,17 @@ GpuRefIndex gpu_build_ref_index(
 
             if (idx.n_kept > 0U) {
                 size_t scan_bytes = 0;
-                cub::DeviceScan::ExclusiveSum(nullptr, scan_bytes, d_bucket_off, d_bucket_off, (int)(num_buckets + 1U));
+                cub::DeviceScan::ExclusiveSum(nullptr, scan_bytes, d_bucket_off, d_bucket_off, (int)(num_buckets + 1U), stream);
                 gpu_ensure_cub_temp(d_cub_temp, cub_temp_cap, scan_bytes);
                 {
-                    CudaEventScope ev(prof, prof ? &prof->bucket_build_ms : nullptr);
-                    count_kept_per_bucket_kernel<uint32_t, true><<<(idx.n_valid + 255U) / 256U, 256>>>(
+                    CudaEventScope ev(prof, prof ? &prof->bucket_build_ms : nullptr, stream);
+                    count_kept_per_bucket_kernel<uint32_t, ValT, true><<<(idx.n_valid + 255U) / 256U, 256, 0, stream>>>(
                         d_sorted_keys, nullptr, d_keep, idx.n_valid,
                         0, 0, 0U, wl, eff_mask, d_bucket_off, nullptr, nullptr);
                     CUDA_CHECK_VOID(cudaGetLastError());
-                    cub::DeviceScan::ExclusiveSum(d_cub_temp, scan_bytes, d_bucket_off, d_bucket_off, (int)(num_buckets + 1U));
+                    cub::DeviceScan::ExclusiveSum(d_cub_temp, scan_bytes, d_bucket_off, d_bucket_off, (int)(num_buckets + 1U), stream);
                 }
+                CUDA_CHECK_VOID(cudaStreamSynchronize(stream));
                 CUDA_CHECK_VOID(cudaFree(d_sorted_keys));
                 CUDA_CHECK_VOID(cudaFree(d_keep));
             } else {
@@ -938,21 +985,28 @@ GpuRefIndex gpu_build_ref_index(
             idx.n_kept = idx.n_valid;
 
             size_t scan_bytes = 0;
-            cub::DeviceScan::ExclusiveSum(nullptr, scan_bytes, d_bucket_off, d_bucket_off, (int)(num_buckets + 1U));
+            cub::DeviceScan::ExclusiveSum(nullptr, scan_bytes, d_bucket_off, d_bucket_off, (int)(num_buckets + 1U), stream);
             gpu_ensure_cub_temp(d_cub_temp, cub_temp_cap, scan_bytes);
             {
-                CudaEventScope ev(prof, prof ? &prof->bucket_build_ms : nullptr);
-                count_kept_per_bucket_kernel<uint32_t, true><<<(idx.n_valid + 255U) / 256U, 256>>>(
+                CudaEventScope ev(prof, prof ? &prof->bucket_build_ms : nullptr, stream);
+                count_kept_per_bucket_kernel<uint32_t, ValT, true><<<(idx.n_valid + 255U) / 256U, 256, 0, stream>>>(
                     d_sorted_keys, nullptr, nullptr, idx.n_valid,
                     0, 0, 0U, wl, eff_mask, d_bucket_off, nullptr, nullptr);
                 CUDA_CHECK_VOID(cudaGetLastError());
-                cub::DeviceScan::ExclusiveSum(d_cub_temp, scan_bytes, d_bucket_off, d_bucket_off, (int)(num_buckets + 1U));
+                cub::DeviceScan::ExclusiveSum(d_cub_temp, scan_bytes, d_bucket_off, d_bucket_off, (int)(num_buckets + 1U), stream);
             }
+            CUDA_CHECK_VOID(cudaStreamSynchronize(stream));
             CUDA_CHECK_VOID(cudaFree(d_sorted_keys));
         }
 
         idx.d_tags = nullptr;
-        idx.d_vals = d_final_vals;
+        if constexpr (IS_WIDE) {
+            idx.d_vals = nullptr;
+            idx.d_vals64 = d_final_vals;
+        } else {
+            idx.d_vals = d_final_vals;
+            idx.d_vals64 = nullptr;
+        }
         idx.d_bucket_off = d_bucket_off;
         idx.d_ref_non_unique_bm = nullptr;
         idx.num_buckets = num_buckets;
@@ -967,51 +1021,49 @@ GpuRefIndex gpu_build_ref_index(
     /* ---- Hash-CSR Path (uint64_t keys, 32-bit tags, W3-F13a inverted ref_non_unique_bm) ---- */
     size_t n_alloc = (size_t)idx.n_valid;
     uint64_t *d_keys_a = nullptr, *d_keys_b = nullptr;
-    uint32_t *d_vals_a = nullptr, *d_vals_b = nullptr;
+    ValT *d_vals_a = nullptr, *d_vals_b = nullptr;
     CUDA_CHECK_VOID(cudaMalloc(&d_keys_a, n_alloc * sizeof(uint64_t)));
-    CUDA_CHECK_VOID(cudaMalloc(&d_vals_a, n_alloc * sizeof(uint32_t)));
+    CUDA_CHECK_VOID(cudaMalloc(&d_vals_a, n_alloc * sizeof(ValT)));
 
     {
-        CudaEventScope ev(prof, prof ? &prof->extract_kmers_ms : nullptr);
-        extract_kmers_coalesced_kernel<uint64_t, false><<<num_chunks, 256>>>(
+        CudaEventScope ev(prof, prof ? &prof->extract_kmers_ms : nullptr, stream);
+        extract_kmers_coalesced_kernel<uint64_t, ValT, false><<<num_chunks, 256, 0, stream>>>(
             seqY, wl, eff_mask, part_start, part_end, d_chunk_offsets_ro, d_keys_a, d_vals_a);
         CUDA_CHECK_VOID(cudaGetLastError());
     }
     if (d_chunk_offsets_owned) {
+        CUDA_CHECK_VOID(cudaStreamSynchronize(stream));
         CUDA_CHECK_VOID(cudaFree(d_chunk_offsets_owned));
         d_chunk_offsets_owned = nullptr;
     }
 
     CUDA_CHECK_VOID(cudaMalloc(&d_keys_b, n_alloc * sizeof(uint64_t)));
-    CUDA_CHECK_VOID(cudaMalloc(&d_vals_b, n_alloc * sizeof(uint32_t)));
+    CUDA_CHECK_VOID(cudaMalloc(&d_vals_b, n_alloc * sizeof(ValT)));
     cub::DoubleBuffer<uint64_t> db_keys(d_keys_a, d_keys_b);
-    cub::DoubleBuffer<uint32_t> db_vals(d_vals_a, d_vals_b);
+    cub::DoubleBuffer<ValT> db_vals(d_vals_a, d_vals_b);
 
     if (idx.n_valid > 1U) {
         int sort_end_bit = compute_slab_sort_end_bit(part_start, part_end);
         size_t sort_bytes = 0;
-        cub::DeviceRadixSort::SortPairs(nullptr, sort_bytes, db_keys, db_vals, (int)idx.n_valid, 0, sort_end_bit);
+        cub::DeviceRadixSort::SortPairs(nullptr, sort_bytes, db_keys, db_vals, (int)idx.n_valid, 0, sort_end_bit, stream);
         gpu_ensure_cub_temp(d_cub_temp, cub_temp_cap, sort_bytes);
-        CudaEventScope ev(prof, prof ? &prof->sort_pairs_ms : nullptr);
-        cub::DeviceRadixSort::SortPairs(d_cub_temp, sort_bytes, db_keys, db_vals, (int)idx.n_valid, 0, sort_end_bit);
+        CudaEventScope ev(prof, prof ? &prof->sort_pairs_ms : nullptr, stream);
+        cub::DeviceRadixSort::SortPairs(d_cub_temp, sort_bytes, db_keys, db_vals, (int)idx.n_valid, 0, sort_end_bit, stream);
     }
 
     uint64_t *d_sorted_keys = db_keys.Current();
-    uint32_t *d_sorted_vals = db_vals.Current();
-    uint32_t *d_alt_vals = db_vals.Alternate();
-    /* F15: Free alternate 64-bit key buffer immediately — we NEVER compact 64-bit keys! */
+    ValT *d_sorted_vals = db_vals.Current();
+    ValT *d_alt_vals = db_vals.Alternate();
+    CUDA_CHECK_VOID(cudaStreamSynchronize(stream));
     CUDA_CHECK_VOID(cudaFree(db_keys.Alternate()));
 
-    /* W3-F13a: Allocate inverted 1-bit non-unique/palindromic ref k-mer bitmap STRICTLY for
-     * single-slab contiguous Hash-CSR (!part_filter guarantees every valid ref k-mer is present
-     * in d_sorted_keys, so out-of-slab positions can never be falsely treated as unique). */
     if (!is_spaced && !part_filter && lenY > 0ULL) {
         size_t bm_words = (size_t)((lenY + 31ULL) / 32ULL) + 2;
         CUDA_CHECK_VOID(cudaMalloc(&idx.d_ref_non_unique_bm, bm_words * sizeof(uint32_t)));
-        CUDA_CHECK_VOID(cudaMemset(idx.d_ref_non_unique_bm, 0, bm_words * sizeof(uint32_t)));
+        CUDA_CHECK_VOID(cudaMemsetAsync(idx.d_ref_non_unique_bm, 0, bm_words * sizeof(uint32_t), stream));
     }
 
-    uint32_t *d_final_vals = nullptr;
+    ValT *d_final_vals = nullptr;
     uint32_t *d_bucket_off = nullptr;
     uint32_t *d_tags = nullptr;
     int bucket_bits = 14;
@@ -1024,32 +1076,33 @@ GpuRefIndex gpu_build_ref_index(
         uint8_t *d_keep = nullptr;
         uint32_t *d_num_out = nullptr;
         CUDA_CHECK_VOID(cudaMalloc(&d_keep, n_alloc * sizeof(uint8_t)));
-        CUDA_CHECK_VOID(cudaMemset(d_keep, 0, n_alloc * sizeof(uint8_t)));
+        CUDA_CHECK_VOID(cudaMemsetAsync(d_keep, 0, n_alloc * sizeof(uint8_t), stream));
         CUDA_CHECK_VOID(cudaMalloc(&d_num_out, sizeof(uint32_t)));
 
         if (build_dropped_bm && !part_filter && !is_spaced && lenY > 0ULL) {
             size_t bm_words = (size_t)((lenY + 31ULL) / 32ULL) + 2;
             CUDA_CHECK_VOID(cudaMalloc(&idx.d_dropped_bitmap, bm_words * sizeof(uint32_t)));
-            CUDA_CHECK_VOID(cudaMemset(idx.d_dropped_bitmap, 0, bm_words * sizeof(uint32_t)));
+            CUDA_CHECK_VOID(cudaMemsetAsync(idx.d_dropped_bitmap, 0, bm_words * sizeof(uint32_t), stream));
             idx.owns_dropped_bitmap = true;
         }
 
         {
-            CudaEventScope ev(prof, prof ? &prof->freq_filter_ms : nullptr);
-            mark_freq_filter_kernel<uint64_t, false><<<(idx.n_valid + 255U) / 256U, 256>>>(
+            CudaEventScope ev(prof, prof ? &prof->freq_filter_ms : nullptr, stream);
+            mark_freq_filter_kernel<uint64_t, ValT, false><<<(idx.n_valid + 255U) / 256U, 256, 0, stream>>>(
                 d_sorted_keys, d_sorted_vals, idx.n_valid, freq_limit, wl, eff_mask,
                 d_keep, idx.d_ref_non_unique_bm, idx.d_dropped_bitmap, nullptr);
             CUDA_CHECK_VOID(cudaGetLastError());
         }
 
         size_t sel_val_bytes = 0;
-        cub::DeviceSelect::Flagged(nullptr, sel_val_bytes, d_sorted_vals, d_keep, d_alt_vals, d_num_out, (int)idx.n_valid);
+        cub::DeviceSelect::Flagged(nullptr, sel_val_bytes, d_sorted_vals, d_keep, d_alt_vals, d_num_out, (int)idx.n_valid, stream);
         gpu_ensure_cub_temp(d_cub_temp, cub_temp_cap, sel_val_bytes);
         {
-            CudaEventScope ev(prof, prof ? &prof->select_vals_ms : nullptr);
-            cub::DeviceSelect::Flagged(d_cub_temp, sel_val_bytes, d_sorted_vals, d_keep, d_alt_vals, d_num_out, (int)idx.n_valid);
+            CudaEventScope ev(prof, prof ? &prof->select_vals_ms : nullptr, stream);
+            cub::DeviceSelect::Flagged(d_cub_temp, sel_val_bytes, d_sorted_vals, d_keep, d_alt_vals, d_num_out, (int)idx.n_valid, stream);
         }
-        CUDA_CHECK_VOID(cudaMemcpy(&idx.n_kept, d_num_out, sizeof(uint32_t), cudaMemcpyDeviceToHost));
+        CUDA_CHECK_VOID(cudaMemcpyAsync(&idx.n_kept, d_num_out, sizeof(uint32_t), cudaMemcpyDeviceToHost, stream));
+        CUDA_CHECK_VOID(cudaStreamSynchronize(stream));
 
         if (idx.d_dropped_bitmap && idx.n_kept == idx.n_valid) {
             CUDA_CHECK_VOID(cudaFree(idx.d_dropped_bitmap));
@@ -1057,7 +1110,6 @@ GpuRefIndex gpu_build_ref_index(
             idx.owns_dropped_bitmap = false;
         }
 
-        /* Release uncompacted vals BEFORE allocating d_bucket_off & d_tags */
         CUDA_CHECK_VOID(cudaFree(d_sorted_vals));
         d_final_vals = d_alt_vals;
 
@@ -1070,33 +1122,34 @@ GpuRefIndex gpu_build_ref_index(
         tag_shift = shift_bits - 32;
 
         CUDA_CHECK_VOID(cudaMalloc(&d_bucket_off, (size_t)(num_buckets + 1U) * sizeof(uint32_t)));
-        CUDA_CHECK_VOID(cudaMemset(d_bucket_off, 0, (size_t)(num_buckets + 1U) * sizeof(uint32_t)));
+        CUDA_CHECK_VOID(cudaMemsetAsync(d_bucket_off, 0, (size_t)(num_buckets + 1U) * sizeof(uint32_t), stream));
         size_t tag_alloc = (idx.n_kept > 0U) ? (size_t)idx.n_kept : 1;
         CUDA_CHECK_VOID(cudaMalloc(&d_tags, tag_alloc * sizeof(uint32_t)));
 
         if (idx.n_kept > 0U) {
             auto tag_iter = thrust::make_transform_iterator(d_sorted_keys, ExtractTagOp{tag_shift});
             size_t sel_tag_bytes = 0;
-            cub::DeviceSelect::Flagged(nullptr, sel_tag_bytes, tag_iter, d_keep, d_tags, d_num_out, (int)idx.n_valid);
+            cub::DeviceSelect::Flagged(nullptr, sel_tag_bytes, tag_iter, d_keep, d_tags, d_num_out, (int)idx.n_valid, stream);
             gpu_ensure_cub_temp(d_cub_temp, cub_temp_cap, sel_tag_bytes);
             {
-                CudaEventScope ev(prof, prof ? &prof->select_tags_ms : nullptr);
-                cub::DeviceSelect::Flagged(d_cub_temp, sel_tag_bytes, tag_iter, d_keep, d_tags, d_num_out, (int)idx.n_valid);
+                CudaEventScope ev(prof, prof ? &prof->select_tags_ms : nullptr, stream);
+                cub::DeviceSelect::Flagged(d_cub_temp, sel_tag_bytes, tag_iter, d_keep, d_tags, d_num_out, (int)idx.n_valid, stream);
             }
 
             size_t scan_bytes = 0;
-            cub::DeviceScan::ExclusiveSum(nullptr, scan_bytes, d_bucket_off, d_bucket_off, (int)(num_buckets + 1U));
+            cub::DeviceScan::ExclusiveSum(nullptr, scan_bytes, d_bucket_off, d_bucket_off, (int)(num_buckets + 1U), stream);
             gpu_ensure_cub_temp(d_cub_temp, cub_temp_cap, scan_bytes);
             {
-                CudaEventScope ev(prof, prof ? &prof->bucket_build_ms : nullptr);
-                count_kept_per_bucket_kernel<uint64_t, false><<<(idx.n_valid + 255U) / 256U, 256>>>(
+                CudaEventScope ev(prof, prof ? &prof->bucket_build_ms : nullptr, stream);
+                count_kept_per_bucket_kernel<uint64_t, ValT, false><<<(idx.n_valid + 255U) / 256U, 256, 0, stream>>>(
                     d_sorted_keys, nullptr, d_keep, idx.n_valid,
                     shift_bits, tag_shift, bucket_base, wl, eff_mask,
                     d_bucket_off, nullptr, nullptr);
                 CUDA_CHECK_VOID(cudaGetLastError());
-                cub::DeviceScan::ExclusiveSum(d_cub_temp, scan_bytes, d_bucket_off, d_bucket_off, (int)(num_buckets + 1U));
+                cub::DeviceScan::ExclusiveSum(d_cub_temp, scan_bytes, d_bucket_off, d_bucket_off, (int)(num_buckets + 1U), stream);
             }
 
+            CUDA_CHECK_VOID(cudaStreamSynchronize(stream));
             CUDA_CHECK_VOID(cudaFree(d_sorted_keys));
             CUDA_CHECK_VOID(cudaFree(d_keep));
             CUDA_CHECK_VOID(cudaFree(d_num_out));
@@ -1123,26 +1176,33 @@ GpuRefIndex gpu_build_ref_index(
         tag_shift = shift_bits - 32;
 
         CUDA_CHECK_VOID(cudaMalloc(&d_bucket_off, (size_t)(num_buckets + 1U) * sizeof(uint32_t)));
-        CUDA_CHECK_VOID(cudaMemset(d_bucket_off, 0, (size_t)(num_buckets + 1U) * sizeof(uint32_t)));
+        CUDA_CHECK_VOID(cudaMemsetAsync(d_bucket_off, 0, (size_t)(num_buckets + 1U) * sizeof(uint32_t), stream));
         CUDA_CHECK_VOID(cudaMalloc(&d_tags, (size_t)idx.n_kept * sizeof(uint32_t)));
 
         size_t scan_bytes = 0;
-        cub::DeviceScan::ExclusiveSum(nullptr, scan_bytes, d_bucket_off, d_bucket_off, (int)(num_buckets + 1U));
+        cub::DeviceScan::ExclusiveSum(nullptr, scan_bytes, d_bucket_off, d_bucket_off, (int)(num_buckets + 1U), stream);
         gpu_ensure_cub_temp(d_cub_temp, cub_temp_cap, scan_bytes);
         {
-            CudaEventScope ev(prof, prof ? &prof->bucket_build_ms : nullptr);
-            count_kept_per_bucket_kernel<uint64_t, false><<<(idx.n_valid + 255U) / 256U, 256>>>(
+            CudaEventScope ev(prof, prof ? &prof->bucket_build_ms : nullptr, stream);
+            count_kept_per_bucket_kernel<uint64_t, ValT, false><<<(idx.n_valid + 255U) / 256U, 256, 0, stream>>>(
                 d_sorted_keys, d_final_vals, nullptr, idx.n_valid,
                 shift_bits, tag_shift, bucket_base, wl, eff_mask,
                 d_bucket_off, d_tags, idx.d_ref_non_unique_bm);
             CUDA_CHECK_VOID(cudaGetLastError());
-            cub::DeviceScan::ExclusiveSum(d_cub_temp, scan_bytes, d_bucket_off, d_bucket_off, (int)(num_buckets + 1U));
+            cub::DeviceScan::ExclusiveSum(d_cub_temp, scan_bytes, d_bucket_off, d_bucket_off, (int)(num_buckets + 1U), stream);
         }
+        CUDA_CHECK_VOID(cudaStreamSynchronize(stream));
         CUDA_CHECK_VOID(cudaFree(d_sorted_keys));
     }
 
     idx.d_tags = d_tags;
-    idx.d_vals = d_final_vals;
+    if constexpr (IS_WIDE) {
+        idx.d_vals = nullptr;
+        idx.d_vals64 = d_final_vals;
+    } else {
+        idx.d_vals = d_final_vals;
+        idx.d_vals64 = nullptr;
+    }
     idx.d_bucket_off = d_bucket_off;
     idx.num_buckets = num_buckets;
     idx.bucket_bits = bucket_bits;
@@ -1153,9 +1213,38 @@ GpuRefIndex gpu_build_ref_index(
     return idx;
 }
 
+GpuRefIndex gpu_build_ref_index(
+    const GpuSeqView &seqY,
+    int wl,
+    uint64_t seed_mask,
+    uint32_t freq_limit,
+    void *&d_cub_temp,
+    size_t &cub_temp_cap,
+    uint32_t part_start,
+    uint32_t part_end,
+    const uint64_t *precomp_chunk_offsets,
+    uint32_t precomp_n_valid,
+    bool build_dropped_bm,
+    bool is_wide_vals,
+    GeckoCudaProfile *prof,
+    cudaStream_t stream
+) {
+    if (!is_wide_vals) {
+        return gpu_build_ref_index_impl<uint32_t>(
+            seqY, wl, seed_mask, freq_limit, d_cub_temp, cub_temp_cap,
+            part_start, part_end, precomp_chunk_offsets, precomp_n_valid,
+            build_dropped_bm, prof, stream);
+    }
+    return gpu_build_ref_index_impl<uint64_t>(
+        seqY, wl, seed_mask, freq_limit, d_cub_temp, cub_temp_cap,
+        part_start, part_end, precomp_chunk_offsets, precomp_n_valid,
+        build_dropped_bm, prof, stream);
+}
+
 void gpu_free_ref_index(GpuRefIndex &idx) {
     if (idx.d_tags) (void)cudaFree(idx.d_tags);
     if (idx.d_vals) (void)cudaFree(idx.d_vals);
+    if (idx.d_vals64) (void)cudaFree(idx.d_vals64);
     if (idx.d_bucket_off) (void)cudaFree(idx.d_bucket_off);
     if (idx.owns_dropped_bitmap && idx.d_dropped_bitmap) (void)cudaFree(idx.d_dropped_bitmap);
     if (idx.d_ref_non_unique_bm) (void)cudaFree(idx.d_ref_non_unique_bm);

@@ -60,12 +60,12 @@ enum GeckoCudaQueryMode : int {
     GECKO_QMODE_HYBRID     = 3
 };
 
-/* W3-F12b: 8-byte half-open [start, end) run descriptor for GPU bitmap materialization */
+/* 16-byte half-open [start, end) run descriptor for GPU bitmap materialization (supports >2.1 Gb) */
 struct GeckoRun {
-    uint32_t start; /* inclusive, half-open [start, end) */
-    uint32_t end;   /* exclusive, <= len */
+    uint64_t start; /* inclusive, half-open [start, end) */
+    uint64_t end;   /* exclusive, <= len */
 };
-static_assert(sizeof(GeckoRun) == 8, "GeckoRun must be exactly 8 bytes");
+static_assert(sizeof(GeckoRun) == 16, "GeckoRun must be exactly 16 bytes");
 
 /* Host-side zero-copy descriptor for Rust PackedSeq + run lists (replaces 60-120 MiB host bitmaps) */
 struct GeckoPackedSeqHost {
@@ -73,8 +73,8 @@ struct GeckoPackedSeqHost {
     uint64_t bits_words;
     const GeckoRun *special_runs;  /* NULL or n_special_runs sorted disjoint [start, end) */
     const GeckoRun *soft_runs;     /* NULL or n_soft_runs sorted disjoint [start, end) */
-    const uint32_t *sep_pos;       /* NULL or n_seps sorted SEQ_SEP positions */
-    const uint32_t *iupac_pos;     /* NULL or n_iupac sorted IUPAC positions */
+    const uint64_t *sep_pos;       /* NULL or n_seps sorted SEQ_SEP positions */
+    const uint64_t *iupac_pos;     /* NULL or n_iupac sorted IUPAC positions */
     const uint8_t  *iupac_byte;    /* NULL or n_iupac uppercase ASCII IUPAC bytes */
     uint64_t len;
     uint32_t n_special_runs;
@@ -129,8 +129,8 @@ struct GpuSeqView {
     const uint64_t *bits;
     const uint32_t *special_bm;
     const uint32_t *invalid_bm;
-    const uint32_t *sep_pos;
-    const uint32_t *iupac_pos;
+    const uint64_t *sep_pos;
+    const uint64_t *iupac_pos;
     const uint8_t  *iupac_byte;
     uint64_t len;
     uint32_t n_seps;
@@ -145,8 +145,8 @@ struct GpuSeqBuf {
     bool owns_invalid_bm;
     GeckoRun *d_special_runs; /* transient GPU run buffer freed in free_gpu_seq (or post-sync) */
     GeckoRun *d_soft_runs;    /* transient GPU run buffer freed in free_gpu_seq (or post-sync) */
-    uint32_t *d_sep_pos;
-    uint32_t *d_iupac_pos;
+    uint64_t *d_sep_pos;
+    uint64_t *d_iupac_pos;
     uint8_t  *d_iupac_byte;
     uint64_t len;
     uint32_t n_seps;
@@ -169,7 +169,8 @@ struct GpuSeqBuf {
 
 struct GpuRefIndex {
     uint32_t *d_tags;              /* Hash-CSR: 32-bit hash tags sorted per bucket; Direct-CSR: nullptr */
-    uint32_t *d_vals;              /* (posY << 1) | strand_bit */
+    uint32_t *d_vals;              /* 32-bit fast path (< 2^31 bp): (posY << 1) | strand_bit */
+    uint64_t *d_vals64;            /* 64-bit wide path (>= 2^31 bp): (posY << 1) | strand_bit */
     uint32_t *d_bucket_off;        /* num_buckets + 1 CSR offsets */
     uint32_t *d_dropped_bitmap;    /* 1-bit/bp dropped bitmap (owned iff owns_dropped_bitmap) */
     uint32_t *d_ref_non_unique_bm; /* W3-F13a: 1-bit/bp non-unique or palindromic ref k-mer bitmap (single-slab contiguous Hash-CSR only) */
@@ -185,18 +186,19 @@ struct GpuRefIndex {
     bool is_direct_csr;            /* F14: true iff contiguous wl <= 12 Direct-CSR */
     bool owns_dropped_bitmap;      /* F15: false when borrowing h->d_global_dropped_bm in multi-slab mode */
     bool has_global_dropped_bm;    /* F15: true iff dropped_bitmap reflects global drops across all slabs */
+    bool is_wide_vals;             /* true iff d_vals64 is active instead of d_vals */
 };
 
-/* Compact 24-byte HSP output struct (matches Rust #[repr(C)] GpuFrag identically) */
+/* Compact 32-byte HSP output struct (matches Rust #[repr(C)] GpuFrag identically; supports >2.1 Gb) */
 struct GpuFrag {
-    uint32_t xStart;  /* raw data offset in seqX */
-    uint32_t yStart;  /* raw data offset in seqY (f) or seqY_rc (r) */
+    uint64_t xStart;  /* raw data offset in seqX */
+    uint64_t yStart;  /* raw data offset in seqY (f) or seqY_rc (r) */
     uint32_t length;  /* ungapped HSP length >= 1 */
     uint32_t ident;   /* exact identity count */
     uint32_t score;   /* peak HSP score */
     uint32_t flags;   /* bit 0 = strand (0 = 'f', 1 = 'r'); bits 1..31 = 0 */
 };
-static_assert(sizeof(GpuFrag) == 24, "GpuFrag must be exactly 24 bytes");
+static_assert(sizeof(GpuFrag) == 32, "GpuFrag must be exactly 32 bytes");
 
 /* Unified C-ABI query/extend result struct (56 bytes, explicit filtered_hits for --two-hit) */
 struct GeckoCudaResult {
@@ -212,18 +214,19 @@ struct GeckoCudaResult {
 };
 static_assert(sizeof(GeckoCudaResult) == 56, "GeckoCudaResult must be exactly 56 bytes");
 
-/* 24-byte value-passed tile-relative hit key descriptor (cmem[0], 0 bytes stack) */
+/* 32-byte value-passed tile-relative hit key descriptor (cmem[0], 0 bytes stack).
+ * Supports lenX up to 2^63 and lenY up to ~137 Gb (37 diag bits + 26 x bits + 1 strand bit = 64). */
 struct HitKeyLayout {
     int64_t  min_diag;     /* (int64_t)min_x - (int64_t)max_y */
-    uint32_t min_x;        /* minimum possible posX in tile */
+    uint64_t min_x;        /* minimum possible posX in tile */
+    uint64_t diag_mask;    /* (diag_bits >= 64) ? ~0ULL : ((1ULL << diag_bits) - 1ULL) */
     uint32_t x_mask;       /* (1U << x_bits) - 1U */
-    uint32_t diag_mask;    /* (diag_bits == 32) ? 0xFFFFFFFFU : ((1U << diag_bits) - 1U) */
     uint8_t  x_bits;       /* in [1..31] */
     uint8_t  strand_shift; /* x_bits + diag_bits, in [2..63] */
     uint8_t  end_bit;      /* compare_reverse ? (strand_shift + 1) : strand_shift, in [2..64] */
     uint8_t  pad;
 };
-static_assert(sizeof(HitKeyLayout) == 24, "HitKeyLayout must be exactly 24 bytes");
+static_assert(sizeof(HitKeyLayout) == 32, "HitKeyLayout must be exactly 32 bytes");
 
 static inline int ceil_log2_u64(uint64_t n) {
     if (n <= 1ULL) return 1;
@@ -264,11 +267,11 @@ static inline HitKeyLayout make_hit_key_layout(
     int strand_shift = x_bits + diag_bits;
     int total_bits = strand_shift + (compare_reverse ? 1 : 0);
 
-    if (x_bits > 31 || diag_bits > 32 || strand_shift > 63 || total_bits > 64) {
+    if (x_bits > 31 || diag_bits > 62 || strand_shift > 63 || total_bits > 64) {
         lay.min_diag = -(1LL << 31);
-        lay.min_x = 0U;
+        lay.min_x = 0ULL;
+        lay.diag_mask = 0xFFFFFFFFULL;
         lay.x_mask = 0x7FFFFFFFU;
-        lay.diag_mask = 0xFFFFFFFFU;
         lay.x_bits = 31U;
         lay.strand_shift = 63U;
         lay.end_bit = compare_reverse ? 64U : 63U;
@@ -277,9 +280,9 @@ static inline HitKeyLayout make_hit_key_layout(
     }
 
     lay.min_diag = min_diag;
-    lay.min_x = (uint32_t)min_x;
+    lay.min_x = min_x;
+    lay.diag_mask = (diag_bits >= 64) ? ~0ULL : ((1ULL << diag_bits) - 1ULL);
     lay.x_mask = (x_bits == 32) ? 0xFFFFFFFFU : ((1U << x_bits) - 1U);
-    lay.diag_mask = (diag_bits == 32) ? 0xFFFFFFFFU : ((1U << diag_bits) - 1U);
     lay.x_bits = (uint8_t)x_bits;
     lay.strand_shift = (uint8_t)strand_shift;
     lay.end_bit = (uint8_t)total_bits;
@@ -319,11 +322,17 @@ static inline bool gecko_cuda_profile_enabled() {
     return enabled;
 }
 
-/* W3-F12b: Exact run-to-word span calculation shared by GPU fill_runs_bitmap_kernel & host tests */
+/* Test / benchmark override to force the 64-bit GPU coordinate path on <2.1 Gb inputs */
+static inline bool gecko_cuda_force_64bit() {
+    return gecko_parse_profile_str(std::getenv("GECKO_CUDA_FORCE_64BIT"));
+}
+
+/* W3-F12b: Exact run-to-word span calculation shared by GPU fill_runs_bitmap_kernel & host tests.
+ * Word indices are uint32_t (covers up to 2^32 * 32 = 137 Gb). */
 GECKO_HD bool gecko_run_word_span(
-    uint32_t start,
-    uint32_t end,
-    uint32_t len,
+    uint64_t start,
+    uint64_t end,
+    uint64_t len,
     uint32_t &w_s,
     uint32_t &mask_s,
     uint32_t &w_e,
@@ -331,14 +340,14 @@ GECKO_HD bool gecko_run_word_span(
     uint32_t &inner_lo,
     uint32_t &inner_hi
 ) {
-    uint32_t s = (start < len) ? start : len;
-    uint32_t e = (end   < len) ? end   : len;
+    uint64_t s = (start < len) ? start : len;
+    uint64_t e = (end   < len) ? end   : len;
     if (s >= e) return false;
-    w_s = s >> 5;
-    uint32_t b_s = s & 31U;
-    uint32_t last = e - 1U;
-    w_e = last >> 5;
-    uint32_t b_e = last & 31U;
+    w_s = (uint32_t)(s >> 5);
+    uint32_t b_s = (uint32_t)(s & 31ULL);
+    uint64_t last = e - 1ULL;
+    w_e = (uint32_t)(last >> 5);
+    uint32_t b_e = (uint32_t)(last & 31ULL);
     if (w_s == w_e) {
         mask_s = (0xFFFFFFFFU << b_s) & (0xFFFFFFFFU >> (31U - b_e));
         mask_e = 0U;
@@ -356,10 +365,10 @@ GECKO_HD bool gecko_run_word_span(
 static inline void gecko_fill_runs_bitmap_host(
     const GeckoRun *runs,
     uint32_t n_runs,
-    uint32_t len,
+    uint64_t len,
     uint32_t *bm
 ) {
-    if (!runs || !bm || n_runs == 0U || len == 0U) return;
+    if (!runs || !bm || n_runs == 0U || len == 0ULL) return;
     for (uint32_t i = 0U; i < n_runs; i++) {
         uint32_t w_s, mask_s, w_e, mask_e, inner_lo, inner_hi;
         if (!gecko_run_word_span(runs[i].start, runs[i].end, len,
@@ -564,9 +573,10 @@ GECKO_HD uint32_t gecko_brev32(uint32_t x) {
 #endif
 }
 
-GECKO_HD uint64_t gecko_load_32_2bit(const uint64_t *bits, uint32_t pos) {
-    uint32_t w = pos >> 5;
-    uint32_t shift = (pos & 31U) << 1;
+template <typename PosT>
+GECKO_HD uint64_t gecko_load_32_2bit(const uint64_t *bits, PosT pos) {
+    PosT w = pos >> 5;
+    uint32_t shift = ((uint32_t)pos & 31U) << 1;
 #ifdef __CUDA_ARCH__
     uint64_t lo = __ldg(&bits[w]);
     if (shift == 0U) return lo;
@@ -579,10 +589,11 @@ GECKO_HD uint64_t gecko_load_32_2bit(const uint64_t *bits, uint32_t pos) {
     return (lo >> shift) | (hi << (64U - shift));
 }
 
-GECKO_HD uint32_t gecko_load_32_1bit(const uint32_t *bm, uint32_t pos) {
+template <typename PosT>
+GECKO_HD uint32_t gecko_load_32_1bit(const uint32_t *bm, PosT pos) {
     if (!bm) return 0U;
-    uint32_t w = pos >> 5;
-    uint32_t shift = pos & 31U;
+    PosT w = pos >> 5;
+    uint32_t shift = (uint32_t)pos & 31U;
 #ifdef __CUDA_ARCH__
     uint32_t lo = __ldg(&bm[w]);
     if (shift == 0U) return lo;
@@ -595,43 +606,47 @@ GECKO_HD uint32_t gecko_load_32_1bit(const uint32_t *bm, uint32_t pos) {
     return (lo >> shift) | (hi << (32U - shift));
 }
 
-GECKO_HD bool gecko_is_bit_set(const uint32_t *bm, uint32_t pos) {
+template <typename PosT>
+GECKO_HD bool gecko_is_bit_set(const uint32_t *bm, PosT pos) {
     if (!bm) return false;
 #ifdef __CUDA_ARCH__
-    return ((__ldg(&bm[pos >> 5]) >> (pos & 31U)) & 1U) != 0U;
+    return ((__ldg(&bm[pos >> 5]) >> ((uint32_t)pos & 31U)) & 1U) != 0U;
 #else
-    return ((bm[pos >> 5] >> (pos & 31U)) & 1U) != 0U;
+    return ((bm[pos >> 5] >> ((uint32_t)pos & 31U)) & 1U) != 0U;
 #endif
 }
 
 /* Pack / unpack tile-relative hit keys (dual-compiled for GPU kernels & host parity tests) */
+template <typename PosT>
 GECKO_HD uint64_t gecko_pack_hit_key_tile(
-    HitKeyLayout lay, uint32_t is_rev, uint32_t posX, uint32_t posY
+    HitKeyLayout lay, uint32_t is_rev, PosT posX, PosT posY
 ) {
     int64_t diag = (int64_t)posX - (int64_t)posY;
     uint64_t rel_diag = (uint64_t)(diag - lay.min_diag);
-    uint64_t rel_x = (uint64_t)(posX - lay.min_x);
+    uint64_t rel_x = (uint64_t)posX - lay.min_x;
     return ((uint64_t)(is_rev & 1U) << lay.strand_shift)
          | (rel_diag << lay.x_bits)
          | rel_x;
 }
 
+template <typename PosT>
 GECKO_HD void gecko_unpack_hit_key_tile(
     HitKeyLayout lay, uint64_t key,
-    uint32_t &is_rev, uint32_t &posX, uint32_t &posY, int64_t &diag
+    uint32_t &is_rev, PosT &posX, PosT &posY, int64_t &diag
 ) {
     is_rev = (uint32_t)(key >> lay.strand_shift);
-    uint32_t rel_x = (uint32_t)(key & (uint64_t)lay.x_mask);
-    posX = lay.min_x + rel_x;
-    uint64_t rel_diag = (key >> lay.x_bits) & (uint64_t)lay.diag_mask;
+    uint64_t rel_x = key & (uint64_t)lay.x_mask;
+    uint64_t x64 = lay.min_x + rel_x;
+    uint64_t rel_diag = (key >> lay.x_bits) & lay.diag_mask;
     diag = (int64_t)rel_diag + lay.min_diag;
-    posY = (uint32_t)((int64_t)posX - diag);
+    posX = (PosT)x64;
+    posY = (PosT)((int64_t)x64 - diag);
 }
 
 /* W3-F14: Dual-compiled 2-bit exact-k expansion around a matching canonical kp-mer (p_q, p_r).
  * Expands up to need_left + 1 <= w <= 12 left and need_right + 1 <= w <= 12 right so
  * left/right maximality at [r_lo .. r_hi] needs ZERO extra sequence loads. */
-template <bool IS_REV>
+template <bool IS_REV, typename PosT = uint32_t>
 GECKO_HD void gecko_min_expand_extents(
     const uint64_t *seqX_bits,
     const uint32_t *seqX_inv,
@@ -640,8 +655,8 @@ GECKO_HD void gecko_min_expand_extents(
     const uint32_t *seqY_inv,
     uint64_t lenY,
     int kp,
-    uint32_t p_q,
-    uint32_t p_r,
+    PosT p_q,
+    PosT p_r,
     uint32_t need_left,
     uint32_t need_right,
     uint32_t &out_ext_left,
@@ -654,58 +669,58 @@ GECKO_HD void gecko_min_expand_extents(
     uint32_t want_r = need_right + 1U;
 
     if constexpr (!IS_REV) {
-        uint32_t avail_l = (p_q < p_r) ? p_q : p_r;
-        uint32_t max_l = (want_l < avail_l) ? want_l : avail_l;
+        uint64_t avail_l = ((uint64_t)p_q < (uint64_t)p_r) ? (uint64_t)p_q : (uint64_t)p_r;
+        uint32_t max_l = ((uint64_t)want_l < avail_l) ? want_l : (uint32_t)avail_l;
         if (max_l > 0U) {
-            uint64_t diff_l = (gecko_load_32_2bit(seqX_bits, p_q - max_l) ^
-                               gecko_load_32_2bit(seqY_bits, p_r - max_l)) << (64U - 2U * max_l);
-            uint32_t inv_l = (gecko_load_32_1bit(seqX_inv, p_q - max_l) |
-                              gecko_load_32_1bit(seqY_inv, p_r - max_l)) << (32U - max_l);
+            uint64_t diff_l = (gecko_load_32_2bit(seqX_bits, (PosT)(p_q - (PosT)max_l)) ^
+                               gecko_load_32_2bit(seqY_bits, (PosT)(p_r - (PosT)max_l))) << (64U - 2U * max_l);
+            uint32_t inv_l = (gecko_load_32_1bit(seqX_inv, (PosT)(p_q - (PosT)max_l)) |
+                              gecko_load_32_1bit(seqY_inv, (PosT)(p_r - (PosT)max_l))) << (32U - max_l);
             uint32_t ml = gecko_clz64(diff_l) >> 1;
             uint32_t vl = gecko_clz32(inv_l);
             uint32_t lim = (ml < vl) ? ml : vl;
             ext_left = (max_l < lim) ? max_l : lim;
         }
 
-        uint32_t rem_x = (uint32_t)(lenX - (uint64_t)p_q - (uint64_t)kp_u);
-        uint32_t rem_y = (uint32_t)(lenY - (uint64_t)p_r - (uint64_t)kp_u);
-        uint32_t avail_r = (rem_x < rem_y) ? rem_x : rem_y;
-        uint32_t max_r = (want_r < avail_r) ? want_r : avail_r;
+        uint64_t rem_x = lenX - (uint64_t)p_q - (uint64_t)kp_u;
+        uint64_t rem_y = lenY - (uint64_t)p_r - (uint64_t)kp_u;
+        uint64_t avail_r = (rem_x < rem_y) ? rem_x : rem_y;
+        uint32_t max_r = ((uint64_t)want_r < avail_r) ? want_r : (uint32_t)avail_r;
         if (max_r > 0U) {
-            uint64_t diff_r = gecko_load_32_2bit(seqX_bits, p_q + kp_u) ^
-                              gecko_load_32_2bit(seqY_bits, p_r + kp_u);
-            uint32_t inv_r = gecko_load_32_1bit(seqX_inv, p_q + kp_u) |
-                             gecko_load_32_1bit(seqY_inv, p_r + kp_u);
+            uint64_t diff_r = gecko_load_32_2bit(seqX_bits, (PosT)(p_q + (PosT)kp_u)) ^
+                              gecko_load_32_2bit(seqY_bits, (PosT)(p_r + (PosT)kp_u));
+            uint32_t inv_r = gecko_load_32_1bit(seqX_inv, (PosT)(p_q + (PosT)kp_u)) |
+                             gecko_load_32_1bit(seqY_inv, (PosT)(p_r + (PosT)kp_u));
             uint32_t mr = gecko_ctz64(diff_r) >> 1;
             uint32_t vr = gecko_ctz32(inv_r);
             uint32_t lim = (mr < vr) ? mr : vr;
             ext_right = (max_r < lim) ? max_r : lim;
         }
     } else {
-        uint32_t rem_y = (uint32_t)(lenY - (uint64_t)p_r - (uint64_t)kp_u);
-        uint32_t avail_l = (p_q < rem_y) ? p_q : rem_y;
-        uint32_t max_l = (want_l < avail_l) ? want_l : avail_l;
+        uint64_t rem_y = lenY - (uint64_t)p_r - (uint64_t)kp_u;
+        uint64_t avail_l = ((uint64_t)p_q < rem_y) ? (uint64_t)p_q : rem_y;
+        uint32_t max_l = ((uint64_t)want_l < avail_l) ? want_l : (uint32_t)avail_l;
         if (max_l > 0U) {
-            uint64_t xw_l = gecko_load_32_2bit(seqX_bits, p_q - max_l) << (64U - 2U * max_l);
-            uint64_t y_rc_l = ~gecko_reverse_32_2bit(gecko_load_32_2bit(seqY_bits, p_r + kp_u));
+            uint64_t xw_l = gecko_load_32_2bit(seqX_bits, (PosT)(p_q - (PosT)max_l)) << (64U - 2U * max_l);
+            uint64_t y_rc_l = ~gecko_reverse_32_2bit(gecko_load_32_2bit(seqY_bits, (PosT)(p_r + (PosT)kp_u)));
             uint64_t diff_l = xw_l ^ y_rc_l;
-            uint32_t inv_l = (gecko_load_32_1bit(seqX_inv, p_q - max_l) << (32U - max_l)) |
-                             gecko_brev32(gecko_load_32_1bit(seqY_inv, p_r + kp_u));
+            uint32_t inv_l = (gecko_load_32_1bit(seqX_inv, (PosT)(p_q - (PosT)max_l)) << (32U - max_l)) |
+                             gecko_brev32(gecko_load_32_1bit(seqY_inv, (PosT)(p_r + (PosT)kp_u)));
             uint32_t ml = gecko_clz64(diff_l) >> 1;
             uint32_t vl = gecko_clz32(inv_l);
             uint32_t lim = (ml < vl) ? ml : vl;
             ext_left = (max_l < lim) ? max_l : lim;
         }
 
-        uint32_t rem_x = (uint32_t)(lenX - (uint64_t)p_q - (uint64_t)kp_u);
-        uint32_t avail_r = (rem_x < p_r) ? rem_x : p_r;
-        uint32_t max_r = (want_r < avail_r) ? want_r : avail_r;
+        uint64_t rem_x = lenX - (uint64_t)p_q - (uint64_t)kp_u;
+        uint64_t avail_r = (rem_x < (uint64_t)p_r) ? rem_x : (uint64_t)p_r;
+        uint32_t max_r = ((uint64_t)want_r < avail_r) ? want_r : (uint32_t)avail_r;
         if (max_r > 0U) {
-            uint64_t y_rc_r = (~gecko_reverse_32_2bit(gecko_load_32_2bit(seqY_bits, p_r - max_r)))
+            uint64_t y_rc_r = (~gecko_reverse_32_2bit(gecko_load_32_2bit(seqY_bits, (PosT)(p_r - (PosT)max_r))))
                               >> (64U - 2U * max_r);
-            uint64_t diff_r = gecko_load_32_2bit(seqX_bits, p_q + kp_u) ^ y_rc_r;
-            uint32_t inv_r = gecko_load_32_1bit(seqX_inv, p_q + kp_u) |
-                             (gecko_brev32(gecko_load_32_1bit(seqY_inv, p_r - max_r)) >> (32U - max_r));
+            uint64_t diff_r = gecko_load_32_2bit(seqX_bits, (PosT)(p_q + (PosT)kp_u)) ^ y_rc_r;
+            uint32_t inv_r = gecko_load_32_1bit(seqX_inv, (PosT)(p_q + (PosT)kp_u)) |
+                             (gecko_brev32(gecko_load_32_1bit(seqY_inv, (PosT)(p_r - (PosT)max_r))) >> (32U - max_r));
             uint32_t mr = gecko_ctz64(diff_r) >> 1;
             uint32_t vr = gecko_ctz32(inv_r);
             uint32_t lim = (mr < vr) ? mr : vr;
@@ -744,6 +759,7 @@ GECKO_HD uint8_t gecko_two_hit_scan_backward(
 
 /* W3-F15b: 4-instruction backward self-2hit check for contiguous L/R-maximal MEMs (L >= 2*wl).
  * Recovers interior-suppressed exact matches where only endpoints [a, b] were emitted. */
+template <typename PosT = uint32_t>
 GECKO_HD uint8_t gecko_two_hit_self_prev(
     uint64_t key,
     HitKeyLayout lay,
@@ -756,20 +772,21 @@ GECKO_HD uint8_t gecko_two_hit_self_prev(
     const uint32_t *dropped_bitmap,
     uint64_t lenY
 ) {
-    uint32_t is_rev, posX, posY_s;
+    uint32_t is_rev;
+    PosT posX, posY_s;
     int64_t diag;
-    gecko_unpack_hit_key_tile(lay, key, is_rev, posX, posY_s, diag);
-    uint32_t wl_u = (uint32_t)wl;
+    gecko_unpack_hit_key_tile<PosT>(lay, key, is_rev, posX, posY_s, diag);
+    PosT wl_u = (PosT)wl;
     if (posX < wl_u || posY_s < wl_u) return 0U;
 
-    uint32_t prev_x = posX - wl_u;
+    PosT prev_x = posX - wl_u;
     uint32_t valid_mask_wl = (wl == 32) ? 0xFFFFFFFFU : ((1U << wl) - 1U);
     if ((gecko_load_32_1bit(seqX_invalid_bm, prev_x) & valid_mask_wl) != 0U) return 0U;
 
-    uint32_t prev_y_s = posY_s - wl_u;
-    uint32_t prev_y_orig = (is_rev == 0U)
+    PosT prev_y_s = posY_s - wl_u;
+    PosT prev_y_orig = (is_rev == 0U)
         ? prev_y_s
-        : (uint32_t)(lenY - (uint64_t)posY_s); /* (lenY - posY_s - wl) + wl */
+        : (PosT)(lenY - (uint64_t)posY_s); /* (lenY - posY_s - wl) + wl */
     if ((gecko_load_32_1bit(seqY_invalid_bm, prev_y_orig) & valid_mask_wl) != 0U) return 0U;
     if (gecko_is_bit_set(dropped_bitmap, prev_y_orig)) return 0U;
 
@@ -913,7 +930,8 @@ private:
  * GECKO_MIN_OVF_SENTINEL for buckets routed to the tiny exact-k overflow CSR. */
 struct GpuMinIndex {
     uint32_t *d_tags;             /* [n_kept_main], low (48 - bucket_bits) tag | (0x80000000U if ovf) */
-    uint32_t *d_vals;             /* [n_kept_main], (p_r << 1) | r_strand (0xFFFFFFFFU for sentinel) */
+    uint32_t *d_vals;             /* 32-bit fast path: (p_r << 1) | r_strand (0xFFFFFFFFU for sentinel) */
+    uint64_t *d_vals64;           /* 64-bit wide path: (p_r << 1) | r_strand (~0ULL for sentinel) */
     uint32_t *d_bucket_off;       /* [num_buckets + 1] */
     uint32_t *d_dropped_bitmap;   /* 1-bit/bp exact k-mer freq_limit dropped bitmap (nullable) */
     uint32_t n_raw_min;
@@ -928,7 +946,8 @@ struct GpuMinIndex {
 
     /* Tiny exact-k Overflow Hash-CSR (64-bit fmix64 exact k-mer hashing; populated iff ovf_n_kept > 0) */
     uint32_t *d_ovf_tags;         /* [ovf_n_kept] */
-    uint32_t *d_ovf_vals;         /* [ovf_n_kept], (r_y << 1) | k_strand */
+    uint32_t *d_ovf_vals;         /* 32-bit fast path: (r_y << 1) | k_strand */
+    uint64_t *d_ovf_vals64;       /* 64-bit wide path: (r_y << 1) | k_strand */
     uint32_t *d_ovf_bucket_off;   /* [ovf_num_buckets + 1] */
     uint32_t ovf_n_kept;
     uint32_t ovf_num_buckets;
@@ -936,6 +955,7 @@ struct GpuMinIndex {
     int ovf_bucket_bits;          /* in [10 .. 24] */
     int ovf_shift_bits;           /* 64 - ovf_bucket_bits */
     int ovf_tag_shift;            /* ovf_shift_bits - 32 */
+    bool is_wide_vals;            /* true iff d_vals64 / d_ovf_vals64 are active */
 };
 
 /* W3-F11a: Zero-overhead-when-unset CUDA Event stage-by-stage profiler (stderr only) */
@@ -1091,16 +1111,18 @@ static inline void gpu_ensure_cub_temp(void *&d_temp, size_t &cap, size_t needed
     cap = alloc_bytes;
 }
 
-/* ---- Device inline helpers (2-bit PackedSeq & 1-bit bitmaps) ---- */
+/* ---- Device inline helpers (2-bit PackedSeq & 1-bit bitmaps, templated on PosT = u32/u64) ---- */
 
-__device__ __forceinline__ uint32_t base_2bit_dev(const uint64_t * __restrict__ bits, uint32_t pos) {
+template <typename PosT>
+__device__ __forceinline__ uint32_t base_2bit_dev(const uint64_t * __restrict__ bits, PosT pos) {
     uint64_t w = __ldg(&bits[pos >> 5]);
-    return (uint32_t)((w >> ((pos & 31U) << 1)) & 3ULL);
+    return (uint32_t)((w >> (((uint32_t)pos & 31U) << 1)) & 3ULL);
 }
 
-__device__ __forceinline__ uint64_t load_32_2bit(const uint64_t * __restrict__ bits, uint32_t pos) {
-    uint32_t w = pos >> 5;
-    uint32_t shift = (pos & 31U) << 1;
+template <typename PosT>
+__device__ __forceinline__ uint64_t load_32_2bit(const uint64_t * __restrict__ bits, PosT pos) {
+    PosT w = pos >> 5;
+    uint32_t shift = ((uint32_t)pos & 31U) << 1;
     uint64_t lo = __ldg(&bits[w]);
     if (shift == 0U) return lo;
     uint64_t hi = __ldg(&bits[w + 1]);
@@ -1111,15 +1133,17 @@ __device__ __forceinline__ uint64_t reverse_32_2bit_dev(uint64_t x) {
     return gecko_reverse_32_2bit(x);
 }
 
-__device__ __forceinline__ bool is_bit_set(const uint32_t * __restrict__ bm, uint32_t pos) {
+template <typename PosT>
+__device__ __forceinline__ bool is_bit_set(const uint32_t * __restrict__ bm, PosT pos) {
     if (!bm) return false;
-    return ((__ldg(&bm[pos >> 5]) >> (pos & 31U)) & 1U) != 0U;
+    return ((__ldg(&bm[pos >> 5]) >> ((uint32_t)pos & 31U)) & 1U) != 0U;
 }
 
-__device__ __forceinline__ uint32_t load_32_1bit(const uint32_t * __restrict__ bm, uint32_t pos) {
+template <typename PosT>
+__device__ __forceinline__ uint32_t load_32_1bit(const uint32_t * __restrict__ bm, PosT pos) {
     if (!bm) return 0U;
-    uint32_t w = pos >> 5;
-    uint32_t shift = pos & 31U;
+    PosT w = pos >> 5;
+    uint32_t shift = (uint32_t)pos & 31U;
     uint32_t lo = __ldg(&bm[w]);
     if (shift == 0U) return lo;
     uint32_t hi = __ldg(&bm[w + 1]);
@@ -1131,38 +1155,41 @@ __device__ __forceinline__ uint8_t base_2bit_to_ascii(uint32_t b) {
 }
 
 /* Raw-pointer special-byte decoder (avoids passing GpuSeqView by reference in hot kernels) */
+template <typename PosT>
 __device__ __forceinline__ uint8_t decode_special_byte_raw(
-    const uint32_t * __restrict__ sep_pos,
+    const uint64_t * __restrict__ sep_pos,
     uint32_t n_seps,
-    const uint32_t * __restrict__ iupac_pos,
+    const uint64_t * __restrict__ iupac_pos,
     const uint8_t  * __restrict__ iupac_byte,
     uint32_t n_iupac,
-    uint32_t pos
+    PosT pos
 ) {
+    uint64_t p64 = (uint64_t)pos;
     if (n_seps > 0U) {
         uint32_t lo = 0U, hi = n_seps;
         while (lo < hi) {
             uint32_t mid = lo + ((hi - lo) >> 1);
-            if (__ldg(&sep_pos[mid]) < pos) lo = mid + 1U;
+            if (__ldg(&sep_pos[mid]) < p64) lo = mid + 1U;
             else hi = mid;
         }
-        if (lo < n_seps && __ldg(&sep_pos[lo]) == pos) return 0U;
+        if (lo < n_seps && __ldg(&sep_pos[lo]) == p64) return 0U;
     }
     if (n_iupac > 0U) {
         uint32_t lo = 0U, hi = n_iupac;
         while (lo < hi) {
             uint32_t mid = lo + ((hi - lo) >> 1);
-            if (__ldg(&iupac_pos[mid]) < pos) lo = mid + 1U;
+            if (__ldg(&iupac_pos[mid]) < p64) lo = mid + 1U;
             else hi = mid;
         }
-        if (lo < n_iupac && __ldg(&iupac_pos[lo]) == pos) return __ldg(&iupac_byte[lo]);
+        if (lo < n_iupac && __ldg(&iupac_pos[lo]) == p64) return __ldg(&iupac_byte[lo]);
     }
     return (uint8_t)'N';
 }
 
 /* Called ONLY when is_bit_set(seq.special_bm, pos) is true. Returns 0 for SEQ_SEP,
  * uppercase IUPAC byte for rare ambiguity codes, or 'N' otherwise. */
-__device__ __forceinline__ uint8_t decode_special_byte(const GpuSeqView &seq, uint32_t pos) {
+template <typename PosT>
+__device__ __forceinline__ uint8_t decode_special_byte(const GpuSeqView &seq, PosT pos) {
     return decode_special_byte_raw(
         seq.sep_pos, seq.n_seps, seq.iupac_pos, seq.iupac_byte, seq.n_iupac, pos);
 }
@@ -1180,34 +1207,37 @@ __device__ __forceinline__ bool is_palindromic_canon(uint64_t canon, int wl, uin
 }
 
 /* Pack (strand, tile-relative diag, tile-relative posX) into a bit-bounded sortable uint64_t */
+template <typename PosT>
 __device__ __forceinline__ uint64_t pack_hit_key_tile(
-    HitKeyLayout lay, uint32_t is_rev, uint32_t posX, uint32_t posY
+    HitKeyLayout lay, uint32_t is_rev, PosT posX, PosT posY
 ) {
     int64_t diag = (int64_t)posX - (int64_t)posY;
     uint64_t rel_diag = (uint64_t)(diag - lay.min_diag);
-    uint64_t rel_x = (uint64_t)(posX - lay.min_x);
+    uint64_t rel_x = (uint64_t)posX - lay.min_x;
     return ((uint64_t)(is_rev & 1U) << lay.strand_shift)
          | (rel_diag << lay.x_bits)
          | rel_x;
 }
 
+template <typename PosT>
 __device__ __forceinline__ void unpack_hit_key_tile(
     HitKeyLayout lay, uint64_t key,
-    uint32_t &is_rev, uint32_t &posX, uint32_t &posY, int64_t &diag
+    uint32_t &is_rev, PosT &posX, PosT &posY, int64_t &diag
 ) {
     is_rev = (uint32_t)(key >> lay.strand_shift);
-    uint32_t rel_x = (uint32_t)(key & (uint64_t)lay.x_mask);
-    posX = lay.min_x + rel_x;
-    uint64_t rel_diag = (key >> lay.x_bits) & (uint64_t)lay.diag_mask;
+    uint64_t rel_x = key & (uint64_t)lay.x_mask;
+    uint64_t x64 = lay.min_x + rel_x;
+    uint64_t rel_diag = (key >> lay.x_bits) & lay.diag_mask;
     diag = (int64_t)rel_diag + lay.min_diag;
-    posY = (uint32_t)((int64_t)posX - diag);
+    posX = (PosT)x64;
+    posY = (PosT)((int64_t)x64 - diag);
 }
 
 __device__ __forceinline__ uint64_t hit_strand_diag_tile(HitKeyLayout lay, uint64_t key) {
     return key >> lay.x_bits;
 }
 
-/* ---- Internal module declarations ---- */
+/* ---- Internal module declarations (all stream-aware + dual 32/64-bit coordinate capable) ---- */
 int gpu_fill_runs_bitmap(
     const GeckoRun *d_runs,
     uint32_t n_runs,
@@ -1222,7 +1252,8 @@ void gpu_build_revcomp_2bit(
     const uint32_t *d_src_special_bm,
     uint32_t *d_dst_special_bm,
     uint64_t len,
-    GeckoCudaProfile *prof = nullptr
+    GeckoCudaProfile *prof = nullptr,
+    cudaStream_t stream = 0
 );
 
 uint64_t gpu_count_valid_kmers(
@@ -1230,9 +1261,10 @@ uint64_t gpu_count_valid_kmers(
     int wl,
     void *&d_cub_temp,
     size_t &cub_temp_cap,
-    uint32_t *&out_d_chunk_offsets,
+    uint64_t *&out_d_chunk_offsets,
     uint32_t &out_num_chunks,
-    GeckoCudaProfile *prof = nullptr
+    GeckoCudaProfile *prof = nullptr,
+    cudaStream_t stream = 0
 );
 
 uint32_t *gpu_build_global_dropped_bitmap(
@@ -1243,7 +1275,9 @@ uint32_t *gpu_build_global_dropped_bitmap(
     uint32_t num_slabs,
     void *&d_cub_temp,
     size_t &cub_temp_cap,
-    GeckoCudaProfile *prof = nullptr
+    bool is_wide_vals = false,
+    GeckoCudaProfile *prof = nullptr,
+    cudaStream_t stream = 0
 );
 
 GpuRefIndex gpu_build_ref_index(
@@ -1255,10 +1289,12 @@ GpuRefIndex gpu_build_ref_index(
     size_t &cub_temp_cap,
     uint32_t part_start = 0U,
     uint32_t part_end = 256U,
-    const uint32_t *precomp_chunk_offsets = nullptr,
+    const uint64_t *precomp_chunk_offsets = nullptr,
     uint32_t precomp_n_valid = 0U,
     bool build_dropped_bm = true,
-    GeckoCudaProfile *prof = nullptr
+    bool is_wide_vals = false,
+    GeckoCudaProfile *prof = nullptr,
+    cudaStream_t stream = 0
 );
 
 void gpu_free_ref_index(GpuRefIndex &idx);
@@ -1289,10 +1325,12 @@ uint32_t gpu_query_tile_left_maximal(
     bool &out_overflowed,
     uint64_t *&out_sorted_hits,
     uint64_t *&out_alt_buf,
+    bool use_wide_coords = false,
     uint64_t *out_valid_q = nullptr,
     uint64_t *out_bypassed_q = nullptr,
     uint32_t *out_two_hit_dropped = nullptr,
-    GeckoCudaProfile *prof = nullptr
+    GeckoCudaProfile *prof = nullptr,
+    cudaStream_t stream = 0
 );
 
 /* W3-F14: GPU Canonical Minimizer Super-Seeding (with HF Exact-k Overflow CSR) */
@@ -1304,7 +1342,9 @@ bool gpu_build_min_index(
     void *&d_cub_temp,
     size_t &cub_temp_cap,
     GpuMinIndex &out_idx,
-    GeckoCudaProfile *prof = nullptr
+    bool is_wide_vals = false,
+    GeckoCudaProfile *prof = nullptr,
+    cudaStream_t stream = 0
 );
 
 void gpu_free_min_index(GpuMinIndex &idx);
@@ -1330,7 +1370,9 @@ uint32_t gpu_query_tile_minimizer(
     bool &out_overflowed,
     uint64_t *&out_sorted_hits,
     uint64_t *&out_alt_buf,
-    GeckoCudaProfile *prof = nullptr
+    bool use_wide_coords = false,
+    GeckoCudaProfile *prof = nullptr,
+    cudaStream_t stream = 0
 );
 
 uint32_t gpu_extend_tile_two_tier(
@@ -1353,7 +1395,9 @@ uint32_t gpu_extend_tile_two_tier(
     uint32_t *d_frag_count,
     uint32_t max_frags,
     bool &out_overflowed,
-    GeckoCudaProfile *prof = nullptr
+    bool use_wide_coords = false,
+    GeckoCudaProfile *prof = nullptr,
+    cudaStream_t stream = 0
 );
 
 #endif /* __CUDACC__ */

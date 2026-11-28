@@ -5132,3 +5132,170 @@ fn tier4_w3_real_chimp_mouse_w14s20_syntenic_two_hit_recall_and_noise_reduction(
         "T4-5 expected >4x hits_used reduction (single={hits_single}, two_hit={hits_th})"
     );
 }
+
+/// Bipartite `all-vs-all --target-dir` (full A x B and `--match-names` per-chromosome 1-to-1)
+/// plus `--gpu-streams` flag validation with 100% SHA-256 parity against standalone `compare`.
+#[test]
+fn all_vs_all_bipartite_target_dir_and_match_names_parity() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir_a = tmp.path().join("genome_a");
+    let dir_b = tmp.path().join("genome_b");
+    std::fs::create_dir_all(&dir_a).unwrap();
+    std::fs::create_dir_all(&dir_b).unwrap();
+
+    let h1 = pseudo_dna(0x9101, 400);
+    let h2 = pseudo_dna(0x9202, 420);
+
+    let a_chr1 = format!(
+        "{}{h1}{}",
+        pseudo_dna(0x9110, 2000),
+        pseudo_dna(0x9111, 2000)
+    );
+    let b_chr1 = format!(
+        "{}{h1}{}",
+        pseudo_dna(0x9120, 2200),
+        pseudo_dna(0x9121, 1800)
+    );
+    let a_chr2 = format!(
+        "{}{h2}{}",
+        pseudo_dna(0x9210, 2000),
+        pseudo_dna(0x9211, 2000)
+    );
+    let b_chr2 = format!(
+        "{}{}{}",
+        pseudo_dna(0x9220, 1900),
+        revcomp(&h2),
+        pseudo_dna(0x9221, 2100)
+    );
+    let only_a = pseudo_dna(0x9310, 3000);
+    let only_b = pseudo_dna(0x9320, 3000);
+
+    write_fasta(&dir_a.join("chr1.fa"), &[("chr1", &a_chr1)]);
+    write_fasta(&dir_a.join("chr2.fa"), &[("chr2", &a_chr2)]);
+    write_fasta(&dir_a.join("chr_only_a.fa"), &[("chr_only_a", &only_a)]);
+
+    write_fasta(&dir_b.join("chr1.fa"), &[("chr1", &b_chr1)]);
+    write_fasta(&dir_b.join("chr2.fa"), &[("chr2", &b_chr2)]);
+    write_fasta(&dir_b.join("chr_only_b.fa"), &[("chr_only_b", &only_b)]);
+
+    // 1. Per-chromosome `--target-dir --match-names --gpu-streams 2`
+    let out_matched = tmp.path().join("out_matched");
+    let res_matched = run_gecko(&[
+        "all-vs-all",
+        dir_a.to_str().unwrap(),
+        "--target-dir",
+        dir_b.to_str().unwrap(),
+        "--match-names",
+        "--gpu-streams",
+        "2",
+        "-l",
+        "100",
+        "-s",
+        "60",
+        "-k",
+        "12",
+        "-f",
+        "frags",
+        "-o",
+        out_matched.to_str().unwrap(),
+        "--backend",
+        "cpu",
+    ]);
+    assert_success(&res_matched, "all-vs-all --target-dir --match-names");
+    assert!(out_matched.join("chr1-chr1.frags").exists());
+    assert!(out_matched.join("chr2-chr2.frags").exists());
+    assert!(!out_matched.join("chr1-chr2.frags").exists());
+    assert!(!out_matched.join("chr_only_a-chr_only_b.frags").exists());
+
+    // Standalone compare SHA-256 parity check on both matched chromosomes
+    for chr in ["chr1", "chr2"] {
+        let out_cmp = tmp.path().join(format!("cmp_{chr}"));
+        let res_cmp = run_gecko(&[
+            "compare",
+            dir_a.join(format!("{chr}.fa")).to_str().unwrap(),
+            dir_b.join(format!("{chr}.fa")).to_str().unwrap(),
+            "-l",
+            "100",
+            "-s",
+            "60",
+            "-k",
+            "12",
+            "-f",
+            "frags",
+            "-o",
+            out_cmp.to_str().unwrap(),
+            "--backend",
+            "cpu",
+        ]);
+        assert_success(&res_cmp, &format!("compare {chr}"));
+        assert_frags_sha256_identical(
+            &out_matched.join(format!("{chr}-{chr}.frags")),
+            &out_cmp.join(format!("{chr}-{chr}.frags")),
+            &format!("matched bipartite parity {chr}"),
+        );
+    }
+
+    // 2. Full bipartite `--target-dir` (3 x 3 = 9 pairs)
+    let out_full = tmp.path().join("out_full");
+    let res_full = run_gecko(&[
+        "all-vs-all",
+        dir_a.to_str().unwrap(),
+        "--target-dir",
+        dir_b.to_str().unwrap(),
+        "-l",
+        "100",
+        "-s",
+        "60",
+        "-k",
+        "12",
+        "-f",
+        "frags",
+        "-o",
+        out_full.to_str().unwrap(),
+        "--backend",
+        "cpu",
+    ]);
+    assert_success(&res_full, "all-vs-all --target-dir full bipartite");
+    let frag_count = std::fs::read_dir(&out_full)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .filter(|e| e.path().extension().and_then(|s| s.to_str()) == Some("frags"))
+        .count();
+    assert_eq!(frag_count, 9, "full 3x3 bipartite must emit 9 .frags files");
+    assert_frags_sha256_identical(
+        &out_full.join("chr1-chr1.frags"),
+        &out_matched.join("chr1-chr1.frags"),
+        "full vs matched bipartite chr1",
+    );
+
+    // 3. Invalid `--gpu-streams 0` fails cleanly
+    let out_bad = tmp.path().join("out_bad");
+    let res_zero = run_gecko(&[
+        "all-vs-all",
+        dir_a.to_str().unwrap(),
+        "--gpu-streams",
+        "0",
+        "-o",
+        out_bad.to_str().unwrap(),
+        "--backend",
+        "cpu",
+    ]);
+    assert_clean_failure(&res_zero, "all-vs-all --gpu-streams 0");
+
+    // 4. `--target-dir --match-names` with disjoint names fails cleanly
+    let dir_disjoint = tmp.path().join("disjoint");
+    std::fs::create_dir_all(&dir_disjoint).unwrap();
+    write_fasta(&dir_disjoint.join("chrZ.fa"), &[("chrZ", &only_b)]);
+    let res_disjoint = run_gecko(&[
+        "all-vs-all",
+        dir_a.to_str().unwrap(),
+        "--target-dir",
+        dir_disjoint.to_str().unwrap(),
+        "--match-names",
+        "-o",
+        out_bad.to_str().unwrap(),
+        "--backend",
+        "cpu",
+    ]);
+    assert_clean_failure(&res_disjoint, "all-vs-all --match-names disjoint");
+}

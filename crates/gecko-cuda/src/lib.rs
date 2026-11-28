@@ -118,17 +118,17 @@ pub const fn is_compiled_in() -> bool {
     cfg!(has_cuda_kernels)
 }
 
-/// 8-byte half-open `[start, end)` run descriptor shared with `cuda_common.cuh::GeckoRun`.
+/// 16-byte half-open `[start, end)` run descriptor shared with `cuda_common.cuh::GeckoRun`.
 #[cfg(any(has_cuda_kernels, test))]
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct GeckoRun {
-    pub start: u32,
-    pub end: u32,
+    pub start: u64,
+    pub end: u64,
 }
 
 #[cfg(any(has_cuda_kernels, test))]
-const _: () = assert!(std::mem::size_of::<GeckoRun>() == 8);
+const _: () = assert!(std::mem::size_of::<GeckoRun>() == 16);
 
 /// 512 u32 bitmap words = 16,384 bp per chunk (32-bp aligned splits avoid inter-chunk atomic contention).
 #[cfg(any(has_cuda_kernels, test))]
@@ -147,17 +147,11 @@ pub(crate) fn pack_runs_for_gpu(runs: &[(u64, u64)], seq_len: u64) -> Vec<GeckoR
         }
         while e - s > MAX_GPU_RUN_CHUNK_BP {
             let cut = (((s >> 5) + (MAX_GPU_RUN_CHUNK_BP >> 5)) << 5).min(e);
-            out.push(GeckoRun {
-                start: s as u32,
-                end: cut as u32,
-            });
+            out.push(GeckoRun { start: s, end: cut });
             s = cut;
         }
         if s < e {
-            out.push(GeckoRun {
-                start: s as u32,
-                end: e as u32,
-            });
+            out.push(GeckoRun { start: s, end: e });
         }
     }
     out
@@ -166,6 +160,7 @@ pub(crate) fn pack_runs_for_gpu(runs: &[(u64, u64)], seq_len: u64) -> Vec<GeckoR
 #[cfg(has_cuda_kernels)]
 mod ffi {
     use std::ffi::{CStr, c_char, c_int};
+    use std::sync::Mutex;
     use std::time::Instant;
 
     use gecko_core::error::{GeckoError, Result};
@@ -179,6 +174,10 @@ mod ffi {
     use super::{CudaDeviceInfo, CudaScratchPoolStats, GeckoRun, pack_runs_for_gpu};
 
     const SPECIALS_ONLY_SEPS: u32 = u32::MAX;
+
+    /// Maximum sequence length supported by the 64-bit CUDA coordinate path (~137 Gb;
+    /// matches `HitKeyLayout` 37-bit diagonal range + 32-bit bitmap word index limit).
+    const MAX_CUDA_SEQ_LEN: u64 = 1u64 << 37;
 
     #[inline]
     fn seeding_mode_to_u8(mode: SeedingMode) -> u8 {
@@ -195,6 +194,11 @@ mod ffi {
     }
 
     #[repr(C)]
+    pub struct GeckoCudaQueryCtx {
+        _private: [u8; 0],
+    }
+
+    #[repr(C)]
     pub struct GeckoCudaUploadedQuery {
         _private: [u8; 0],
     }
@@ -202,14 +206,14 @@ mod ffi {
     #[repr(C)]
     #[derive(Clone, Copy)]
     pub struct GpuFrag {
-        pub x_start: u32,
-        pub y_start: u32,
+        pub x_start: u64,
+        pub y_start: u64,
         pub length: u32,
         pub ident: u32,
         pub score: u32,
         pub flags: u32,
     }
-    const _: () = assert!(std::mem::size_of::<GpuFrag>() == 24);
+    const _: () = assert!(std::mem::size_of::<GpuFrag>() == 32);
 
     #[repr(C)]
     #[derive(Clone, Copy)]
@@ -285,8 +289,8 @@ mod ffi {
         pub bits_words: u64,
         pub special_runs: *const GeckoRun,
         pub soft_runs: *const GeckoRun,
-        pub sep_pos: *const u32,
-        pub iupac_pos: *const u32,
+        pub sep_pos: *const u64,
+        pub iupac_pos: *const u64,
         pub iupac_byte: *const u8,
         pub len: u64,
         pub n_special_runs: u32,
@@ -298,15 +302,15 @@ mod ffi {
     }
     const _: () = assert!(std::mem::size_of::<GeckoPackedSeqHost>() == 88);
 
-    /// Owns compact run descriptors & u32 special index slices for the duration of a CUDA upload
-    /// call while borrowing `PackedSeq::bits` zero-copy (zero 60-120 MiB host dense bitmap allocs!).
+    /// Owns compact run descriptors & IUPAC slices for the duration of a CUDA upload call
+    /// while borrowing `PackedSeq::bits` and `PackedSeq::sep_pos` zero-copy.
     struct HostPackedView<'a> {
         bits: &'a [u64],
         special_runs: Vec<GeckoRun>,
         soft_runs: Vec<GeckoRun>,
-        sep_pos: Vec<u32>,
+        sep_pos: &'a [u64],
         specials_only_seps: bool,
-        iupac_pos: Vec<u32>,
+        iupac_pos: Vec<u64>,
         iupac_byte: Vec<u8>,
         len: u64,
         soft_mask: bool,
@@ -323,15 +327,15 @@ mod ffi {
                 Vec::new()
             };
             let specials_only_seps = seq.specials_are_only_seps();
-            let sep_pos: Vec<u32> = if specials_only_seps {
-                Vec::new()
+            let sep_pos: &'a [u64] = if specials_only_seps {
+                &[]
             } else {
-                seq.sep_pos.iter().map(|&p| p as u32).collect()
+                &seq.sep_pos
             };
             let mut iupac_pos = Vec::with_capacity(seq.iupac.len());
             let mut iupac_byte = Vec::with_capacity(seq.iupac.len());
             for &(p, b) in &seq.iupac {
-                iupac_pos.push(p as u32);
+                iupac_pos.push(p);
                 iupac_byte.push(b);
             }
             Self {
@@ -400,6 +404,8 @@ mod ffi {
             vram_bytes: *mut u64,
         ) -> c_int;
 
+        fn gecko_cuda_mem_info(free_bytes: *mut u64, total_bytes: *mut u64) -> c_int;
+
         fn gecko_cuda_warmup() -> c_int;
 
         fn gecko_cuda_upload_query_async(
@@ -414,6 +420,10 @@ mod ffi {
         ) -> *mut GeckoCudaRefHandle;
 
         fn gecko_cuda_ref_is_minimizer(handle: *const GeckoCudaRefHandle) -> c_int;
+        fn gecko_cuda_ref_supports_concurrent(handle: *const GeckoCudaRefHandle) -> c_int;
+
+        fn gecko_cuda_query_ctx_create() -> *mut GeckoCudaQueryCtx;
+        fn gecko_cuda_query_ctx_destroy(ctx: *mut GeckoCudaQueryCtx);
 
         fn gecko_cuda_query_and_extend(
             handle: *mut GeckoCudaRefHandle,
@@ -429,6 +439,14 @@ mod ffi {
             out: *mut GeckoCudaResult,
         ) -> c_int;
 
+        fn gecko_cuda_query_and_extend_ctx(
+            handle: *const GeckoCudaRefHandle,
+            ctx: *mut GeckoCudaQueryCtx,
+            query_seq: *const GeckoPackedSeqHost,
+            cfg: *const GeckoCudaConfig,
+            out: *mut GeckoCudaResult,
+        ) -> c_int;
+
         fn gecko_cuda_free_ref(handle: *mut GeckoCudaRefHandle);
         fn gecko_cuda_free_frags(frags: *mut GpuFrag);
 
@@ -437,6 +455,17 @@ mod ffi {
         fn gecko_cuda_scratch_pool_set_enabled(enabled: c_int);
         fn gecko_cuda_scratch_pool_is_enabled() -> c_int;
         fn gecko_cuda_scratch_pool_set_max_idle(max_idle: usize);
+    }
+
+    pub fn cuda_mem_info() -> Option<(u64, u64)> {
+        let mut free_b: u64 = 0;
+        let mut total_b: u64 = 0;
+        let rc = unsafe { gecko_cuda_mem_info(&mut free_b, &mut total_b) };
+        if rc == 0 {
+            Some((free_b, total_b))
+        } else {
+            None
+        }
     }
 
     pub fn scratch_pool_release() {
@@ -469,10 +498,46 @@ mod ffi {
     }
 
     pub struct RefGuard(*mut GeckoCudaRefHandle);
+    // Safety: Device-0 primary context pointers and immutable index arrays are valid across
+    // all host threads. Single-stream `query(&mut self)` requires exclusive `&mut`, while
+    // concurrent `query_with_ctx(&self, ctx)` passes `const GeckoCudaRefHandle*` and only
+    // mutates `ctx`'s isolated stream/scratch/profile state.
+    unsafe impl Send for RefGuard {}
+    unsafe impl Sync for RefGuard {}
+
     impl Drop for RefGuard {
         fn drop(&mut self) {
             if !self.0.is_null() {
                 unsafe { gecko_cuda_free_ref(self.0) };
+            }
+        }
+    }
+
+    pub struct QueryCtxInner(*mut GeckoCudaQueryCtx);
+    // Safety: Each QueryCtxInner exclusively owns its non-blocking CUDA stream, scratch,
+    // and profile struct on device 0's primary context; mutable methods require `&mut self`.
+    unsafe impl Send for QueryCtxInner {}
+
+    impl QueryCtxInner {
+        pub fn new() -> Result<Self> {
+            let ptr = unsafe { gecko_cuda_query_ctx_create() };
+            if ptr.is_null() {
+                return Err(GeckoError::InvalidParameter(
+                    "CUDA query context creation failed".into(),
+                ));
+            }
+            Ok(Self(ptr))
+        }
+
+        pub fn as_mut_ptr(&mut self) -> *mut GeckoCudaQueryCtx {
+            self.0
+        }
+    }
+
+    impl Drop for QueryCtxInner {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe { gecko_cuda_query_ctx_destroy(self.0) };
             }
         }
     }
@@ -482,10 +547,63 @@ mod ffi {
     // primary context) are valid across all host threads; ownership is exclusive.
     unsafe impl Send for UploadedQueryGuard {}
 
+    impl UploadedQueryGuard {
+        pub fn upload_async(query: &Genome, soft_mask: bool) -> Option<Self> {
+            if (query.seq.len as u64) >= MAX_CUDA_SEQ_LEN {
+                return None;
+            }
+            let q_view = HostPackedView::new(query, soft_mask);
+            let q_ffi = q_view.as_ffi();
+            let ptr = unsafe { gecko_cuda_upload_query_async(&q_ffi) };
+            if ptr.is_null() { None } else { Some(Self(ptr)) }
+        }
+
+        pub fn as_mut_ptr(&mut self) -> *mut GeckoCudaUploadedQuery {
+            self.0
+        }
+    }
+
     impl Drop for UploadedQueryGuard {
         fn drop(&mut self) {
             if !self.0.is_null() {
                 unsafe { gecko_cuda_free_uploaded_query(self.0) };
+            }
+        }
+    }
+
+    pub struct RawResultInner {
+        raw: GeckoCudaResult,
+    }
+    // Safety: `raw.frags` is a host malloc buffer exclusively owned by RawResultInner.
+    unsafe impl Send for RawResultInner {}
+
+    impl RawResultInner {
+        pub fn finalize(
+            mut self,
+            query: &Genome,
+            reference: &Genome,
+            config: &CompareConfig,
+        ) -> CompareResult {
+            let prof = gecko_core::profile_enabled();
+            let t_fin = prof.then(Instant::now);
+            let result = finalize_cuda_result(query, reference, config, &self.raw);
+            if !self.raw.frags.is_null() {
+                unsafe { gecko_cuda_free_frags(self.raw.frags) };
+                self.raw.frags = std::ptr::null_mut();
+            }
+            if prof {
+                let finalize_ms = t_fin.map_or(0.0, |t| t.elapsed().as_secs_f64() * 1000.0);
+                eprintln!("[gecko-cuda-profile] host_finalize finalize_ms={finalize_ms:.2}");
+            }
+            result
+        }
+    }
+
+    impl Drop for RawResultInner {
+        fn drop(&mut self) {
+            if !self.raw.frags.is_null() {
+                unsafe { gecko_cuda_free_frags(self.raw.frags) };
+                self.raw.frags = std::ptr::null_mut();
             }
         }
     }
@@ -562,8 +680,8 @@ mod ffi {
         match_sc: f64,
     ) -> (bool, Fragment) {
         let is_rev = (gf.flags & 1) != 0;
-        let x_start_raw = gf.x_start as u64;
-        let y_start_raw = gf.y_start as u64;
+        let x_start_raw = gf.x_start;
+        let y_start_raw = gf.y_start;
         let length = gf.length as u64;
         let x_end_raw = x_start_raw + length - 1;
         let y_end_raw = y_start_raw + length - 1;
@@ -706,6 +824,8 @@ mod ffi {
         rc_starts: Vec<u64>,
         soft_mask: bool,
         is_minimizer: bool,
+        concurrent_safe: bool,
+        multi_slab_mu: Mutex<()>,
     }
 
     impl<'a> PreparedRefInner<'a> {
@@ -715,9 +835,9 @@ mod ffi {
         ) -> Result<(Self, CudaDeviceInfo)> {
             let prof = gecko_core::profile_enabled();
             validate_cuda_config(config)?;
-            if reference.seq.len >= (1usize << 31) {
+            if (reference.seq.len as u64) >= MAX_CUDA_SEQ_LEN {
                 return Err(GeckoError::InvalidParameter(
-                    "CUDA backend requires reference < 2.14 Gb".into(),
+                    "CUDA backend requires reference < 137 Gb".into(),
                 ));
             }
             let t_probe = prof.then(Instant::now);
@@ -745,6 +865,7 @@ mod ffi {
             }
             let is_minimizer = unsafe { gecko_cuda_ref_is_minimizer(handle.0) != 0 };
             let rc_starts = build_rc_starts(reference);
+            let concurrent_safe = unsafe { gecko_cuda_ref_supports_concurrent(handle.0) != 0 };
             Ok((
                 Self {
                     handle,
@@ -752,12 +873,22 @@ mod ffi {
                     rc_starts,
                     soft_mask: config.soft_mask,
                     is_minimizer,
+                    concurrent_safe,
+                    multi_slab_mu: Mutex::new(()),
                 },
                 info,
             ))
         }
 
-        pub fn query(&mut self, query: &Genome, config: &CompareConfig) -> Result<CompareResult> {
+        pub fn supports_concurrent_queries(&self) -> bool {
+            self.concurrent_safe
+        }
+
+        pub fn query_raw(
+            &mut self,
+            query: &Genome,
+            config: &CompareConfig,
+        ) -> Result<RawResultInner> {
             let prof = gecko_core::profile_enabled();
             validate_cuda_config(config)?;
             if self.is_minimizer && config.two_hit_window.is_some() {
@@ -765,9 +896,9 @@ mod ffi {
                     "cannot query a minimizer CudaPreparedRef with --two-hit".into(),
                 ));
             }
-            if query.seq.len >= (1usize << 31) {
+            if (query.seq.len as u64) >= MAX_CUDA_SEQ_LEN {
                 return Err(GeckoError::InvalidParameter(
-                    "CUDA backend requires query < 2.14 Gb".into(),
+                    "CUDA backend requires query < 137 Gb".into(),
                 ));
             }
             let min_len = if config.fixed_length {
@@ -795,25 +926,163 @@ mod ffi {
                     "CUDA query/extend execution failed (rc={rc})"
                 )));
             }
-            let t_fin = prof.then(Instant::now);
-            let result = finalize_cuda_result_with_rc_starts(
+            if prof {
+                eprintln!(
+                    "[gecko-cuda-profile] host_query_raw view_query_ms={view_query_ms:.2} query_extend_ms={query_extend_ms:.2}"
+                );
+            }
+            Ok(RawResultInner { raw })
+        }
+
+        pub fn query_uploaded_raw(
+            &mut self,
+            uploaded: &mut UploadedQueryGuard,
+            query: &Genome,
+            config: &CompareConfig,
+        ) -> Result<RawResultInner> {
+            let prof = gecko_core::profile_enabled();
+            validate_cuda_config(config)?;
+            if self.is_minimizer && config.two_hit_window.is_some() {
+                return Err(GeckoError::InvalidParameter(
+                    "cannot query a minimizer CudaPreparedRef with --two-hit".into(),
+                ));
+            }
+            if (query.seq.len as u64) >= MAX_CUDA_SEQ_LEN {
+                return Err(GeckoError::InvalidParameter(
+                    "CUDA backend requires query < 137 Gb".into(),
+                ));
+            }
+            let min_len = if config.fixed_length {
+                config.min_length
+            } else {
+                let shorter = query.total_bases.min(self.reference.total_bases);
+                ((shorter as f64) * (config.min_length as f64 / 100.0)) as u64
+            };
+            let cuda_cfg = GeckoCudaConfig::from_compare_config(config, min_len);
+            let mut raw = GeckoCudaResult::default();
+            let t_qe = prof.then(Instant::now);
+            let rc = unsafe {
+                gecko_cuda_query_and_extend_uploaded(
+                    self.handle.0,
+                    uploaded.as_mut_ptr(),
+                    &cuda_cfg,
+                    &mut raw,
+                )
+            };
+            let query_extend_ms = t_qe.map_or(0.0, |t| t.elapsed().as_secs_f64() * 1000.0);
+            if rc != 0 {
+                if !raw.frags.is_null() {
+                    unsafe { gecko_cuda_free_frags(raw.frags) };
+                }
+                return Err(GeckoError::InvalidParameter(format!(
+                    "CUDA pre-uploaded query/extend execution failed (rc={rc})"
+                )));
+            }
+            if prof {
+                eprintln!(
+                    "[gecko-cuda-profile] host_query_uploaded_raw query_extend_ms={query_extend_ms:.2}"
+                );
+            }
+            Ok(RawResultInner { raw })
+        }
+
+        pub fn query(&mut self, query: &Genome, config: &CompareConfig) -> Result<CompareResult> {
+            let raw = self.query_raw(query, config)?;
+            Ok(finalize_cuda_result_with_rc_starts(
                 query,
                 self.reference,
                 &self.rc_starts,
                 config,
-                &raw,
-            );
-            if !raw.frags.is_null() {
-                unsafe { gecko_cuda_free_frags(raw.frags) };
+                &raw.raw,
+            ))
+        }
+
+        pub fn query_with_ctx_raw(
+            &self,
+            ctx: &mut QueryCtxInner,
+            query: &Genome,
+            config: &CompareConfig,
+        ) -> Result<RawResultInner> {
+            let prof = gecko_core::profile_enabled();
+            validate_cuda_config(config)?;
+            if self.is_minimizer && config.two_hit_window.is_some() {
+                return Err(GeckoError::InvalidParameter(
+                    "cannot query a minimizer CudaPreparedRef with --two-hit".into(),
+                ));
             }
-            let finalize_ms = t_fin.map_or(0.0, |t| t.elapsed().as_secs_f64() * 1000.0);
+            if (query.seq.len as u64) >= MAX_CUDA_SEQ_LEN {
+                return Err(GeckoError::InvalidParameter(
+                    "CUDA backend requires query < 137 Gb".into(),
+                ));
+            }
+            let min_len = if config.fixed_length {
+                config.min_length
+            } else {
+                let shorter = query.total_bases.min(self.reference.total_bases);
+                ((shorter as f64) * (config.min_length as f64 / 100.0)) as u64
+            };
+            let cuda_cfg = GeckoCudaConfig::from_compare_config(config, min_len);
+            let mut raw = GeckoCudaResult::default();
+            let t_vq = prof.then(Instant::now);
+            let q_view = HostPackedView::new(query, self.soft_mask);
+            let q_ffi = q_view.as_ffi();
+            let view_query_ms = t_vq.map_or(0.0, |t| t.elapsed().as_secs_f64() * 1000.0);
+
+            // Multi-slab refs rebuild transient slab indices per query, so serialize them to prevent
+            // VRAM oversubscription; single-slab and minimizer refs run fully lock-free in parallel.
+            let _slab_guard = if self.concurrent_safe {
+                None
+            } else {
+                Some(self.multi_slab_mu.lock().unwrap_or_else(|e| e.into_inner()))
+            };
+
+            let t_qe = prof.then(Instant::now);
+            let rc = unsafe {
+                gecko_cuda_query_and_extend_ctx(
+                    self.handle.0,
+                    ctx.as_mut_ptr(),
+                    &q_ffi,
+                    &cuda_cfg,
+                    &mut raw,
+                )
+            };
+            drop(_slab_guard);
+            let query_extend_ms = t_qe.map_or(0.0, |t| t.elapsed().as_secs_f64() * 1000.0);
+            if rc != 0 {
+                if !raw.frags.is_null() {
+                    unsafe { gecko_cuda_free_frags(raw.frags) };
+                }
+                return Err(GeckoError::InvalidParameter(format!(
+                    "CUDA concurrent query/extend execution failed (rc={rc})"
+                )));
+            }
             if prof {
                 eprintln!(
-                    "[gecko-cuda-profile] host_query view_query_ms={view_query_ms:.2} query_extend_ms={query_extend_ms:.2} finalize_ms={finalize_ms:.2}"
+                    "[gecko-cuda-profile] host_query_ctx_raw view_query_ms={view_query_ms:.2} query_extend_ms={query_extend_ms:.2}"
                 );
             }
-            Ok(result)
+            Ok(RawResultInner { raw })
         }
+
+        pub fn query_with_ctx(
+            &self,
+            ctx: &mut QueryCtxInner,
+            query: &Genome,
+            config: &CompareConfig,
+        ) -> Result<CompareResult> {
+            let raw = self.query_with_ctx_raw(ctx, query, config)?;
+            Ok(raw.finalize(query, self.reference, config))
+        }
+    }
+
+    pub fn compare_cuda_raw(
+        query: &Genome,
+        reference: &Genome,
+        config: &CompareConfig,
+    ) -> Result<(RawResultInner, CudaDeviceInfo)> {
+        let (mut prepared, info) = PreparedRefInner::build(reference, config)?;
+        let raw = prepared.query_raw(query, config)?;
+        Ok((raw, info))
     }
 
     pub fn compare_cuda(
@@ -821,9 +1090,8 @@ mod ffi {
         reference: &Genome,
         config: &CompareConfig,
     ) -> Result<(CompareResult, CudaDeviceInfo)> {
-        let (mut prepared, info) = PreparedRefInner::build(reference, config)?;
-        let result = prepared.query(query, config)?;
-        Ok((result, info))
+        let (raw, info) = compare_cuda_raw(query, reference, config)?;
+        Ok((raw.finalize(query, reference, config), info))
     }
 
     /// 3-Phase Overlapped I/O + GPU pipeline (`W3-F12a`):
@@ -876,14 +1144,15 @@ mod ffi {
                 "CUDA primary context warmup failed".into(),
             ));
         }
-        if reference.seq.len >= (1usize << 31) {
+        if (reference.seq.len as u64) >= MAX_CUDA_SEQ_LEN {
             return Err(GeckoError::InvalidParameter(
-                "CUDA backend requires reference < 2.14 Gb".into(),
+                "CUDA backend requires reference < 137 Gb".into(),
             ));
         }
 
-        // Phase 2: Main thread builds ref index || bg thread loads query & uploads seqX async.
+        // Phase 2: Main thread builds ref index || bg thread loads query (& uploads seqX async if <1 Gb).
         let soft_mask = config.soft_mask;
+        let ref_len_u64 = reference.seq.len as u64;
         let (
             query,
             uploaded_q,
@@ -899,10 +1168,15 @@ mod ffi {
                     let tq = prof.then(Instant::now);
                     let q = Genome::from_fasta_path(query_path)?;
                     let load_q_ms = tq.map_or(0.0, |t| t.elapsed().as_secs_f64() * 1000.0);
-                    if q.seq.len >= (1usize << 31) {
+                    if (q.seq.len as u64) >= MAX_CUDA_SEQ_LEN {
                         return Err(GeckoError::InvalidParameter(
-                            "CUDA backend requires query < 2.14 Gb".into(),
+                            "CUDA backend requires query < 137 Gb".into(),
                         ));
+                    }
+                    // For >=1 Gb whole-genome references/queries, keep full VRAM headroom available
+                    // for multi-slice minimizer index construction; Phase 3 uploads seqX after build.
+                    if ref_len_u64 >= (1u64 << 30) || (q.seq.len as u64) >= (1u64 << 30) {
+                        return Ok((q, None, load_q_ms, 0.0));
                     }
                     let tu = prof.then(Instant::now);
                     let q_view = HostPackedView::new(&q, soft_mask);
@@ -1014,11 +1288,92 @@ mod ffi {
     }
 }
 
+/// Pre-uploaded GPU query sequence on its own non-blocking CUDA stream (for double-buffered H2D prefetch).
+pub struct CudaUploadedQuery {
+    #[cfg(has_cuda_kernels)]
+    inner: ffi::UploadedQueryGuard,
+    #[cfg(not(has_cuda_kernels))]
+    _private: (),
+}
+
+impl CudaUploadedQuery {
+    /// Start an asynchronous H2D upload + GPU bitmap build for `query`. Returns `None` on OOM or non-CUDA builds.
+    pub fn upload_async(query: &Genome, soft_mask: bool) -> Option<Self> {
+        #[cfg(has_cuda_kernels)]
+        {
+            ffi::UploadedQueryGuard::upload_async(query, soft_mask).map(|inner| Self { inner })
+        }
+        #[cfg(not(has_cuda_kernels))]
+        {
+            let _ = (query, soft_mask);
+            None
+        }
+    }
+}
+
+/// Raw unfinalized GPU fragment output returned immediately after D2H copy.
+///
+/// Send across threads to offload CPU coordinate mapping, deduplication, and coverage scoring
+/// to a background thread while the GPU advances to the next comparison.
+pub struct RawCudaResult {
+    #[cfg(has_cuda_kernels)]
+    inner: ffi::RawResultInner,
+    #[cfg(not(has_cuda_kernels))]
+    _private: (),
+}
+
+impl RawCudaResult {
+    /// Finalize raw GPU fragments into a deduplicated [`CompareResult`] on the calling CPU thread.
+    pub fn finalize(
+        self,
+        query: &Genome,
+        reference: &Genome,
+        config: &CompareConfig,
+    ) -> CompareResult {
+        #[cfg(has_cuda_kernels)]
+        {
+            self.inner.finalize(query, reference, config)
+        }
+        #[cfg(not(has_cuda_kernels))]
+        {
+            let _ = (query, reference, config);
+            unreachable!("RawCudaResult cannot be constructed without CUDA kernels")
+        }
+    }
+}
+
+/// Per-worker isolated CUDA stream + pooled tile scratch workspace for concurrent
+/// multi-stream querying against a shared VRAM-resident [`CudaPreparedRef`].
+pub struct CudaQueryContext {
+    #[cfg(has_cuda_kernels)]
+    inner: ffi::QueryCtxInner,
+    #[cfg(not(has_cuda_kernels))]
+    _private: (),
+}
+
+impl CudaQueryContext {
+    /// Allocate a dedicated non-blocking CUDA stream and check out a pooled scratch workspace.
+    pub fn new() -> Result<Self> {
+        #[cfg(has_cuda_kernels)]
+        {
+            Ok(Self {
+                inner: ffi::QueryCtxInner::new()?,
+            })
+        }
+        #[cfg(not(has_cuda_kernels))]
+        {
+            Err(gecko_core::error::GeckoError::InvalidParameter(
+                "CUDA backend not compiled in (rebuild with `--features cuda`)".into(),
+            ))
+        }
+    }
+}
+
 /// VRAM-resident prepared CUDA reference index + pooled tile scratch workspace.
 ///
-/// Build once per reference genome and call [`CudaPreparedRef::query`] across arbitrarily many
-/// query genomes (e.g., all-vs-all matrices) without rebuilding the GPU index or reallocating
-/// tile scratch buffers.
+/// Build once per reference genome and call [`CudaPreparedRef::query`] (single-stream) or
+/// [`CudaPreparedRef::query_with_ctx`] (concurrent multi-stream across threads) across
+/// arbitrarily many query genomes without rebuilding the GPU index.
 pub struct CudaPreparedRef<'a> {
     #[cfg(has_cuda_kernels)]
     inner: ffi::PreparedRefInner<'a>,
@@ -1043,6 +1398,60 @@ impl<'a> CudaPreparedRef<'a> {
         }
     }
 
+    /// Returns `true` when the reference index is single-slab/minimizer and safe to query
+    /// concurrently from multiple worker threads without VRAM slab thrashing.
+    pub fn supports_concurrent_queries(&self) -> bool {
+        #[cfg(has_cuda_kernels)]
+        {
+            self.inner.supports_concurrent_queries()
+        }
+        #[cfg(not(has_cuda_kernels))]
+        {
+            false
+        }
+    }
+
+    /// Query `query` against the VRAM-resident reference index and return raw unfinalized GPU results.
+    pub fn query_raw(&mut self, query: &Genome, config: &CompareConfig) -> Result<RawCudaResult> {
+        #[cfg(has_cuda_kernels)]
+        {
+            Ok(RawCudaResult {
+                inner: self.inner.query_raw(query, config)?,
+            })
+        }
+        #[cfg(not(has_cuda_kernels))]
+        {
+            let _ = (query, config);
+            Err(gecko_core::error::GeckoError::InvalidParameter(
+                "CUDA backend not compiled in (rebuild with `--features cuda`)".into(),
+            ))
+        }
+    }
+
+    /// Query a pre-uploaded [`CudaUploadedQuery`] against the VRAM-resident reference index.
+    pub fn query_uploaded_raw(
+        &mut self,
+        uploaded: &mut CudaUploadedQuery,
+        query: &Genome,
+        config: &CompareConfig,
+    ) -> Result<RawCudaResult> {
+        #[cfg(has_cuda_kernels)]
+        {
+            Ok(RawCudaResult {
+                inner: self
+                    .inner
+                    .query_uploaded_raw(&mut uploaded.inner, query, config)?,
+            })
+        }
+        #[cfg(not(has_cuda_kernels))]
+        {
+            let _ = (uploaded, query, config);
+            Err(gecko_core::error::GeckoError::InvalidParameter(
+                "CUDA backend not compiled in (rebuild with `--features cuda`)".into(),
+            ))
+        }
+    }
+
     /// Query `query` against the VRAM-resident reference index, reusing pooled scratch buffers.
     pub fn query(&mut self, query: &Genome, config: &CompareConfig) -> Result<CompareResult> {
         #[cfg(has_cuda_kernels)]
@@ -1057,6 +1466,65 @@ impl<'a> CudaPreparedRef<'a> {
             ))
         }
     }
+
+    /// Concurrent multi-stream query returning raw unfinalized GPU results so the worker stream
+    /// never blocks on host CPU deduplication or disk I/O.
+    pub fn query_with_ctx_raw(
+        &self,
+        ctx: &mut CudaQueryContext,
+        query: &Genome,
+        config: &CompareConfig,
+    ) -> Result<RawCudaResult> {
+        #[cfg(has_cuda_kernels)]
+        {
+            Ok(RawCudaResult {
+                inner: self
+                    .inner
+                    .query_with_ctx_raw(&mut ctx.inner, query, config)?,
+            })
+        }
+        #[cfg(not(has_cuda_kernels))]
+        {
+            let _ = (ctx, query, config);
+            Err(gecko_core::error::GeckoError::InvalidParameter(
+                "CUDA backend not compiled in (rebuild with `--features cuda`)".into(),
+            ))
+        }
+    }
+
+    /// Query `query` against this shared VRAM-resident reference index on `ctx`'s isolated
+    /// non-blocking CUDA stream and scratch workspace. Safe to invoke concurrently from
+    /// multiple threads sharing `&CudaPreparedRef`.
+    pub fn query_with_ctx(
+        &self,
+        ctx: &mut CudaQueryContext,
+        query: &Genome,
+        config: &CompareConfig,
+    ) -> Result<CompareResult> {
+        #[cfg(has_cuda_kernels)]
+        {
+            self.inner.query_with_ctx(&mut ctx.inner, query, config)
+        }
+        #[cfg(not(has_cuda_kernels))]
+        {
+            let _ = (ctx, query, config);
+            Err(gecko_core::error::GeckoError::InvalidParameter(
+                "CUDA backend not compiled in (rebuild with `--features cuda`)".into(),
+            ))
+        }
+    }
+}
+
+/// Query current `(free_bytes, total_bytes)` VRAM on CUDA device 0.
+pub fn cuda_mem_info() -> Option<(u64, u64)> {
+    #[cfg(has_cuda_kernels)]
+    {
+        ffi::cuda_mem_info()
+    }
+    #[cfg(not(has_cuda_kernels))]
+    {
+        None
+    }
 }
 
 /// Probe whether a native CUDA GPU is available in this build.
@@ -1068,6 +1536,26 @@ pub fn probe_cuda() -> std::result::Result<CudaDeviceInfo, String> {
     #[cfg(not(has_cuda_kernels))]
     {
         Err("CUDA backend not compiled in (rebuild with `--features cuda`)".to_string())
+    }
+}
+
+/// Run a pairwise comparison on the native CUDA + CUB backend and return raw unfinalized GPU results.
+pub fn compare_cuda_raw(
+    query: &Genome,
+    reference: &Genome,
+    config: &CompareConfig,
+) -> Result<(RawCudaResult, CudaDeviceInfo)> {
+    #[cfg(has_cuda_kernels)]
+    {
+        let (inner, info) = ffi::compare_cuda_raw(query, reference, config)?;
+        Ok((RawCudaResult { inner }, info))
+    }
+    #[cfg(not(has_cuda_kernels))]
+    {
+        let _ = (query, reference, config);
+        Err(gecko_core::error::GeckoError::InvalidParameter(
+            "CUDA backend not compiled in (rebuild with `--features cuda`)".into(),
+        ))
     }
 }
 
@@ -1119,7 +1607,7 @@ mod tests {
         fn gecko_cuda_fill_runs_bitmap_host_ref(
             runs: *const GeckoRun,
             n_runs: u32,
-            len: u32,
+            len: u64,
             out_bm: *mut u32,
         );
         fn gecko_cuda_parse_profile_env_str(s: *const std::ffi::c_char) -> std::ffi::c_int;
@@ -1165,7 +1653,7 @@ mod tests {
             && !t.eq_ignore_ascii_case("off")
     }
 
-    fn sim_fill_runs_bitmap(runs: &[GeckoRun], len: u32) -> Vec<u32> {
+    fn sim_fill_runs_bitmap(runs: &[GeckoRun], len: u64) -> Vec<u32> {
         let bm_words = (len as usize).div_ceil(32) + 2;
         let mut bm = vec![0u32; bm_words];
         for r in runs {
@@ -1175,10 +1663,10 @@ mod tests {
                 continue;
             }
             let w_s = (s >> 5) as usize;
-            let b_s = s & 31;
+            let b_s = (s & 31) as u32;
             let last = e - 1;
             let w_e = (last >> 5) as usize;
-            let b_e = last & 31;
+            let b_e = (last & 31) as u32;
             if w_s == w_e {
                 let mask = (0xFFFF_FFFFu32 << b_s) & (0xFFFF_FFFFu32 >> (31 - b_e));
                 bm[w_s] |= mask;
@@ -1197,10 +1685,10 @@ mod tests {
         seq: &PackedSeq,
         soft_mask: bool,
     ) -> (Option<Vec<u32>>, Option<Vec<u32>>, bool) {
-        let len = seq.len as u32;
-        let special_runs = pack_runs_for_gpu(&seq.special_runs, seq.len as u64);
+        let len = seq.len as u64;
+        let special_runs = pack_runs_for_gpu(&seq.special_runs, len);
         let soft_runs = if soft_mask && !seq.soft_runs.is_empty() {
-            pack_runs_for_gpu(&seq.soft_runs, seq.len as u64)
+            pack_runs_for_gpu(&seq.soft_runs, len)
         } else {
             Vec::new()
         };
@@ -1271,7 +1759,7 @@ mod tests {
         for win in packed.windows(2) {
             assert!(win[0].start < win[0].end);
             assert!(win[0].end <= win[1].start);
-            assert!((win[0].end - win[0].start) as u64 <= MAX_GPU_RUN_CHUNK_BP);
+            assert!(win[0].end - win[0].start <= MAX_GPU_RUN_CHUNK_BP);
             if win[0].end == win[1].start {
                 assert_eq!(win[0].end & 31, 0, "split boundary must be 32-bp aligned");
             }
@@ -1280,9 +1768,38 @@ mod tests {
         let mut covered = 0u64;
         for r in &packed {
             assert!(r.end <= 260_000);
-            covered += (r.end - r.start) as u64;
+            covered += r.end - r.start;
         }
         assert_eq!(covered, 200_000 + 10_000);
+    }
+
+    #[test]
+    fn test_pack_runs_for_gpu_64bit_gt_4gb() {
+        let base = 5_000_000_000u64; // > 2^32 bp
+        let seq_len = base + 300_000;
+        let runs = vec![
+            (base + 7, base + 100_007),
+            (base + 290_000, base + 500_000), // clamped to seq_len
+        ];
+        let packed = pack_runs_for_gpu(&runs, seq_len);
+        assert!(packed.len() >= 7);
+        let mut covered = 0u64;
+        for r in &packed {
+            assert!(r.start >= base);
+            assert!(r.end <= seq_len);
+            assert!(r.end - r.start <= MAX_GPU_RUN_CHUNK_BP);
+            covered += r.end - r.start;
+        }
+        for win in packed.windows(2) {
+            if win[0].end == win[1].start {
+                assert_eq!(
+                    win[0].end & 31,
+                    0,
+                    "64-bit split boundary must be 32-bp aligned"
+                );
+            }
+        }
+        assert_eq!(covered, 100_000 + 10_000);
     }
 
     #[test]
@@ -3875,8 +4392,8 @@ static void test_p7_two_hit_parity(const HostSeq *real_x, const HostSeq *real_y)
 
         // Reverse endpoints: (1000, rev_y_rc_start) and (1088, rev_y_rc_start + 88)
         uint64_t rev_hits[2] = {
-            gecko_pack_hit_key_tile(lay, 1, 1000, rev_y_rc_start),
-            gecko_pack_hit_key_tile(lay, 1, 1088, rev_y_rc_start + 88U)
+            gecko_pack_hit_key_tile(lay, 1, 1000U, rev_y_rc_start),
+            gecko_pack_hit_key_tile(lay, 1, 1088U, rev_y_rc_start + 88U)
         };
         assert(gecko_two_hit_scan_backward(rev_hits, 1, lay, 12, 42) == 0U);
         assert(gecko_two_hit_self_prev(rev_hits[0], lay, 12, sx.bits.data(), sx.inv_bm.data(),
@@ -4036,6 +4553,591 @@ int main(int argc, char **argv) {
         assert!(
             run.status.success(),
             "parity_p1_p7 failed:\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&run.stdout),
+            String::from_utf8_lossy(&run.stderr)
+        );
+    }
+
+    // ---- Test Group 7: Dual-Path 64-bit Coordinate Oracle (> 2^31 bp / > 2^32 bp) ----
+
+    #[test]
+    fn test_cuda_64bit_coordinate_oracle_gt_2gb() {
+        if !std::process::Command::new("g++")
+            .arg("--version")
+            .output()
+            .is_ok_and(|o| o.status.success())
+        {
+            return;
+        }
+        let tmp_dir =
+            std::env::temp_dir().join(format!("gecko_cuda_64bit_test_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&tmp_dir);
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _guard = Cleanup(tmp_dir.clone());
+
+        let cpp_path = tmp_dir.join("test_64bit_oracle.cpp");
+        let bin_path = tmp_dir.join("test_64bit_oracle");
+        let cpp_src = r#"
+#include <cassert>
+#include <cstdint>
+#include <cstdio>
+#include <tuple>
+#include <vector>
+#include <algorithm>
+#include "cuda_common.cuh"
+
+static void test_hit_key_64bit_scale(uint64_t lenX, uint64_t lenY, uint64_t tile_bp, int wl) {
+    std::vector<uint64_t> starts = {
+        0ULL,
+        (1ULL << 31) - 1024ULL,
+        (1ULL << 31) + 4096ULL,
+        (lenX > tile_bp) ? (lenX - tile_bp) : 0ULL
+    };
+    for (uint64_t ts : starts) {
+        if (ts >= lenX) continue;
+        uint64_t te = std::min<uint64_t>(ts + tile_bp, lenX);
+        HitKeyLayout lay = make_hit_key_layout(ts, te, lenY, wl, true);
+        assert(lay.end_bit <= 64U);
+        assert(lay.strand_shift <= 63U);
+
+        uint64_t min_x = (ts >= (uint64_t)(wl - 1)) ? (ts - (uint64_t)(wl - 1)) : 0ULL;
+        uint64_t max_x = (te >= (uint64_t)wl) ? (te - (uint64_t)wl) : 0ULL;
+        uint64_t max_y = (lenY >= (uint64_t)wl) ? (lenY - (uint64_t)wl) : 0ULL;
+
+        std::vector<uint64_t> xs = {min_x, min_x + 17ULL, (min_x + max_x) / 2ULL, max_x};
+        std::vector<uint64_t> ys = {0ULL, 12345ULL, (1ULL << 31) - 1ULL, (1ULL << 31) + 77ULL, max_y};
+        struct Rec { uint64_t key; uint32_t rev; int64_t diag; uint64_t x; uint64_t y; };
+        std::vector<Rec> recs;
+
+        for (uint32_t rev = 0U; rev <= 1U; rev++) {
+            for (uint64_t x : xs) {
+                if (x < min_x || x > max_x) continue;
+                for (uint64_t y : ys) {
+                    if (y > max_y) continue;
+                    uint64_t k = gecko_pack_hit_key_tile<uint64_t>(lay, rev, x, y);
+                    uint32_t u_rev = 99U;
+                    uint64_t u_x = 0ULL, u_y = 0ULL;
+                    int64_t u_diag = 0LL;
+                    gecko_unpack_hit_key_tile<uint64_t>(lay, k, u_rev, u_x, u_y, u_diag);
+                    assert(u_rev == rev);
+                    assert(u_x == x);
+                    assert(u_y == y);
+                    assert(u_diag == (int64_t)x - (int64_t)y);
+                    recs.push_back({k, rev, u_diag, x, y});
+                }
+            }
+        }
+        std::sort(recs.begin(), recs.end(), [](const Rec &a, const Rec &b) {
+            return a.key < b.key;
+        });
+        for (size_t i = 1; i < recs.size(); i++) {
+            auto prev = std::make_tuple(recs[i - 1].rev, recs[i - 1].diag, recs[i - 1].x);
+            auto curr = std::make_tuple(recs[i].rev, recs[i].diag, recs[i].x);
+            assert(prev <= curr);
+        }
+    }
+}
+
+static void test_run_word_span_gt_4gb() {
+    uint64_t len = 10000000000ULL; // 10 Gb
+    uint64_t s = 5000000003ULL;    // > 2^32
+    uint64_t e = 5000016384ULL;
+    uint32_t w_s = 0, mask_s = 0, w_e = 0, mask_e = 0, in_lo = 0, in_hi = 0;
+    bool ok = gecko_run_word_span(s, e, len, w_s, mask_s, w_e, mask_e, in_lo, in_hi);
+    assert(ok);
+    assert(w_s == (uint32_t)(s >> 5));
+    assert(w_e == (uint32_t)((e - 1ULL) >> 5));
+    assert(mask_s == (0xFFFFFFFFU << (uint32_t)(s & 31ULL)));
+    assert(mask_e == 0xFFFFFFFFU);
+    assert(in_lo == w_s + 1U);
+    assert(in_hi == w_e);
+}
+
+static void test_expand_and_two_hit_u32_vs_u64_parity() {
+    // Verify u32 and u64 template instantiations agree bit-for-bit on shared sequence data
+    const uint64_t len = 256ULL;
+    std::vector<uint64_t> bits(len / 32 + 2, 0ULL);
+    for (uint64_t i = 0; i < len; i++) {
+        uint64_t b = (i * 7ULL + 3ULL) & 3ULL;
+        bits[i >> 5] |= b << ((i & 31ULL) << 1);
+    }
+    std::vector<uint32_t> inv(len / 32 + 2, 0U);
+    inv[2] |= (1U << 5); // mark pos 69 invalid
+
+    for (uint32_t p = 20; p < 200; p += 13) {
+        uint32_t l32 = 0, r32 = 0, l64 = 0, r64 = 0;
+        gecko_min_expand_extents<false, uint32_t>(
+            bits.data(), inv.data(), len, bits.data(), inv.data(), len,
+            16, p, p, 8U, 8U, l32, r32);
+        gecko_min_expand_extents<false, uint64_t>(
+            bits.data(), inv.data(), len, bits.data(), inv.data(), len,
+            16, (uint64_t)p, (uint64_t)p, 8U, 8U, l64, r64);
+        assert(l32 == l64 && r32 == r64);
+
+        gecko_min_expand_extents<true, uint32_t>(
+            bits.data(), inv.data(), len, bits.data(), inv.data(), len,
+            16, p, (uint32_t)(len - 16 - p), 8U, 8U, l32, r32);
+        gecko_min_expand_extents<true, uint64_t>(
+            bits.data(), inv.data(), len, bits.data(), inv.data(), len,
+            16, (uint64_t)p, len - 16 - (uint64_t)p, 8U, 8U, l64, r64);
+        assert(l32 == l64 && r32 == r64);
+    }
+
+    HitKeyLayout lay = make_hit_key_layout(0, len, len, 12, true);
+    uint64_t key = gecko_pack_hit_key_tile<uint64_t>(lay, 0U, 100ULL, 100ULL);
+    uint8_t s32 = gecko_two_hit_self_prev<uint32_t>(
+        key, lay, 12, bits.data(), inv.data(), bits.data(), inv.data(), bits.data(), nullptr, len);
+    uint8_t s64 = gecko_two_hit_self_prev<uint64_t>(
+        key, lay, 12, bits.data(), inv.data(), bits.data(), inv.data(), bits.data(), nullptr, len);
+    assert(s32 == 1U && s64 == 1U);
+}
+
+int main() {
+    // Human-scale (3.1 Gb x 3.1 Gb) with 64 Mb tiles
+    test_hit_key_64bit_scale(3100000000ULL, 3100000000ULL, 64ULL << 20, 32);
+    // Wheat/conifer-scale (10 Gb x 10 Gb) with 64 Mb tiles
+    test_hit_key_64bit_scale(10000000000ULL, 10000000000ULL, 64ULL << 20, 24);
+    // Extreme 100 Gb x 100 Gb with 16 Mb tiles (24 x-bits + 38 diag-bits + 1 strand = 63 <= 64)
+    test_hit_key_64bit_scale(100000000000ULL, 100000000000ULL, 16ULL << 20, 32);
+    test_run_word_span_gt_4gb();
+    test_expand_and_two_hit_u32_vs_u64_parity();
+    return 0;
+}
+"#;
+        std::fs::write(&cpp_path, cpp_src).expect("write test_64bit_oracle.cpp");
+        let inc_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("cuda");
+        let compile = std::process::Command::new("g++")
+            .args([
+                "-O2",
+                "-std=c++17",
+                "-fsanitize=address,undefined",
+                "-Wall",
+                "-Wextra",
+                "-Werror",
+            ])
+            .arg(format!("-I{}", inc_dir.display()))
+            .arg(&cpp_path)
+            .arg("-o")
+            .arg(&bin_path)
+            .output()
+            .expect("run g++");
+        assert!(
+            compile.status.success(),
+            "g++ failed to compile test_64bit_oracle.cpp:\n{}",
+            String::from_utf8_lossy(&compile.stderr)
+        );
+        let run = std::process::Command::new(&bin_path)
+            .output()
+            .expect("run test_64bit_oracle");
+        assert!(
+            run.status.success(),
+            "test_64bit_oracle failed:\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&run.stdout),
+            String::from_utf8_lossy(&run.stderr)
+        );
+    }
+
+    #[test]
+    fn test_p8_multislice_min_build_parity() {
+        if !std::process::Command::new("g++")
+            .arg("--version")
+            .output()
+            .is_ok_and(|o| o.status.success())
+        {
+            return;
+        }
+        let tmp_dir =
+            std::env::temp_dir().join(format!("gecko_cuda_mslice_test_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&tmp_dir);
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _guard = Cleanup(tmp_dir.clone());
+
+        let cpp_path = tmp_dir.join("test_multislice_min_oracle.cpp");
+        let bin_path = tmp_dir.join("test_multislice_min_oracle");
+        let cpp_src = r#"
+#include <algorithm>
+#include <cassert>
+#include <cstdint>
+#include <cstdio>
+#include <tuple>
+#include <vector>
+#include "cuda_common.cuh"
+
+struct HostSeq {
+    std::vector<uint64_t> bits;
+    std::vector<uint32_t> inv;
+    uint64_t len;
+};
+
+static uint64_t host_kp_score(const HostSeq &s, uint64_t pos, int kp) {
+    if (pos + (uint64_t)kp > s.len) return ~0ULL;
+    uint32_t vmask = (1U << kp) - 1U;
+    if ((gecko_load_32_1bit(s.inv.data(), pos) & vmask) != 0U) return ~0ULL;
+    uint64_t w_lsb = gecko_load_32_2bit(s.bits.data(), pos);
+    uint64_t kp_mask = (1ULL << (2 * kp)) - 1ULL;
+    int rsh = 64 - 2 * kp;
+    uint64_t kf = gecko_reverse_32_2bit(w_lsb) >> rsh;
+    uint64_t kr = (~w_lsb) & kp_mask;
+    uint64_t canon = (kf <= kr) ? kf : kr;
+    return gecko_fmix64(canon);
+}
+
+static void host_kp_canon(const HostSeq &s, uint64_t pos, int kp, uint64_t &h48, uint32_t &st) {
+    uint64_t w_lsb = gecko_load_32_2bit(s.bits.data(), pos);
+    uint64_t kp_mask = (1ULL << (2 * kp)) - 1ULL;
+    int rsh = 64 - 2 * kp;
+    uint64_t kf = gecko_reverse_32_2bit(w_lsb) >> rsh;
+    uint64_t kr = (~w_lsb) & kp_mask;
+    st = (kf <= kr) ? 0U : 1U;
+    uint64_t canon = st ? kr : kf;
+    h48 = gecko_mix48(canon);
+}
+
+static void host_kmer_hash(const HostSeq &s, uint64_t pos, int wl, uint64_t &h, uint32_t &st) {
+    uint64_t w_lsb = gecko_load_32_2bit(s.bits.data(), pos);
+    uint64_t smask = (wl == 32) ? ~0ULL : ((1ULL << (2 * wl)) - 1ULL);
+    int rsh = 64 - 2 * wl;
+    uint64_t kf = gecko_reverse_32_2bit(w_lsb) >> rsh;
+    uint64_t kr = (~w_lsb) & smask;
+    st = (kf <= kr) ? 0U : 1U;
+    uint64_t canon = st ? kr : kf;
+    h = gecko_fmix64(canon);
+}
+
+static bool host_scan_window(
+    const std::vector<uint64_t> &scores, uint64_t p, int w, bool emit_ties, int &out_L, int &out_R
+) {
+    if (p >= scores.size() || scores[p] == ~0ULL) { out_L = out_R = 0; return false; }
+    uint64_t s = scores[p];
+    int max_d = w - 1;
+    int L = 0;
+    for (int d = 1; d <= max_d; d++) {
+        if ((uint64_t)d > p) break;
+        uint64_t ls = scores[p - (uint64_t)d];
+        if (ls == ~0ULL || (emit_ties ? (ls < s) : (ls <= s))) break;
+        L = d;
+    }
+    int R = 0;
+    for (int d = 1; d <= max_d; d++) {
+        if (p + (uint64_t)d >= scores.size()) break;
+        uint64_t rs = scores[p + (uint64_t)d];
+        if (rs == ~0ULL || rs < s) break;
+        R = d;
+    }
+    out_L = L;
+    out_R = R;
+    return (L + R >= max_d);
+}
+
+struct MinIndexSnap {
+    int bucket_bits;
+    uint32_t n_kept_main;
+    uint32_t ovf_routed_keys;
+    uint32_t ovf_n_kept;
+    std::vector<uint32_t> bucket_off;
+    std::vector<uint32_t> tags;
+    std::vector<uint64_t> vals;
+    std::vector<uint32_t> dropped_bm;
+    std::vector<std::pair<uint64_t, uint64_t>> ovf_pairs; // sorted (h64, val)
+};
+
+static MinIndexSnap build_sliced_oracle(
+    const HostSeq &seq, int wl, uint32_t freq_limit, uint32_t m_cap, uint32_t num_slices
+) {
+    int kp = 0, w = 0;
+    assert(gecko_minimizer_params(wl, kp, w));
+    uint64_t total_kp = seq.len - (uint64_t)kp + 1ULL;
+    std::vector<uint64_t> scores(total_kp);
+    for (uint64_t p = 0; p < total_kp; p++) scores[p] = host_kp_score(seq, p, kp);
+
+    // Count global n_raw_min
+    uint32_t n_raw_min = 0U;
+    for (uint64_t p = 0; p < total_kp; p++) {
+        int L, R;
+        if (host_scan_window(scores, p, w, true, L, R)) n_raw_min++;
+    }
+
+    int bucket_bits = 17;
+    while (bucket_bits < 26 && (1ULL << bucket_bits) * 4ULL < (uint64_t)n_raw_min) bucket_bits++;
+    uint32_t num_buckets = 1U << bucket_bits;
+    int shift_bits = 48 - bucket_bits;
+    uint32_t tag_mask = (1U << shift_bits) - 1U;
+
+    int slice_bits = 0;
+    while ((1U << slice_bits) < num_slices) slice_bits++;
+    int slice_shift = 48 - slice_bits;
+
+    MinIndexSnap out{};
+    out.bucket_bits = bucket_bits;
+    out.bucket_off.assign(num_buckets + 1U, 0U);
+    out.tags.assign(n_raw_min, 0U);
+    out.vals.assign(n_raw_min, 0ULL);
+    size_t bm_words = (size_t)((seq.len + 31ULL) / 32ULL) + 2;
+    out.dropped_bm.assign(bm_words, 0U);
+
+    uint32_t running_out = 0U;
+    bool any_dropped_global = false;
+
+    for (uint32_t s = 0U; s < num_slices; s++) {
+        std::vector<std::pair<uint64_t, uint64_t>> entries;
+        for (uint64_t p = 0; p < total_kp; p++) {
+            int L, R;
+            if (host_scan_window(scores, p, w, true, L, R)) {
+                uint64_t h48; uint32_t st;
+                host_kp_canon(seq, p, kp, h48, st);
+                if (num_slices == 1U || (uint32_t)(h48 >> slice_shift) == s) {
+                    entries.push_back({h48, (p << 1) | (uint64_t)st});
+                }
+            }
+        }
+        uint32_t n_slice = (uint32_t)entries.size();
+        if (n_slice == 0U) continue;
+        std::stable_sort(entries.begin(), entries.end(), [](auto &a, auto &b) {
+            return a.first < b.first;
+        });
+
+        std::vector<uint8_t> min_keep(n_slice, 1U);
+        if (freq_limit < n_slice) {
+            std::vector<uint32_t> hf_idx;
+            for (uint32_t i = 0; i < n_slice; ) {
+                uint32_t j = i + 1;
+                while (j < n_slice && entries[j].first == entries[i].first) j++;
+                if (j - i > freq_limit) {
+                    for (uint32_t t = i; t < j; t++) hf_idx.push_back(t);
+                }
+                i = j;
+            }
+            if (!hf_idx.empty()) {
+                struct Cand { uint64_t h; uint64_t val; };
+                std::vector<Cand> cands;
+                struct HfMeta { uint64_t r_lo; uint32_t r_cnt; };
+                std::vector<HfMeta> metas(hf_idx.size());
+                for (size_t hi = 0; hi < hf_idx.size(); hi++) {
+                    uint64_t p_r = entries[hf_idx[hi]].second >> 1;
+                    int L, R;
+                    if (host_scan_window(scores, p_r, w, false, L, R)) {
+                        uint64_t r_lo = p_r - (uint64_t)L;
+                        uint32_t cnt = (uint32_t)(L + R - (w - 1) + 1);
+                        metas[hi] = {r_lo, cnt};
+                        for (uint32_t d = 0; d < cnt; d++) {
+                            uint64_t h; uint32_t st;
+                            host_kmer_hash(seq, r_lo + d, wl, h, st);
+                            cands.push_back({h, ((r_lo + d) << 1) | (uint64_t)st});
+                        }
+                    } else {
+                        metas[hi] = {0ULL, 0U};
+                    }
+                }
+                std::sort(cands.begin(), cands.end(), [](auto &a, auto &b) { return a.h < b.h; });
+                bool slice_dropped = false;
+                for (size_t i = 0; i < cands.size(); ) {
+                    size_t j = i + 1;
+                    while (j < cands.size() && cands[j].h == cands[i].h) j++;
+                    if (j - i > freq_limit) {
+                        uint32_t c0 = 0, c1 = 0;
+                        for (size_t m = i; m < j; m++) {
+                            if (cands[m].val & 1ULL) c1++; else c0++;
+                        }
+                        bool k0 = (c0 <= freq_limit), k1 = (c1 <= freq_limit);
+                        if (!k0 || !k1) {
+                            slice_dropped = true;
+                            any_dropped_global = true;
+                            for (size_t m = i; m < j; m++) {
+                                bool keep = (cands[m].val & 1ULL) ? k1 : k0;
+                                if (!keep) {
+                                    uint64_t pos = cands[m].val >> 1;
+                                    out.dropped_bm[pos >> 5] |= (1U << (pos & 31ULL));
+                                }
+                            }
+                        }
+                    }
+                    i = j;
+                }
+                if (slice_dropped) {
+                    for (uint32_t idx : hf_idx) {
+                        uint64_t p_r = entries[idx].second >> 1;
+                        int L, R;
+                        if (!host_scan_window(scores, p_r, w, true, L, R)) {
+                            min_keep[idx] = 0U;
+                        } else {
+                            uint64_t r_lo = p_r - (uint64_t)L;
+                            uint32_t cnt = (uint32_t)(L + R - (w - 1) + 1);
+                            uint32_t db = gecko_load_32_1bit(out.dropped_bm.data(), r_lo);
+                            uint32_t mask = (1U << cnt) - 1U;
+                            min_keep[idx] = ((db & mask) != mask) ? 1U : 0U;
+                        }
+                    }
+                }
+                std::vector<uint8_t> hf_is_ovf(hf_idx.size(), 0U);
+                for (size_t hi = 0; hi < hf_idx.size(); ) {
+                    uint64_t k = entries[hf_idx[hi]].first;
+                    size_t hj = hi + 1;
+                    while (hj < hf_idx.size() && entries[hf_idx[hj]].first == k) hj++;
+                    uint32_t kept_cnt = 0U;
+                    for (size_t t = hi; t < hj; t++) kept_cnt += min_keep[hf_idx[t]];
+                    if (kept_cnt > m_cap) {
+                        out.ovf_routed_keys++;
+                        for (size_t t = hi; t < hj; t++) {
+                            hf_is_ovf[t] = 1U;
+                            min_keep[hf_idx[t]] = (t == hi) ? 2U : 0U;
+                        }
+                    }
+                    hi = hj;
+                }
+                for (size_t hi = 0; hi < hf_idx.size(); hi++) {
+                    if (!hf_is_ovf[hi] || metas[hi].r_cnt == 0U) continue;
+                    uint64_t r_lo = metas[hi].r_lo;
+                    uint32_t cnt = metas[hi].r_cnt;
+                    uint32_t db = slice_dropped ? gecko_load_32_1bit(out.dropped_bm.data(), r_lo) : 0U;
+                    for (uint32_t d = 0; d < cnt; d++) {
+                        if ((db & (1U << d)) == 0U) {
+                            uint64_t h; uint32_t st;
+                            host_kmer_hash(seq, r_lo + d, wl, h, st);
+                            out.ovf_pairs.push_back({h, ((r_lo + d) << 1) | (uint64_t)st});
+                        }
+                    }
+                }
+            }
+        }
+
+        uint32_t dst_local = 0U;
+        for (uint32_t i = 0; i < n_slice; i++) {
+            uint8_t act = min_keep[i];
+            if (act == 0U) continue;
+            uint32_t dst = running_out + dst_local++;
+            uint64_t h48 = entries[i].first;
+            uint32_t bkt = (uint32_t)(h48 >> shift_bits);
+            uint32_t tag = ((uint32_t)h48) & tag_mask;
+            out.tags[dst] = (act == 2U) ? (tag | GECKO_MIN_OVF_SENTINEL) : tag;
+            out.vals[dst] = (act == 2U) ? ~0ULL : entries[i].second;
+            out.bucket_off[bkt]++;
+        }
+        running_out += dst_local;
+    }
+
+    out.n_kept_main = running_out;
+    out.tags.resize(running_out);
+    out.vals.resize(running_out);
+    uint32_t acc = 0U;
+    for (uint32_t b = 0; b <= num_buckets; b++) {
+        uint32_t c = out.bucket_off[b];
+        out.bucket_off[b] = acc;
+        acc += c;
+    }
+    assert(acc == running_out);
+    if (!any_dropped_global) out.dropped_bm.clear();
+    std::sort(out.ovf_pairs.begin(), out.ovf_pairs.end());
+    out.ovf_n_kept = (uint32_t)out.ovf_pairs.size();
+    return out;
+}
+
+int main() {
+    // Construct challenging 6000 bp sequence with repeats, reverse-complement copies,
+    // homopolymer ties, palindromic motifs, and invalid bases.
+    const uint64_t len = 6000ULL;
+    HostSeq seq{};
+    seq.len = len;
+    seq.bits.assign(len / 32 + 4, 0ULL);
+    seq.inv.assign(len / 32 + 4, 0U);
+
+    uint64_t rng = 0x123456789ABCDEFULL;
+    auto next_base = [&]() -> uint64_t {
+        rng ^= rng >> 12; rng ^= rng << 25; rng ^= rng >> 27;
+        return (rng * 0x2545F4914F6CDD1DULL) >> 62;
+    };
+    auto set_base = [&](uint64_t pos, uint64_t b) {
+        uint64_t shift = (pos & 31ULL) << 1;
+        seq.bits[pos >> 5] = (seq.bits[pos >> 5] & ~(3ULL << shift)) | ((b & 3ULL) << shift);
+    };
+    auto get_base = [&](uint64_t pos) -> uint64_t {
+        return (seq.bits[pos >> 5] >> ((pos & 31ULL) << 1)) & 3ULL;
+    };
+
+    for (uint64_t i = 0; i < len; i++) set_base(i, next_base());
+
+    // Inject 12 copies of a 40 bp motif (6 forward, 6 reverse-complement) to trigger
+    // BOTH freq_limit drops AND M_CAP overflow routing!
+    uint64_t motif[40];
+    for (int i = 0; i < 40; i++) motif[i] = next_base();
+    for (int c = 0; c < 6; c++) {
+        uint64_t base_p = 200ULL + (uint64_t)c * 250ULL;
+        for (int i = 0; i < 40; i++) set_base(base_p + i, motif[i]);
+    }
+    for (int c = 0; c < 6; c++) {
+        uint64_t base_p = 2000ULL + (uint64_t)c * 250ULL;
+        for (int i = 0; i < 40; i++) set_base(base_p + i, 3ULL - motif[39 - i]);
+    }
+    // Inject 10 copies sharing a 14-bp kp-mer core with DIFFERENT flanking bases (triggers M_CAP overflow without exact k-mer drop!)
+    for (int c = 0; c < 10; c++) {
+        uint64_t base_p = 3800ULL + (uint64_t)c * 80ULL;
+        for (int i = 0; i < 14; i++) set_base(base_p + 10 + i, motif[i]);
+    }
+    // Inject homopolymer run (tied minimizers) and a masked N region
+    for (uint64_t p = 5000ULL; p < 5080ULL; p++) set_base(p, 0ULL);
+    for (uint64_t p = 5200ULL; p < 5210ULL; p++) seq.inv[p >> 5] |= (1U << (p & 31ULL));
+    // Verify RC copy helper read works
+    assert(get_base(200ULL) == motif[0]);
+
+    for (int wl : {20, 28}) {
+        // freq_limit = 4, m_cap = 3 exercises drops, survival checks, AND overflow routing
+        MinIndexSnap ref = build_sliced_oracle(seq, wl, 4U, 3U, 1U);
+        assert(!ref.dropped_bm.empty());
+        assert(ref.ovf_routed_keys > 0U);
+        assert(ref.ovf_n_kept > 0U);
+        for (uint32_t s : {2U, 4U, 8U, 16U}) {
+            MinIndexSnap cur = build_sliced_oracle(seq, wl, 4U, 3U, s);
+            assert(cur.bucket_bits == ref.bucket_bits);
+            assert(cur.n_kept_main == ref.n_kept_main);
+            assert(cur.ovf_routed_keys == ref.ovf_routed_keys);
+            assert(cur.ovf_n_kept == ref.ovf_n_kept);
+            assert(cur.bucket_off == ref.bucket_off);
+            assert(cur.tags == ref.tags);
+            assert(cur.vals == ref.vals);
+            assert(cur.dropped_bm == ref.dropped_bm);
+            assert(cur.ovf_pairs == ref.ovf_pairs);
+        }
+    }
+    return 0;
+}
+"#;
+        std::fs::write(&cpp_path, cpp_src).expect("write test_multislice_min_oracle.cpp");
+        let inc_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("cuda");
+        let compile = std::process::Command::new("g++")
+            .args([
+                "-O2",
+                "-std=c++17",
+                "-fsanitize=address,undefined",
+                "-Wall",
+                "-Wextra",
+                "-Werror",
+            ])
+            .arg(format!("-I{}", inc_dir.display()))
+            .arg(&cpp_path)
+            .arg("-o")
+            .arg(&bin_path)
+            .output()
+            .expect("run g++");
+        assert!(
+            compile.status.success(),
+            "g++ failed to compile test_multislice_min_oracle.cpp:\n{}",
+            String::from_utf8_lossy(&compile.stderr)
+        );
+        let run = std::process::Command::new(&bin_path)
+            .output()
+            .expect("run test_multislice_min_oracle");
+        assert!(
+            run.status.success(),
+            "test_multislice_min_oracle failed:\nstdout:\n{}\nstderr:\n{}",
             String::from_utf8_lossy(&run.stdout),
             String::from_utf8_lossy(&run.stderr)
         );

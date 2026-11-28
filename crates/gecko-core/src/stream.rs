@@ -3360,7 +3360,7 @@ pub fn dedup_fragments(fragments: &mut Vec<Fragment>) {
     if fragments.len() <= 1 {
         return;
     }
-    let key_fn = |f: &Fragment| {
+    let sort_key = |f: &Fragment| {
         (
             f.strand,
             f.diag,
@@ -3372,9 +3372,9 @@ pub fn dedup_fragments(fragments: &mut Vec<Fragment>) {
         )
     };
     if fragments.len() >= 8192 {
-        fragments.par_sort_unstable_by_key(key_fn);
+        fragments.par_sort_unstable_by_key(sort_key);
     } else {
-        fragments.sort_unstable_by_key(key_fn);
+        fragments.sort_unstable_by_key(sort_key);
     }
 
     let mut write = 1usize;

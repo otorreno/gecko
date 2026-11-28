@@ -185,10 +185,21 @@ static int upload_h2d_staged_stream(
     return 0;
 }
 
-static int download_d2h_staged(void *dst, const void *src, size_t bytes, PinnedStager *stager) {
+static int download_d2h_staged(
+    void *dst,
+    const void *src,
+    size_t bytes,
+    PinnedStager *stager,
+    cudaStream_t stream = 0
+) {
     if (bytes == 0) return 0;
     if (bytes < PINNED_MIN_BYTES || !stager || stager->ensure(bytes) != 0) {
-        CUDA_CHECK(cudaMemcpy(dst, src, bytes, cudaMemcpyDeviceToHost));
+        if (stream == nullptr) {
+            CUDA_CHECK(cudaMemcpy(dst, src, bytes, cudaMemcpyDeviceToHost));
+        } else {
+            CUDA_CHECK(cudaMemcpyAsync(dst, src, bytes, cudaMemcpyDeviceToHost, stream));
+            CUDA_CHECK(cudaStreamSynchronize(stream));
+        }
         return 0;
     }
     /* Ensure any previous async H2D using stager slots has finished before D2H reuses h_pinned */
@@ -201,16 +212,16 @@ static int download_d2h_staged(void *dst, const void *src, size_t bytes, PinnedS
     size_t cur_off = 0;
     size_t cur_n = std::min<size_t>(slot_cap, bytes);
     int s = 0;
-    CUDA_CHECK(cudaMemcpyAsync(stager->h_pinned, s_ptr, cur_n, cudaMemcpyDeviceToHost, 0));
-    CUDA_CHECK(cudaEventRecord(stager->slot_done[0], 0));
+    CUDA_CHECK(cudaMemcpyAsync(stager->h_pinned, s_ptr, cur_n, cudaMemcpyDeviceToHost, stream));
+    CUDA_CHECK(cudaEventRecord(stager->slot_done[0], stream));
 
     while (cur_off < bytes) {
         size_t next_off = cur_off + cur_n;
         size_t next_n = (next_off < bytes) ? std::min<size_t>(slot_cap, bytes - next_off) : 0;
         if (next_n > 0) {
             uint8_t *next_buf = stager->h_pinned + (size_t)(s ^ 1) * slot_cap;
-            CUDA_CHECK(cudaMemcpyAsync(next_buf, s_ptr + next_off, next_n, cudaMemcpyDeviceToHost, 0));
-            CUDA_CHECK(cudaEventRecord(stager->slot_done[s ^ 1], 0));
+            CUDA_CHECK(cudaMemcpyAsync(next_buf, s_ptr + next_off, next_n, cudaMemcpyDeviceToHost, stream));
+            CUDA_CHECK(cudaEventRecord(stager->slot_done[s ^ 1], stream));
         }
         CUDA_CHECK(cudaEventSynchronize(stager->slot_done[s]));
         memcpy(d_ptr + cur_off, stager->h_pinned + (size_t)s * slot_cap, cur_n);
@@ -222,7 +233,9 @@ static int download_d2h_staged(void *dst, const void *src, size_t bytes, PinnedS
 }
 
 /* W3-F12a + W3-F12b: Stream-ordered PackedSeq upload + GPU fill_runs_bitmap materialization.
- * Uses ONLY cudaMemcpyAsync + cudaMemsetAsync + stream-ordered fill_runs_bitmap_kernel. */
+ * Uses ONLY cudaMemcpyAsync + cudaMemsetAsync + stream-ordered fill_runs_bitmap_kernel.
+ * When use_async_pool is true, allocates all device buffers via stream-ordered cudaMallocAsync
+ * (eliminating global driver-lock stalls across concurrent GPU streams). */
 static int upload_packed_seq_stream(
     const GeckoPackedSeqHost *src,
     GpuSeqBuf &dst,
@@ -231,16 +244,24 @@ static int upload_packed_seq_stream(
     bool wait_host_done,
     cudaEvent_t bm_ev_start = nullptr,
     cudaEvent_t bm_ev_stop = nullptr,
-    bool *bm_recorded = nullptr
+    bool *bm_recorded = nullptr,
+    bool use_async_pool = false
 ) {
     memset(&dst, 0, sizeof(dst));
     dst.len = src->len;
     dst.n_seps = src->n_seps;
     dst.n_iupac = src->n_iupac;
 
+    auto alloc_dev = [&](auto **ptr, size_t bytes) -> cudaError_t {
+        if (use_async_pool) {
+            return gecko_cuda_malloc_async(ptr, bytes, stream);
+        }
+        return gecko_cuda_malloc_persistent(ptr, bytes);
+    };
+
     size_t bits_words = (size_t)((src->len + 31ULL) / 32ULL) + 2;
     size_t copy_words = (src->bits_words < bits_words) ? (size_t)src->bits_words : bits_words;
-    CUDA_CHECK(cudaMalloc(&dst.d_bits, bits_words * sizeof(uint64_t)));
+    CUDA_CHECK(alloc_dev(&dst.d_bits, bits_words * sizeof(uint64_t)));
     if (copy_words > 0 && src->bits) {
         if (upload_h2d_staged_stream(dst.d_bits, src->bits, copy_words * sizeof(uint64_t), stager, stream) != 0) {
             return -1;
@@ -256,7 +277,7 @@ static int upload_packed_seq_stream(
     size_t bm_words  = (size_t)((src->len + 31ULL) / 32ULL) + 2;
 
     if (has_special) {
-        CUDA_CHECK(cudaMalloc(&dst.d_special_runs, (size_t)src->n_special_runs * sizeof(GeckoRun)));
+        CUDA_CHECK(alloc_dev(&dst.d_special_runs, (size_t)src->n_special_runs * sizeof(GeckoRun)));
         if (upload_h2d_staged_stream(
                 dst.d_special_runs, src->special_runs,
                 (size_t)src->n_special_runs * sizeof(GeckoRun), stager, stream) != 0) {
@@ -264,7 +285,7 @@ static int upload_packed_seq_stream(
         }
     }
     if (has_soft) {
-        CUDA_CHECK(cudaMalloc(&dst.d_soft_runs, (size_t)src->n_soft_runs * sizeof(GeckoRun)));
+        CUDA_CHECK(alloc_dev(&dst.d_soft_runs, (size_t)src->n_soft_runs * sizeof(GeckoRun)));
         if (upload_h2d_staged_stream(
                 dst.d_soft_runs, src->soft_runs,
                 (size_t)src->n_soft_runs * sizeof(GeckoRun), stager, stream) != 0) {
@@ -276,7 +297,7 @@ static int upload_packed_seq_stream(
         if (bm_ev_start) (void)cudaEventRecord(bm_ev_start, stream);
         if (has_special && !has_soft) {
             /* Case (true, false): d_invalid_bm aliases d_special_bm */
-            CUDA_CHECK(cudaMalloc(&dst.d_special_bm, bm_words * sizeof(uint32_t)));
+            CUDA_CHECK(alloc_dev(&dst.d_special_bm, bm_words * sizeof(uint32_t)));
             CUDA_CHECK(cudaMemsetAsync(dst.d_special_bm, 0, bm_words * sizeof(uint32_t), stream));
             if (gpu_fill_runs_bitmap(dst.d_special_runs, src->n_special_runs, src->len, dst.d_special_bm, stream) != 0) {
                 return -1;
@@ -285,7 +306,7 @@ static int upload_packed_seq_stream(
             dst.owns_invalid_bm = false;
         } else if (!has_special && has_soft) {
             /* Case (false, true): d_special_bm = nullptr; d_invalid_bm from soft_runs */
-            CUDA_CHECK(cudaMalloc(&dst.d_invalid_bm, bm_words * sizeof(uint32_t)));
+            CUDA_CHECK(alloc_dev(&dst.d_invalid_bm, bm_words * sizeof(uint32_t)));
             dst.owns_invalid_bm = true;
             CUDA_CHECK(cudaMemsetAsync(dst.d_invalid_bm, 0, bm_words * sizeof(uint32_t), stream));
             if (gpu_fill_runs_bitmap(dst.d_soft_runs, src->n_soft_runs, src->len, dst.d_invalid_bm, stream) != 0) {
@@ -293,13 +314,13 @@ static int upload_packed_seq_stream(
             }
         } else {
             /* Case (true, true): separate d_special_bm and d_invalid_bm = special | soft */
-            CUDA_CHECK(cudaMalloc(&dst.d_special_bm, bm_words * sizeof(uint32_t)));
+            CUDA_CHECK(alloc_dev(&dst.d_special_bm, bm_words * sizeof(uint32_t)));
             CUDA_CHECK(cudaMemsetAsync(dst.d_special_bm, 0, bm_words * sizeof(uint32_t), stream));
             if (gpu_fill_runs_bitmap(dst.d_special_runs, src->n_special_runs, src->len, dst.d_special_bm, stream) != 0) {
                 return -1;
             }
 
-            CUDA_CHECK(cudaMalloc(&dst.d_invalid_bm, bm_words * sizeof(uint32_t)));
+            CUDA_CHECK(alloc_dev(&dst.d_invalid_bm, bm_words * sizeof(uint32_t)));
             dst.owns_invalid_bm = true;
             CUDA_CHECK(cudaMemsetAsync(dst.d_invalid_bm, 0, bm_words * sizeof(uint32_t), stream));
             if (gpu_fill_runs_bitmap(dst.d_special_runs, src->n_special_runs, src->len, dst.d_invalid_bm, stream) != 0) {
@@ -316,19 +337,19 @@ static int upload_packed_seq_stream(
     }
 
     if (src->n_seps != GECKO_SPECIALS_ONLY_SEPS && src->n_seps > 0 && src->sep_pos) {
-        CUDA_CHECK(cudaMalloc(&dst.d_sep_pos, (size_t)src->n_seps * sizeof(uint32_t)));
+        CUDA_CHECK(alloc_dev(&dst.d_sep_pos, (size_t)src->n_seps * sizeof(uint64_t)));
         if (upload_h2d_staged_stream(
                 dst.d_sep_pos, src->sep_pos,
-                (size_t)src->n_seps * sizeof(uint32_t), stager, stream) != 0) {
+                (size_t)src->n_seps * sizeof(uint64_t), stager, stream) != 0) {
             return -1;
         }
     }
     if (src->n_iupac > 0 && src->iupac_pos && src->iupac_byte) {
-        CUDA_CHECK(cudaMalloc(&dst.d_iupac_pos, (size_t)src->n_iupac * sizeof(uint32_t)));
-        CUDA_CHECK(cudaMalloc(&dst.d_iupac_byte, (size_t)src->n_iupac * sizeof(uint8_t)));
+        CUDA_CHECK(alloc_dev(&dst.d_iupac_pos, (size_t)src->n_iupac * sizeof(uint64_t)));
+        CUDA_CHECK(alloc_dev(&dst.d_iupac_byte, (size_t)src->n_iupac * sizeof(uint8_t)));
         if (upload_h2d_staged_stream(
                 dst.d_iupac_pos, src->iupac_pos,
-                (size_t)src->n_iupac * sizeof(uint32_t), stager, stream) != 0) {
+                (size_t)src->n_iupac * sizeof(uint64_t), stager, stream) != 0) {
             return -1;
         }
         if (upload_h2d_staged_stream(
@@ -353,6 +374,18 @@ static void free_gpu_seq(GpuSeqBuf &s) {
     if (s.d_sep_pos) cudaFree(s.d_sep_pos);
     if (s.d_iupac_pos) cudaFree(s.d_iupac_pos);
     if (s.d_iupac_byte) cudaFree(s.d_iupac_byte);
+    memset(&s, 0, sizeof(s));
+}
+
+static void free_gpu_seq_async(GpuSeqBuf &s, cudaStream_t stream) {
+    if (s.d_bits) (void)gecko_cuda_free_async(s.d_bits, stream);
+    if (s.d_special_bm) (void)gecko_cuda_free_async(s.d_special_bm, stream);
+    if (s.owns_invalid_bm && s.d_invalid_bm) (void)gecko_cuda_free_async(s.d_invalid_bm, stream);
+    if (s.d_special_runs) (void)gecko_cuda_free_async(s.d_special_runs, stream);
+    if (s.d_soft_runs) (void)gecko_cuda_free_async(s.d_soft_runs, stream);
+    if (s.d_sep_pos) (void)gecko_cuda_free_async(s.d_sep_pos, stream);
+    if (s.d_iupac_pos) (void)gecko_cuda_free_async(s.d_iupac_pos, stream);
+    if (s.d_iupac_byte) (void)gecko_cuda_free_async(s.d_iupac_byte, stream);
     memset(&s, 0, sizeof(s));
 }
 
@@ -383,13 +416,13 @@ static int ensure_scratch(GeckoCudaScratch &sc, uint64_t lenX) {
     sc.frags_cap = 0U;
     sc.allocated = false;
 
-    CUDA_CHECK(cudaMalloc(&sc.d_hits, (size_t)want_hits * sizeof(uint64_t)));
-    CUDA_CHECK(cudaMalloc(&sc.d_hits_sorted, (size_t)want_hits * sizeof(uint64_t)));
-    CUDA_CHECK(cudaMalloc(&sc.d_out_frags, (size_t)want_frags * sizeof(GpuFrag)));
-    if (!sc.d_hit_count)  CUDA_CHECK(cudaMalloc(&sc.d_hit_count, sizeof(uint32_t)));
-    if (!sc.d_long_count) CUDA_CHECK(cudaMalloc(&sc.d_long_count, sizeof(uint32_t)));
-    if (!sc.d_frag_count) CUDA_CHECK(cudaMalloc(&sc.d_frag_count, sizeof(uint32_t)));
-    if (!sc.d_stats_buf)  CUDA_CHECK(cudaMalloc(&sc.d_stats_buf, 2 * sizeof(uint32_t)));
+    CUDA_CHECK(gecko_cuda_malloc_persistent(&sc.d_hits, (size_t)want_hits * sizeof(uint64_t)));
+    CUDA_CHECK(gecko_cuda_malloc_persistent(&sc.d_hits_sorted, (size_t)want_hits * sizeof(uint64_t)));
+    CUDA_CHECK(gecko_cuda_malloc_persistent(&sc.d_out_frags, (size_t)want_frags * sizeof(GpuFrag)));
+    if (!sc.d_hit_count)  CUDA_CHECK(gecko_cuda_malloc_persistent(&sc.d_hit_count, sizeof(uint32_t)));
+    if (!sc.d_long_count) CUDA_CHECK(gecko_cuda_malloc_persistent(&sc.d_long_count, sizeof(uint32_t)));
+    if (!sc.d_frag_count) CUDA_CHECK(gecko_cuda_malloc_persistent(&sc.d_frag_count, sizeof(uint32_t)));
+    if (!sc.d_stats_buf)  CUDA_CHECK(gecko_cuda_malloc_persistent(&sc.d_stats_buf, 2 * sizeof(uint32_t)));
     sc.hits_cap = want_hits;
     sc.frags_cap = want_frags;
     sc.allocated = true;
@@ -446,7 +479,7 @@ static GpuScratchPool &get_scratch_pool() {
         &scratch_total_cached_bytes,
         &free_scratch,
         parse_scratch_pool_enabled_env(),
-        /*initial_max_idle=*/1);
+        /*initial_max_idle=*/4);
     return *pool;
 }
 
@@ -462,12 +495,23 @@ struct GeckoCudaRefHandle {
     bool soft_mask;
     bool compare_reverse;
     bool is_minimizer;
+    bool is_wide_vals;
     bool scratch_healthy;
+    cudaStream_t stream;
     uint32_t *d_global_dropped_bm; /* F15: built once for multi-slab contiguous freq_limit > 0 */
     GpuRefIndex idx;
     GpuMinIndex min_idx;
     GeckoCudaScratch scratch;
     GeckoCudaProfile prof;
+};
+
+/* Per-worker non-blocking stream + pooled scratch workspace for concurrent multi-stream
+ * querying against a shared read-only GeckoCudaRefHandle. */
+struct GeckoCudaQueryCtx {
+    cudaStream_t stream = nullptr;
+    GeckoCudaScratch scratch;
+    GeckoCudaProfile prof;
+    bool scratch_healthy = true;
 };
 
 static int parse_query_mode_env() {
@@ -489,7 +533,11 @@ static const char *query_mode_name(int mode, bool is_direct) {
     }
 }
 
-static uint32_t choose_cuda_slab_count(uint64_t total_valid_kmers, uint64_t owned_scratch_bytes) {
+static uint32_t choose_cuda_slab_count(
+    uint64_t total_valid_kmers,
+    uint64_t owned_scratch_bytes,
+    bool is_wide_vals
+) {
     if (total_valid_kmers == 0ULL) return 1U;
 
     uint64_t max_kmers_per_slab = 0ULL;
@@ -502,17 +550,18 @@ static uint32_t choose_cuda_slab_count(uint64_t total_valid_kmers, uint64_t owne
 
     if (max_kmers_per_slab == 0ULL) {
         size_t free_vram = 0, total_vram = 0;
-        if (cudaMemGetInfo(&free_vram, &total_vram) == cudaSuccess) {
-            /* Reserve VRAM for query sequence, aliased tile scratch (<= 608 MiB max:
-             * d_hits 256 + d_hits_sorted 256 + d_out_frags 96), CUB temp, and bitmaps,
+        if (gecko_cuda_vram_info(free_vram, total_vram)) {
+            /* Reserve VRAM for query sequence, aliased tile scratch (<= 640 MiB max:
+             * d_hits 256 + d_hits_sorted 256 + d_out_frags 128), CUB temp, and bitmaps,
              * avoiding double-counting already-owned pooled scratch bytes. */
             size_t base_reserve = std::max<size_t>(896ULL << 20, free_vram / 5ULL);
             size_t reserve = (base_reserve > owned_scratch_bytes + (256ULL << 20))
                 ? (base_reserve - (size_t)owned_scratch_bytes)
                 : (256ULL << 20);
             size_t avail = (free_vram > reserve) ? (free_vram - reserve) : (256ULL << 20);
-            /* Peak GPU build footprint: d_keys_a/b (16 B) + d_vals_a/b (8 B) + CUB temp + keep (~6 B) = ~30 B/k-mer */
-            max_kmers_per_slab = (uint64_t)(avail / 30ULL);
+            /* Peak GPU build footprint: d_keys_a/b (16 B) + d_vals_a/b (8 or 16 B) + CUB temp + keep (~6 B) */
+            uint64_t bytes_per_kmer = is_wide_vals ? 38ULL : 30ULL;
+            max_kmers_per_slab = (uint64_t)(avail / bytes_per_kmer);
             if (max_kmers_per_slab < 10000000ULL) max_kmers_per_slab = 10000000ULL;
             if (max_kmers_per_slab > 0x7FFFFFFFULL) max_kmers_per_slab = 0x7FFFFFFFULL;
         } else {
@@ -554,6 +603,20 @@ extern "C" int gecko_cuda_probe(
     return 0;
 }
 
+extern "C" int gecko_cuda_mem_info(uint64_t *free_bytes, uint64_t *total_bytes) {
+    if (cudaSetDevice(0) != cudaSuccess) {
+        (void)cudaGetLastError();
+        return -1;
+    }
+    size_t f = 0, t = 0;
+    if (!gecko_cuda_vram_info(f, t)) {
+        return -1;
+    }
+    if (free_bytes) *free_bytes = (uint64_t)f;
+    if (total_bytes) *total_bytes = (uint64_t)t;
+    return 0;
+}
+
 /* W3-F12a: Warm up device 0 primary CUDA context on background thread during ref FASTA load */
 extern "C" int gecko_cuda_warmup(void) {
     int dev_count = 0;
@@ -575,9 +638,11 @@ extern "C" int gecko_cuda_warmup(void) {
 static void destroy_uploaded_query(GeckoCudaUploadedQuery *uq) {
     if (!uq) return;
     if (uq->stream) {
+        free_gpu_seq_async(uq->seqX, uq->stream);
         (void)cudaStreamSynchronize(uq->stream);
+    } else {
+        free_gpu_seq(uq->seqX);
     }
-    free_gpu_seq(uq->seqX);
     uq->stager.destroy();
     if (uq->ready_ev)      { cudaEventDestroy(uq->ready_ev);      uq->ready_ev = nullptr; }
     if (uq->prof_start)    { cudaEventDestroy(uq->prof_start);    uq->prof_start = nullptr; }
@@ -626,7 +691,8 @@ extern "C" GeckoCudaUploadedQuery *gecko_cuda_upload_query_async(
     if (upload_packed_seq_stream(
             query_seq, uq->seqX, &uq->stager, uq->stream,
             /*wait_host_done=*/false,
-            uq->prof_bm_start, uq->prof_bm_stop, &uq->prof_bm_recorded) != 0) {
+            uq->prof_bm_start, uq->prof_bm_stop, &uq->prof_bm_recorded,
+            /*use_async_pool=*/true) != 0) {
         (void)cudaGetLastError();
         destroy_uploaded_query(uq);
         return nullptr;
@@ -669,6 +735,11 @@ extern "C" GeckoCudaRefHandle *gecko_cuda_prepare_ref(
     uint32_t freq_limit = cfg->freq_limit;
 
     auto *h = new GeckoCudaRefHandle{};
+    if (cudaStreamCreateWithFlags(&h->stream, cudaStreamNonBlocking) != cudaSuccess) {
+        (void)cudaGetLastError();
+        delete h;
+        return nullptr;
+    }
     h->prof.init(gecko_cuda_profile_enabled());
     std::chrono::steady_clock::time_point t_prep_start{};
     if (h->prof.enabled) {
@@ -683,7 +754,7 @@ extern "C" GeckoCudaRefHandle *gecko_cuda_prepare_ref(
     /* Evict any OTHER idle pool entries if free VRAM is below 2 GiB */
     if (get_scratch_pool().idle_count() > 0) {
         size_t free_vram = 0, total_vram = 0;
-        if (cudaMemGetInfo(&free_vram, &total_vram) == cudaSuccess && free_vram < (2ULL << 30)) {
+        if (gecko_cuda_vram_info(free_vram, total_vram) && free_vram < (2ULL << 30)) {
             get_scratch_pool().release_all();
         }
     }
@@ -697,6 +768,7 @@ extern "C" GeckoCudaRefHandle *gecko_cuda_prepare_ref(
     h->soft_mask = (cfg->soft_mask != 0U);
     h->compare_reverse = (cfg->compare_reverse != 0U);
     h->is_minimizer = false;
+    h->is_wide_vals = (ref_seq->len >= (1ULL << 31)) || gecko_cuda_force_64bit();
     h->d_global_dropped_bm = nullptr;
 
     /* F16: Query hardware L2 cache size once for L2-resident partitioned probe auto-tuning */
@@ -710,26 +782,27 @@ extern "C" GeckoCudaRefHandle *gecko_cuda_prepare_ref(
 
     bool y_bm_recorded = false;
     if (h->prof.enabled) {
-        (void)cudaEventRecord(h->prof.h2d_start, 0);
+        (void)cudaEventRecord(h->prof.h2d_start, h->stream);
     }
     if (upload_packed_seq_stream(
-            ref_seq, h->seqY, &h->scratch.stager, /*stream=*/nullptr,
+            ref_seq, h->seqY, &h->scratch.stager, h->stream,
             /*wait_host_done=*/true,
             h->prof.enabled ? h->prof.h2d_bm_start : nullptr,
             h->prof.enabled ? h->prof.h2d_bm_stop : nullptr,
             &y_bm_recorded) != 0) {
-        /* W3-M3 Fix 3: Drain stream 0 before freeing pinned stager & device buffers */
-        (void)cudaStreamSynchronize(0);
+        /* W3-M3 Fix 3: Drain stream before freeing pinned stager & device buffers */
+        (void)cudaStreamSynchronize(h->stream);
         h->scratch_healthy = false;
         h->prof.destroy();
         free_scratch(h->scratch);
         free_gpu_seq(h->seqY);
+        (void)cudaStreamDestroy(h->stream);
         delete h;
         return nullptr;
     }
     if (h->prof.enabled) {
         float ms = 0.0f;
-        if (cudaEventRecord(h->prof.h2d_stop, 0) == cudaSuccess &&
+        if (cudaEventRecord(h->prof.h2d_stop, h->stream) == cudaSuccess &&
             cudaEventSynchronize(h->prof.h2d_stop) == cudaSuccess &&
             cudaEventElapsedTime(&ms, h->prof.h2d_start, h->prof.h2d_stop) == cudaSuccess) {
             h->prof.upload_y_ms = (double)ms;
@@ -746,13 +819,13 @@ extern "C" GeckoCudaRefHandle *gecko_cuda_prepare_ref(
         h->seqY_rc.n_iupac = ref_seq->n_iupac;
 
         size_t bits_words = (size_t)((ref_seq->len + 31ULL) / 32ULL) + 2;
-        CUDA_CHECK_VOID(cudaMalloc(&h->seqY_rc.d_bits, bits_words * sizeof(uint64_t)));
-        CUDA_CHECK_VOID(cudaMemset(h->seqY_rc.d_bits + (bits_words - 2), 0, 2 * sizeof(uint64_t)));
+        CUDA_CHECK_VOID(gecko_cuda_malloc_persistent(&h->seqY_rc.d_bits, bits_words * sizeof(uint64_t)));
+        CUDA_CHECK_VOID(cudaMemsetAsync(h->seqY_rc.d_bits + (bits_words - 2), 0, 2 * sizeof(uint64_t), h->stream));
 
         if (h->seqY.d_special_bm) {
             size_t bm_words = (size_t)((ref_seq->len + 31ULL) / 32ULL) + 2;
-            CUDA_CHECK_VOID(cudaMalloc(&h->seqY_rc.d_special_bm, bm_words * sizeof(uint32_t)));
-            CUDA_CHECK_VOID(cudaMemset(h->seqY_rc.d_special_bm + (bm_words - 2), 0, 2 * sizeof(uint32_t)));
+            CUDA_CHECK_VOID(gecko_cuda_malloc_persistent(&h->seqY_rc.d_special_bm, bm_words * sizeof(uint32_t)));
+            CUDA_CHECK_VOID(cudaMemsetAsync(h->seqY_rc.d_special_bm + (bm_words - 2), 0, 2 * sizeof(uint32_t), h->stream));
         }
 
         gpu_build_revcomp_2bit(
@@ -761,35 +834,44 @@ extern "C" GeckoCudaRefHandle *gecko_cuda_prepare_ref(
             h->seqY.d_special_bm,
             h->seqY_rc.d_special_bm,
             ref_seq->len,
-            &h->prof);
+            &h->prof,
+            h->stream);
 
         if (ref_seq->n_seps != GECKO_SPECIALS_ONLY_SEPS && ref_seq->n_seps > 0 && ref_seq->sep_pos) {
-            std::vector<uint32_t> rev_seps(ref_seq->n_seps);
+            std::vector<uint64_t> rev_seps(ref_seq->n_seps);
             for (uint32_t k = 0; k < ref_seq->n_seps; k++) {
-                rev_seps[k] = (uint32_t)(ref_seq->len - 1ULL - ref_seq->sep_pos[ref_seq->n_seps - 1U - k]);
+                rev_seps[k] = ref_seq->len - 1ULL - ref_seq->sep_pos[ref_seq->n_seps - 1U - k];
             }
-            CUDA_CHECK_VOID(cudaMalloc(&h->seqY_rc.d_sep_pos, (size_t)ref_seq->n_seps * sizeof(uint32_t)));
-            CUDA_CHECK_VOID(cudaMemcpy(h->seqY_rc.d_sep_pos, rev_seps.data(), (size_t)ref_seq->n_seps * sizeof(uint32_t), cudaMemcpyHostToDevice));
+            CUDA_CHECK_VOID(gecko_cuda_malloc_persistent(&h->seqY_rc.d_sep_pos, (size_t)ref_seq->n_seps * sizeof(uint64_t)));
+            (void)upload_h2d_staged_stream(
+                h->seqY_rc.d_sep_pos, rev_seps.data(),
+                (size_t)ref_seq->n_seps * sizeof(uint64_t), &h->scratch.stager, h->stream);
+            (void)h->scratch.stager.sync_all();
         }
         if (ref_seq->n_iupac > 0 && ref_seq->iupac_pos && ref_seq->iupac_byte) {
-            std::vector<uint32_t> rev_pos(ref_seq->n_iupac);
+            std::vector<uint64_t> rev_pos(ref_seq->n_iupac);
             std::vector<uint8_t> rev_byte(ref_seq->n_iupac);
             for (uint32_t k = 0; k < ref_seq->n_iupac; k++) {
                 uint32_t src_i = ref_seq->n_iupac - 1U - k;
-                rev_pos[k] = (uint32_t)(ref_seq->len - 1ULL - ref_seq->iupac_pos[src_i]);
+                rev_pos[k] = ref_seq->len - 1ULL - ref_seq->iupac_pos[src_i];
                 rev_byte[k] = comp_iupac_host(ref_seq->iupac_byte[src_i]);
             }
-            CUDA_CHECK_VOID(cudaMalloc(&h->seqY_rc.d_iupac_pos, (size_t)ref_seq->n_iupac * sizeof(uint32_t)));
-            CUDA_CHECK_VOID(cudaMalloc(&h->seqY_rc.d_iupac_byte, (size_t)ref_seq->n_iupac * sizeof(uint8_t)));
-            CUDA_CHECK_VOID(cudaMemcpy(h->seqY_rc.d_iupac_pos, rev_pos.data(), (size_t)ref_seq->n_iupac * sizeof(uint32_t), cudaMemcpyHostToDevice));
-            CUDA_CHECK_VOID(cudaMemcpy(h->seqY_rc.d_iupac_byte, rev_byte.data(), (size_t)ref_seq->n_iupac * sizeof(uint8_t), cudaMemcpyHostToDevice));
+            CUDA_CHECK_VOID(gecko_cuda_malloc_persistent(&h->seqY_rc.d_iupac_pos, (size_t)ref_seq->n_iupac * sizeof(uint64_t)));
+            CUDA_CHECK_VOID(gecko_cuda_malloc_persistent(&h->seqY_rc.d_iupac_byte, (size_t)ref_seq->n_iupac * sizeof(uint8_t)));
+            (void)upload_h2d_staged_stream(
+                h->seqY_rc.d_iupac_pos, rev_pos.data(),
+                (size_t)ref_seq->n_iupac * sizeof(uint64_t), &h->scratch.stager, h->stream);
+            (void)upload_h2d_staged_stream(
+                h->seqY_rc.d_iupac_byte, rev_byte.data(),
+                (size_t)ref_seq->n_iupac * sizeof(uint8_t), &h->scratch.stager, h->stream);
+            (void)h->scratch.stager.sync_all();
         }
     }
 
     /* Extreme VRAM pressure guard: release large pooled tile buffers before index build if < 512 MiB free */
     if (h->scratch.allocated) {
         size_t free_vram = 0, total_vram = 0;
-        if (cudaMemGetInfo(&free_vram, &total_vram) == cudaSuccess && free_vram < (512ULL << 20)) {
+        if (gecko_cuda_vram_info(free_vram, total_vram) && free_vram < (512ULL << 20)) {
             if (h->scratch.d_hits)        { (void)cudaFree(h->scratch.d_hits);        h->scratch.d_hits = nullptr; }
             if (h->scratch.d_hits_sorted) { (void)cudaFree(h->scratch.d_hits_sorted); h->scratch.d_hits_sorted = nullptr; }
             if (h->scratch.d_out_frags)   { (void)cudaFree(h->scratch.d_out_frags);   h->scratch.d_out_frags = nullptr; }
@@ -810,7 +892,7 @@ extern "C" GeckoCudaRefHandle *gecko_cuda_prepare_ref(
         if (gpu_build_min_index(
                 h->seqY.view(), wl, freq_limit, owned_sc_bytes,
                 h->scratch.d_cub_temp, h->scratch.cub_temp_cap,
-                h->min_idx, &h->prof)) {
+                h->min_idx, h->is_wide_vals, &h->prof, h->stream)) {
             h->is_minimizer = true;
             h->num_slabs = 1U;
             total_valid = h->min_idx.n_raw_min;
@@ -825,21 +907,22 @@ extern "C" GeckoCudaRefHandle *gecko_cuda_prepare_ref(
 
     if (!h->is_minimizer) {
         /* F15: Single count + ExclusiveSum pass reused directly in single-slab gpu_build_ref_index */
-        uint32_t *d_chunk_offsets = nullptr;
+        uint64_t *d_chunk_offsets = nullptr;
         uint32_t num_chunks = 0U;
         total_valid = gpu_count_valid_kmers(
             h->seqY.view(), wl, h->scratch.d_cub_temp, h->scratch.cub_temp_cap,
-            d_chunk_offsets, num_chunks, &h->prof);
+            d_chunk_offsets, num_chunks, &h->prof, h->stream);
 
-        h->num_slabs = choose_cuda_slab_count(total_valid, owned_sc_bytes);
-        if (freq_limit == 0U) {
+        h->num_slabs = choose_cuda_slab_count(total_valid, owned_sc_bytes, h->is_wide_vals);
+        if (freq_limit == 0U && total_valid <= 0x7FFFFFFFULL) {
             h->num_slabs = 1U;
         }
         if (h->num_slabs == 1U) {
             h->idx = gpu_build_ref_index(
                 h->seqY.view(), wl, h->seed_mask, freq_limit,
                 h->scratch.d_cub_temp, h->scratch.cub_temp_cap,
-                0U, 256U, d_chunk_offsets, (uint32_t)total_valid, true, &h->prof);
+                0U, 256U, d_chunk_offsets, (uint32_t)total_valid, true,
+                h->is_wide_vals, &h->prof, h->stream);
             if (d_chunk_offsets) (void)cudaFree(d_chunk_offsets);
         } else {
             if (d_chunk_offsets) (void)cudaFree(d_chunk_offsets);
@@ -847,21 +930,24 @@ extern "C" GeckoCudaRefHandle *gecko_cuda_prepare_ref(
             if (!h->is_spaced && freq_limit > 0U && (uint64_t)freq_limit < total_valid) {
                 h->d_global_dropped_bm = gpu_build_global_dropped_bitmap(
                     h->seqY.view(), wl, h->seed_mask, freq_limit, h->num_slabs,
-                    h->scratch.d_cub_temp, h->scratch.cub_temp_cap, &h->prof);
+                    h->scratch.d_cub_temp, h->scratch.cub_temp_cap,
+                    h->is_wide_vals, &h->prof, h->stream);
             }
         }
     }
 
-    /* Free transient seqY GPU run arrays now that stream 0 has synced inside index build */
+    /* Ensure all reference buffers and index tables are fully materialized before any concurrent
+     * worker stream reads them, and before freeing transient seqY GPU run arrays. */
+    (void)cudaStreamSynchronize(h->stream);
     if (h->seqY.d_special_runs) { (void)cudaFree(h->seqY.d_special_runs); h->seqY.d_special_runs = nullptr; }
     if (h->seqY.d_soft_runs)    { (void)cudaFree(h->seqY.d_soft_runs);    h->seqY.d_soft_runs = nullptr; }
 
     if (h->prof.enabled) {
         double total_ms = std::chrono::duration<double, std::milli>(
             std::chrono::steady_clock::now() - t_prep_start).count();
-        uint32_t rep_valid = h->is_minimizer
-            ? h->min_idx.n_raw_min
-            : ((h->num_slabs == 1U) ? h->idx.n_valid : (uint32_t)total_valid);
+        uint64_t rep_valid = h->is_minimizer
+            ? (uint64_t)h->min_idx.n_raw_min
+            : ((h->num_slabs == 1U) ? (uint64_t)h->idx.n_valid : total_valid);
         uint32_t rep_kept = h->is_minimizer
             ? (h->min_idx.n_kept_main + h->min_idx.ovf_n_kept)
             : ((h->num_slabs == 1U) ? h->idx.n_kept : 0U);
@@ -874,17 +960,18 @@ extern "C" GeckoCudaRefHandle *gecko_cuda_prepare_ref(
             "[gecko-cuda-profile] prepare_gpu total_ms=%.2f upload_y_ms=%.2f fill_bm_y_ms=%.2f "
             "revcomp_ms=%.2f count_ms=%.2f extract_ms=%.2f sort_pairs_ms=%.2f freq_filter_ms=%.2f "
             "sel_vals_ms=%.2f sel_tags_ms=%.2f bucket_ms=%.2f global_drop_ms=%.2f "
-            "slabs=%u valid=%u kept=%u bucket_bits=%d direct=%d l2_kib=%d "
-            "seeding=%s min_kp=%d min_w=%d min_ref_occs=%u min_ovf_buckets=%u min_ovf_kmers=%u "
+            "slabs=%u valid=%llu kept=%u bucket_bits=%d direct=%d l2_kib=%d "
+            "seeding=%s coords=%s min_kp=%d min_w=%d min_ref_occs=%u min_ovf_buckets=%u min_ovf_kmers=%u "
             "min_extract_ms=%.2f min_hf_ms=%.2f min_ovf_ms=%.2f scratch_pool=%s\n",
             total_ms, h->prof.upload_y_ms, h->prof.fill_bm_y_ms,
             h->prof.revcomp_ms, h->prof.count_valid_ms, h->prof.extract_kmers_ms,
             h->prof.sort_pairs_ms, h->prof.freq_filter_ms,
             h->prof.select_vals_ms, h->prof.select_tags_ms, h->prof.bucket_build_ms,
             h->prof.global_dropped_ms,
-            h->num_slabs, rep_valid, rep_kept, rep_bbits, rep_direct,
+            h->num_slabs, (unsigned long long)rep_valid, rep_kept, rep_bbits, rep_direct,
             h->l2_cache_bytes / 1024,
             h->prof.is_minimizer ? "minimizer" : "exact",
+            h->is_wide_vals ? "64bit" : "32bit",
             h->prof.min_kp, h->prof.min_w, h->prof.min_ref_occs,
             h->prof.min_ovf_buckets, h->prof.min_ovf_kmers,
             h->prof.min_extract_ms, h->prof.min_hf_ms, h->prof.min_ovf_ms,
@@ -898,8 +985,67 @@ extern "C" int gecko_cuda_ref_is_minimizer(const GeckoCudaRefHandle *h) {
     return (h && h->is_minimizer) ? 1 : 0;
 }
 
+extern "C" int gecko_cuda_ref_supports_concurrent(const GeckoCudaRefHandle *h) {
+    return (h && (h->is_minimizer || h->num_slabs == 1U)) ? 1 : 0;
+}
+
+extern "C" GeckoCudaQueryCtx *gecko_cuda_query_ctx_create(void) {
+    if (cudaSetDevice(0) != cudaSuccess) {
+        (void)cudaGetLastError();
+        return nullptr;
+    }
+    auto *ctx = new GeckoCudaQueryCtx{};
+    if (cudaStreamCreateWithFlags(&ctx->stream, cudaStreamNonBlocking) != cudaSuccess) {
+        (void)cudaGetLastError();
+        delete ctx;
+        return nullptr;
+    }
+    ctx->prof.init(gecko_cuda_profile_enabled());
+    bool pool_hit = get_scratch_pool().checkout(ctx->scratch);
+    ctx->scratch_healthy = true;
+    ctx->prof.scratch_pool_hit = pool_hit;
+    return ctx;
+}
+
+extern "C" void gecko_cuda_query_ctx_destroy(GeckoCudaQueryCtx *ctx) {
+    if (!ctx) return;
+    ctx->prof.destroy();
+    bool can_recycle = ctx->scratch_healthy && !ctx->scratch.stager.failed;
+    if (can_recycle) {
+        if (cudaPeekAtLastError() != cudaSuccess) {
+            can_recycle = false;
+        } else {
+            cudaError_t e0 = ctx->stream ? cudaStreamSynchronize(ctx->stream) : cudaSuccess;
+            cudaError_t e1 = ctx->scratch.h2d_stream
+                ? cudaStreamSynchronize(ctx->scratch.h2d_stream)
+                : cudaSuccess;
+            if (e0 != cudaSuccess || e1 != cudaSuccess || cudaPeekAtLastError() != cudaSuccess) {
+                can_recycle = false;
+            } else {
+                ctx->scratch.stager.slot_in_use[0] = false;
+                ctx->scratch.stager.slot_in_use[1] = false;
+                ctx->scratch.stager.next_slot = 0;
+            }
+        }
+    } else if (ctx->stream) {
+        (void)cudaStreamSynchronize(ctx->stream);
+    }
+    get_scratch_pool().checkin(std::move(ctx->scratch), can_recycle);
+    ctx->scratch = GeckoCudaScratch{};
+    if (ctx->stream) {
+        (void)cudaStreamDestroy(ctx->stream);
+        ctx->stream = nullptr;
+    }
+    delete ctx;
+}
+
 static int run_query_and_extend_impl(
-    GeckoCudaRefHandle *h,
+    const GeckoCudaRefHandle *h,
+    GeckoCudaScratch &scratch,
+    GeckoCudaProfile &prof,
+    bool &scratch_healthy,
+    cudaStream_t stream,
+    int l2_cache_budget,
     const GeckoPackedSeqHost *query_seq,
     GeckoCudaUploadedQuery *uq,
     const GeckoCudaConfig *cfg,
@@ -920,29 +1066,34 @@ static int run_query_and_extend_impl(
     }
 
     if (cudaSetDevice(0) != cudaSuccess) {
-        h->scratch_healthy = false;
+        scratch_healthy = false;
         return -1;
     }
 
-    h->prof.reset_query_counters();
-    h->prof.two_hit_window = two_hit_window;
+    prof.reset_query_counters();
+    prof.is_minimizer = h->is_minimizer;
+    prof.two_hit_window = two_hit_window;
     std::chrono::steady_clock::time_point t_q_start{};
-    if (h->prof.enabled) {
+    if (prof.enabled) {
         t_q_start = std::chrono::steady_clock::now();
     }
 
     uint64_t lenX = uq ? uq->seqX.len : query_seq->len;
+    bool use_wide_coords = h->is_wide_vals
+        || (lenX >= (1ULL << 31))
+        || (h->seqY.len >= (1ULL << 31))
+        || gecko_cuda_force_64bit();
 
     {
         std::chrono::steady_clock::time_point t_sc{};
-        if (h->prof.enabled) t_sc = std::chrono::steady_clock::now();
-        if (ensure_scratch(h->scratch, lenX) != 0) {
-            h->scratch_healthy = false;
-            free_scratch(h->scratch);
+        if (prof.enabled) t_sc = std::chrono::steady_clock::now();
+        if (ensure_scratch(scratch, lenX) != 0) {
+            scratch_healthy = false;
+            free_scratch(scratch);
             return -1;
         }
-        if (h->prof.enabled) {
-            h->prof.ensure_scratch_ms = std::chrono::duration<double, std::milli>(
+        if (prof.enabled) {
+            prof.ensure_scratch_ms = std::chrono::duration<double, std::milli>(
                 std::chrono::steady_clock::now() - t_sc).count();
         }
     }
@@ -955,60 +1106,62 @@ static int run_query_and_extend_impl(
     bool waited_seqx = false;
 
     /* W3-M3 Fix 4: Centralized error teardown freeing transient_idx & local_seqX and poisoning scratch */
-    auto fail_cleanup = [&](const char *ctx, cudaError_t err) -> int {
+    auto fail_cleanup = [&](const char *ctx_name, cudaError_t err) -> int {
         if (err != cudaSuccess) {
-            fprintf(stderr, "CUDA error in %s: %s\n", ctx, cudaGetErrorString(err));
+            fprintf(stderr, "CUDA error in %s: %s\n", ctx_name, cudaGetErrorString(err));
         }
-        h->scratch_healthy = false;
-        (void)cudaStreamSynchronize(0);
-        if (h->scratch.h2d_stream) (void)cudaStreamSynchronize(h->scratch.h2d_stream);
+        scratch_healthy = false;
+        (void)cudaStreamSynchronize(stream);
+        if (scratch.h2d_stream) (void)cudaStreamSynchronize(scratch.h2d_stream);
         if (has_transient_idx) {
             gpu_free_ref_index(transient_idx);
             has_transient_idx = false;
         }
         if (owns_local_seqX) {
-            free_gpu_seq(local_seqX);
+            free_gpu_seq_async(local_seqX, stream);
+            (void)cudaStreamSynchronize(stream);
             owns_local_seqX = false;
         }
         return -1;
     };
 
     if (owns_local_seqX) {
-        if (h->prof.enabled) {
-            (void)cudaEventRecord(h->prof.h2d_start, h->scratch.h2d_stream);
+        if (prof.enabled) {
+            (void)cudaEventRecord(prof.h2d_start, scratch.h2d_stream);
         }
         if (upload_packed_seq_stream(
-                query_seq, local_seqX, &h->scratch.stager, h->scratch.h2d_stream,
+                query_seq, local_seqX, &scratch.stager, scratch.h2d_stream,
                 /*wait_host_done=*/false,
-                h->prof.enabled ? h->prof.h2d_bm_start : nullptr,
-                h->prof.enabled ? h->prof.h2d_bm_stop : nullptr,
-                &h->prof.h2d_bm_recorded) != 0) {
+                prof.enabled ? prof.h2d_bm_start : nullptr,
+                prof.enabled ? prof.h2d_bm_stop : nullptr,
+                &prof.h2d_bm_recorded,
+                /*use_async_pool=*/true) != 0) {
             return fail_cleanup("upload_packed_seq_stream(seqX)", cudaSuccess);
         }
-        if (h->prof.enabled) {
-            if (cudaEventRecord(h->prof.h2d_stop, h->scratch.h2d_stream) == cudaSuccess) {
-                h->prof.h2d_recorded = true;
+        if (prof.enabled) {
+            if (cudaEventRecord(prof.h2d_stop, scratch.h2d_stream) == cudaSuccess) {
+                prof.h2d_recorded = true;
             }
         }
-        cudaError_t ev_err = cudaEventRecord(h->scratch.seqx_ready_ev, h->scratch.h2d_stream);
+        cudaError_t ev_err = cudaEventRecord(scratch.seqx_ready_ev, scratch.h2d_stream);
         if (ev_err != cudaSuccess) {
             return fail_cleanup("cudaEventRecord(seqx_ready_ev)", ev_err);
         }
-        seqx_ready_ev = h->scratch.seqx_ready_ev;
+        seqx_ready_ev = scratch.seqx_ready_ev;
     } else {
         seqx_ready_ev = uq->ready_ev;
-        h->prof.upload_x_overlapped = true;
+        prof.upload_x_overlapped = true;
     }
 
-    uint64_t *d_hits = h->scratch.d_hits;
-    uint64_t *d_hits_sorted = h->scratch.d_hits_sorted;
-    GpuFrag *d_out_frags = h->scratch.d_out_frags;
-    uint32_t *d_hit_count = h->scratch.d_hit_count;
-    uint32_t *d_long_count = h->scratch.d_long_count;
-    uint32_t *d_frag_count = h->scratch.d_frag_count;
-    uint32_t *d_stats_buf = h->scratch.d_stats_buf;
-    uint32_t hits_cap = h->scratch.hits_cap;
-    uint32_t frags_cap = h->scratch.frags_cap;
+    uint64_t *d_hits = scratch.d_hits;
+    uint64_t *d_hits_sorted = scratch.d_hits_sorted;
+    GpuFrag *d_out_frags = scratch.d_out_frags;
+    uint32_t *d_hit_count = scratch.d_hit_count;
+    uint32_t *d_long_count = scratch.d_long_count;
+    uint32_t *d_frag_count = scratch.d_frag_count;
+    uint32_t *d_stats_buf = scratch.d_stats_buf;
+    uint32_t hits_cap = scratch.hits_cap;
+    uint32_t frags_cap = scratch.frags_cap;
 
     GpuSeqView viewX = uq ? uq->seqX.view() : local_seqX.view();
     GpuSeqView viewY = h->seqY.view();
@@ -1059,7 +1212,7 @@ static int run_query_and_extend_impl(
         out->bucket_bits = h->min_idx.bucket_bits;
 
         if (!waited_seqx && seqx_ready_ev) {
-            cudaError_t w_err = cudaStreamWaitEvent(0, seqx_ready_ev, 0);
+            cudaError_t w_err = cudaStreamWaitEvent(stream, seqx_ready_ev, 0);
             if (w_err != cudaSuccess) {
                 return fail_cleanup("cudaStreamWaitEvent(seqx_ready_ev)", w_err);
             }
@@ -1075,7 +1228,7 @@ static int run_query_and_extend_impl(
             uint64_t tile_start = tile_stack.back().first;
             uint64_t tile_end = tile_stack.back().second;
             tile_stack.pop_back();
-            if (h->prof.enabled) h->prof.num_tiles++;
+            if (prof.enabled) prof.num_tiles++;
 
             HitKeyLayout key_layout = make_hit_key_layout(
                 tile_start, tile_end, viewY.len, h->wl, h->compare_reverse);
@@ -1089,11 +1242,12 @@ static int run_query_and_extend_impl(
                 viewX, viewY, h->min_idx,
                 h->wl, h->compare_reverse,
                 tile_start, tile_end, key_layout,
-                h->l2_cache_bytes, env_query_mode,
+                l2_cache_budget, env_query_mode,
                 d_hits, d_hits_sorted, d_hit_count,
-                h->scratch.d_cub_temp, h->scratch.cub_temp_cap,
+                scratch.d_cub_temp, scratch.cub_temp_cap,
                 hits_cap, raw_leftmax, hit_overflow,
-                tile_sorted_hits, tile_long_seeds, &h->prof);
+                tile_sorted_hits, tile_long_seeds,
+                use_wide_coords, &prof, stream);
 
             if (hit_overflow && (tile_end - tile_start) > 1ULL) {
                 uint64_t mid = tile_start + (tile_end - tile_start) / 2ULL;
@@ -1111,7 +1265,7 @@ static int run_query_and_extend_impl(
                 tile_sorted_hits, n_hits, key_layout, viewX, viewY, viewY_rc,
                 h->wl, false, min_len, sim_th, match_score, mismatch_penalty, n_penalty,
                 tile_long_seeds, d_long_count, d_out_frags, d_frag_count,
-                frags_cap, frag_overflow, &h->prof);
+                frags_cap, frag_overflow, use_wide_coords, &prof, stream);
             if (frag_overflow && (tile_end - tile_start) > 1ULL) {
                 uint64_t mid = tile_start + (tile_end - tile_start) / 2ULL;
                 tile_stack.push_back({mid, tile_end});
@@ -1127,16 +1281,17 @@ static int run_query_and_extend_impl(
                 size_t old_n = all_frags.size();
                 all_frags.resize(old_n + n_frags);
                 std::chrono::steady_clock::time_point t_d2h{};
-                if (h->prof.enabled) t_d2h = std::chrono::steady_clock::now();
+                if (prof.enabled) t_d2h = std::chrono::steady_clock::now();
                 if (download_d2h_staged(
                         all_frags.data() + old_n,
                         d_out_frags,
                         (size_t)n_frags * sizeof(GpuFrag),
-                        &h->scratch.stager) != 0) {
+                        &scratch.stager,
+                        stream) != 0) {
                     return fail_cleanup("download_d2h_staged", cudaSuccess);
                 }
-                if (h->prof.enabled) {
-                    h->prof.d2h_frags_ms += std::chrono::duration<double, std::milli>(
+                if (prof.enabled) {
+                    prof.d2h_frags_ms += std::chrono::duration<double, std::milli>(
                         std::chrono::steady_clock::now() - t_d2h).count();
                 }
             }
@@ -1149,14 +1304,15 @@ static int run_query_and_extend_impl(
                 uint32_t part_end = ((slab + 1U) * 256U) / h->num_slabs;
                 if (part_start >= part_end) continue;
                 std::chrono::steady_clock::time_point t_slab{};
-                if (h->prof.enabled) t_slab = std::chrono::steady_clock::now();
+                if (prof.enabled) t_slab = std::chrono::steady_clock::now();
                 transient_idx = gpu_build_ref_index(
                     viewY, h->wl, h->seed_mask, h->freq_limit,
-                    h->scratch.d_cub_temp, h->scratch.cub_temp_cap,
-                    part_start, part_end, nullptr, 0U, false, nullptr);
+                    scratch.d_cub_temp, scratch.cub_temp_cap,
+                    part_start, part_end, nullptr, 0U, false,
+                    h->is_wide_vals, nullptr, stream);
                 has_transient_idx = true;
-                if (h->prof.enabled) {
-                    h->prof.slab_rebuild_ms += std::chrono::duration<double, std::milli>(
+                if (prof.enabled) {
+                    prof.slab_rebuild_ms += std::chrono::duration<double, std::milli>(
                         std::chrono::steady_clock::now() - t_slab).count();
                 }
                 transient_idx.d_dropped_bitmap = h->d_global_dropped_bm;
@@ -1172,7 +1328,7 @@ static int run_query_and_extend_impl(
             /* Ensure async seqX H2D + fill_runs_bitmap_kernel has completed on device before
              * the first query kernel reads viewX (placed AFTER slab-0 index build for overlap!). */
             if (!waited_seqx && seqx_ready_ev) {
-                cudaError_t w_err = cudaStreamWaitEvent(0, seqx_ready_ev, 0);
+                cudaError_t w_err = cudaStreamWaitEvent(stream, seqx_ready_ev, 0);
                 if (w_err != cudaSuccess) {
                     return fail_cleanup("cudaStreamWaitEvent(seqx_ready_ev)", w_err);
                 }
@@ -1195,7 +1351,7 @@ static int run_query_and_extend_impl(
                 uint64_t tile_start = tile_stack.back().first;
                 uint64_t tile_end = tile_stack.back().second;
                 tile_stack.pop_back();
-                if (h->prof.enabled) h->prof.num_tiles++;
+                if (prof.enabled) prof.num_tiles++;
 
                 HitKeyLayout key_layout = make_hit_key_layout(
                     tile_start, tile_end, viewY.len, h->wl, h->compare_reverse);
@@ -1208,7 +1364,7 @@ static int run_query_and_extend_impl(
                 bool probe_auto_sample = (slab_query_mode == GECKO_QMODE_AUTO);
                 int run_mode = probe_auto_sample ? GECKO_QMODE_HYBRID : slab_query_mode;
                 bool want_stats = probe_auto_sample ||
-                                  (h->prof.enabled && !recorded_tile0_stats && active_idx->d_ref_non_unique_bm != nullptr);
+                                  (prof.enabled && !recorded_tile0_stats && active_idx->d_ref_non_unique_bm != nullptr);
 
                 uint64_t *tile_sorted_hits = d_hits;
                 uint64_t *tile_long_seeds = d_hits_sorted;
@@ -1217,19 +1373,20 @@ static int run_query_and_extend_impl(
                     viewX, viewY, viewY_rc, *active_idx,
                     h->wl, h->seed_mask, h->compare_reverse, two_hit_window,
                     tile_start, tile_end, key_layout,
-                    h->l2_cache_bytes, run_mode,
+                    l2_cache_budget, run_mode,
                     want_stats ? d_stats_buf : nullptr,
                     d_hits, d_hits_sorted, d_out_frags, d_hit_count,
-                    h->scratch.d_cub_temp, h->scratch.cub_temp_cap,
+                    scratch.d_cub_temp, scratch.cub_temp_cap,
                     hits_cap, raw_leftmax, hit_overflow,
                     tile_sorted_hits, tile_long_seeds,
+                    use_wide_coords,
                     want_stats ? &tile_valid_q : nullptr,
                     want_stats ? &tile_bypassed_q : nullptr,
-                    &tile_th_drop, &h->prof);
+                    &tile_th_drop, &prof, stream);
 
                 if (want_stats && !recorded_tile0_stats && tile_valid_q > 0ULL) {
-                    h->prof.tile0_valid_q = tile_valid_q;
-                    h->prof.tile0_bypassed_q = tile_bypassed_q;
+                    prof.tile0_valid_q = tile_valid_q;
+                    prof.tile0_bypassed_q = tile_bypassed_q;
                     recorded_tile0_stats = true;
                 }
 
@@ -1254,7 +1411,7 @@ static int run_query_and_extend_impl(
                 }
                 if (n_hits == 0U) {
                     out->leftmax_hits += raw_leftmax;
-                    h->prof.two_hit_dropped += tile_th_drop;
+                    prof.two_hit_dropped += tile_th_drop;
                     continue;
                 }
 
@@ -1263,7 +1420,7 @@ static int run_query_and_extend_impl(
                     tile_sorted_hits, n_hits, key_layout, viewX, viewY, viewY_rc,
                     h->wl, h->is_spaced, min_len, sim_th, match_score, mismatch_penalty, n_penalty,
                     tile_long_seeds, d_long_count, d_out_frags, d_frag_count,
-                    frags_cap, frag_overflow, &h->prof);
+                    frags_cap, frag_overflow, use_wide_coords, &prof, stream);
                 if (frag_overflow && (tile_end - tile_start) > 1ULL) {
                     uint64_t tlen = tile_end - tile_start;
                     uint64_t mid = tile_start + tlen / 2ULL;
@@ -1278,22 +1435,23 @@ static int run_query_and_extend_impl(
                 out->leftmax_hits += raw_leftmax;
                 out->filtered_hits += n_hits;
                 out->extended_hits += n_hits;
-                h->prof.two_hit_dropped += tile_th_drop;
+                prof.two_hit_dropped += tile_th_drop;
 
                 if (n_frags > 0U) {
                     size_t old_n = all_frags.size();
                     all_frags.resize(old_n + n_frags);
                     std::chrono::steady_clock::time_point t_d2h{};
-                    if (h->prof.enabled) t_d2h = std::chrono::steady_clock::now();
+                    if (prof.enabled) t_d2h = std::chrono::steady_clock::now();
                     if (download_d2h_staged(
                             all_frags.data() + old_n,
                             d_out_frags,
                             (size_t)n_frags * sizeof(GpuFrag),
-                            &h->scratch.stager) != 0) {
+                            &scratch.stager,
+                            stream) != 0) {
                         return fail_cleanup("download_d2h_staged", cudaSuccess);
                     }
-                    if (h->prof.enabled) {
-                        h->prof.d2h_frags_ms += std::chrono::duration<double, std::milli>(
+                    if (prof.enabled) {
+                        prof.d2h_frags_ms += std::chrono::duration<double, std::milli>(
                             std::chrono::steady_clock::now() - t_d2h).count();
                     }
                 }
@@ -1306,36 +1464,37 @@ static int run_query_and_extend_impl(
         }
     }
 
-    cudaError_t sync_err = cudaDeviceSynchronize();
+    /* Stream-local sync (never cudaDeviceSynchronize) so concurrent GPU streams run unblocked! */
+    cudaError_t sync_err = cudaStreamSynchronize(stream);
     if (sync_err != cudaSuccess) {
-        return fail_cleanup("cudaDeviceSynchronize", sync_err);
+        return fail_cleanup("cudaStreamSynchronize", sync_err);
     }
 
-    if (h->prof.enabled) {
+    if (prof.enabled) {
         float ms = 0.0f;
         if (uq) {
             if (uq->prof_recorded &&
                 cudaEventElapsedTime(&ms, uq->prof_start, uq->prof_stop) == cudaSuccess) {
-                h->prof.upload_x_ms = (double)ms;
+                prof.upload_x_ms = (double)ms;
             }
             if (uq->prof_bm_recorded &&
                 cudaEventElapsedTime(&ms, uq->prof_bm_start, uq->prof_bm_stop) == cudaSuccess) {
-                h->prof.fill_bm_x_ms = (double)ms;
+                prof.fill_bm_x_ms = (double)ms;
             }
         } else {
-            if (h->prof.h2d_recorded &&
-                cudaEventElapsedTime(&ms, h->prof.h2d_start, h->prof.h2d_stop) == cudaSuccess) {
-                h->prof.upload_x_ms = (double)ms;
+            if (prof.h2d_recorded &&
+                cudaEventElapsedTime(&ms, prof.h2d_start, prof.h2d_stop) == cudaSuccess) {
+                prof.upload_x_ms = (double)ms;
             }
-            if (h->prof.h2d_bm_recorded &&
-                cudaEventElapsedTime(&ms, h->prof.h2d_bm_start, h->prof.h2d_bm_stop) == cudaSuccess) {
-                h->prof.fill_bm_x_ms = (double)ms;
+            if (prof.h2d_bm_recorded &&
+                cudaEventElapsedTime(&ms, prof.h2d_bm_start, prof.h2d_bm_stop) == cudaSuccess) {
+                prof.fill_bm_x_ms = (double)ms;
             }
         }
         double total_ms = std::chrono::duration<double, std::milli>(
             std::chrono::steady_clock::now() - t_q_start).count();
-        double bypass_pct = (h->prof.tile0_valid_q > 0ULL)
-            ? (100.0 * (double)h->prof.tile0_bypassed_q / (double)h->prof.tile0_valid_q)
+        double bypass_pct = (prof.tile0_valid_q > 0ULL)
+            ? (100.0 * (double)prof.tile0_bypassed_q / (double)prof.tile0_valid_q)
             : 0.0;
         fprintf(
             stderr,
@@ -1345,29 +1504,33 @@ static int run_query_and_extend_impl(
             "sort_hits_ms=%.2f extend_short_ms=%.2f extend_long_ms=%.2f d2h_ms=%.2f "
             "mode=%s P=%u slabs=%u tiles=%u tile0_bypass_pct=%.2f valid_q0=%llu "
             "bypass_q0=%llu raw_hits=%llu ext_hits=%llu long_seeds=%llu frags=%llu "
-            "seeding=%s two_hit_ms=%.2f two_hit_w=%u two_hit_drop=%llu scratch_pool=%s\n",
-            total_ms, h->prof.ensure_scratch_ms, h->prof.upload_x_ms,
-            h->prof.fill_bm_x_ms, h->prof.upload_x_overlapped ? 1 : 0,
-            h->prof.slab_rebuild_ms, h->prof.l2_pre_bypass_ms,
-            h->prof.l2_count_ms, h->prof.l2_scatter_ms, h->prof.l2_probe_ms,
-            h->prof.mono_probe_ms, h->prof.sort_hits_ms,
-            h->prof.extend_short_ms, h->prof.extend_long_ms, h->prof.d2h_frags_ms,
+            "seeding=%s coords=%s two_hit_ms=%.2f two_hit_w=%u two_hit_drop=%llu scratch_pool=%s\n",
+            total_ms, prof.ensure_scratch_ms, prof.upload_x_ms,
+            prof.fill_bm_x_ms, prof.upload_x_overlapped ? 1 : 0,
+            prof.slab_rebuild_ms, prof.l2_pre_bypass_ms,
+            prof.l2_count_ms, prof.l2_scatter_ms, prof.l2_probe_ms,
+            prof.mono_probe_ms, prof.sort_hits_ms,
+            prof.extend_short_ms, prof.extend_long_ms, prof.d2h_frags_ms,
             query_mode_name(last_mode_for_prof, last_is_direct_for_prof),
-            h->prof.l2_part_P, h->num_slabs, h->prof.num_tiles, bypass_pct,
-            (unsigned long long)h->prof.tile0_valid_q,
-            (unsigned long long)h->prof.tile0_bypassed_q,
+            prof.l2_part_P, h->num_slabs, prof.num_tiles, bypass_pct,
+            (unsigned long long)prof.tile0_valid_q,
+            (unsigned long long)prof.tile0_bypassed_q,
             (unsigned long long)out->leftmax_hits,
             (unsigned long long)out->extended_hits,
-            (unsigned long long)h->prof.long_seeds,
+            (unsigned long long)prof.long_seeds,
             (unsigned long long)all_frags.size(),
-            h->prof.is_minimizer ? "minimizer" : "exact",
-            h->prof.two_hit_ms, h->prof.two_hit_window,
-            (unsigned long long)h->prof.two_hit_dropped,
-            h->prof.scratch_pool_hit ? "hit" : "miss");
+            prof.is_minimizer ? "minimizer" : "exact",
+            use_wide_coords ? "64bit" : "32bit",
+            prof.two_hit_ms, prof.two_hit_window,
+            (unsigned long long)prof.two_hit_dropped,
+            prof.scratch_pool_hit ? "hit" : "miss");
     }
 
     if (owns_local_seqX) {
-        free_gpu_seq(local_seqX);
+        if (!waited_seqx && seqx_ready_ev) {
+            (void)cudaStreamWaitEvent(stream, seqx_ready_ev, 0);
+        }
+        free_gpu_seq_async(local_seqX, stream);
     }
 
     if (!all_frags.empty()) {
@@ -1385,7 +1548,10 @@ extern "C" int gecko_cuda_query_and_extend(
     const GeckoCudaConfig *cfg,
     GeckoCudaResult *out
 ) {
-    return run_query_and_extend_impl(h, query_seq, nullptr, cfg, out);
+    if (!h) return -1;
+    return run_query_and_extend_impl(
+        h, h->scratch, h->prof, h->scratch_healthy, h->stream,
+        h->l2_cache_bytes, query_seq, nullptr, cfg, out);
 }
 
 extern "C" int gecko_cuda_query_and_extend_uploaded(
@@ -1394,7 +1560,25 @@ extern "C" int gecko_cuda_query_and_extend_uploaded(
     const GeckoCudaConfig *cfg,
     GeckoCudaResult *out
 ) {
-    return run_query_and_extend_impl(h, nullptr, uq, cfg, out);
+    if (!h) return -1;
+    return run_query_and_extend_impl(
+        h, h->scratch, h->prof, h->scratch_healthy, h->stream,
+        h->l2_cache_bytes, nullptr, uq, cfg, out);
+}
+
+extern "C" int gecko_cuda_query_and_extend_ctx(
+    const GeckoCudaRefHandle *h,
+    GeckoCudaQueryCtx *ctx,
+    const GeckoPackedSeqHost *query_seq,
+    const GeckoCudaConfig *cfg,
+    GeckoCudaResult *out
+) {
+    if (!h || !ctx) return -1;
+    /* Partition L2 cache budget across concurrent streams to prevent L2 hash thrashing on 4 MiB T4 */
+    int shared_l2 = std::max(512 * 1024, h->l2_cache_bytes / 2);
+    return run_query_and_extend_impl(
+        h, ctx->scratch, ctx->prof, ctx->scratch_healthy, ctx->stream,
+        shared_l2, query_seq, nullptr, cfg, out);
 }
 
 extern "C" void gecko_cuda_free_ref(GeckoCudaRefHandle *h) {
@@ -1412,7 +1596,7 @@ extern "C" void gecko_cuda_free_ref(GeckoCudaRefHandle *h) {
         if (cudaPeekAtLastError() != cudaSuccess) {
             can_recycle = false;
         } else {
-            cudaError_t e0 = cudaStreamSynchronize(0);
+            cudaError_t e0 = h->stream ? cudaStreamSynchronize(h->stream) : cudaSuccess;
             cudaError_t e1 = h->scratch.h2d_stream
                 ? cudaStreamSynchronize(h->scratch.h2d_stream)
                 : cudaSuccess;
@@ -1424,9 +1608,15 @@ extern "C" void gecko_cuda_free_ref(GeckoCudaRefHandle *h) {
                 h->scratch.stager.next_slot = 0;
             }
         }
+    } else if (h->stream) {
+        (void)cudaStreamSynchronize(h->stream);
     }
     get_scratch_pool().checkin(std::move(h->scratch), can_recycle);
     h->scratch = GeckoCudaScratch{};
+    if (h->stream) {
+        (void)cudaStreamDestroy(h->stream);
+        h->stream = nullptr;
+    }
     delete h;
 }
 
@@ -1437,6 +1627,7 @@ extern "C" void gecko_cuda_free_frags(GpuFrag *frags) {
 /* ---- W3-F15a: Persistent CudaScratchPool Control & Telemetry FFI ---- */
 extern "C" void gecko_cuda_scratch_pool_release(void) {
     get_scratch_pool().release_all();
+    gecko_cuda_trim_mempool(0);
 }
 
 extern "C" void gecko_cuda_scratch_pool_stats(GeckoCudaScratchPoolStats *out) {
@@ -1460,7 +1651,7 @@ extern "C" void gecko_cuda_scratch_pool_set_max_idle(size_t max_idle) {
 extern "C" void gecko_cuda_fill_runs_bitmap_host_ref(
     const GeckoRun *runs,
     uint32_t n_runs,
-    uint32_t len,
+    uint64_t len,
     uint32_t *out_bm
 ) {
     gecko_fill_runs_bitmap_host(runs, n_runs, len, out_bm);

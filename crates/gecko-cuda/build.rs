@@ -14,12 +14,14 @@ fn main() {
     println!("cargo:rerun-if-env-changed=GECKO_CUDA_ARCH");
     println!("cargo:rerun-if-env-changed=CUDA_HOME");
     println!("cargo:rerun-if-env-changed=CUDA_PATH");
+    println!("cargo:rerun-if-env-changed=NVCC");
 
     let cuda_sources = [
         "cuda/cuda_common.cuh",
         "cuda/cuda_index.cu",
         "cuda/cuda_query.cu",
         "cuda/cuda_extend.cu",
+        "cuda/cuda_minimizer.cu",
         "cuda/cuda_bridge.cu",
     ];
     for src in &cuda_sources {
@@ -32,15 +34,24 @@ fn main() {
 
     let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR not set"));
     let nvcc = env::var("NVCC").unwrap_or_else(|_| "nvcc".to_string());
-    let arch_str = env::var("GECKO_CUDA_ARCH").unwrap_or_else(|_| {
-        "-gencode arch=compute_75,code=sm_75 -gencode arch=compute_80,code=sm_80 -gencode arch=compute_89,code=sm_89".to_string()
-    });
+    let arch_str = env::var("GECKO_CUDA_ARCH")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| {
+            "-gencode arch=compute_75,code=sm_75 \
+             -gencode arch=compute_80,code=sm_80 \
+             -gencode arch=compute_86,code=sm_86 \
+             -gencode arch=compute_89,code=sm_89 \
+             -gencode arch=compute_89,code=compute_89"
+                .to_string()
+        });
     let arch_flags: Vec<&str> = arch_str.split_whitespace().collect();
 
     let cu_files = [
         ("cuda/cuda_index.cu", "cuda_index.o"),
         ("cuda/cuda_query.cu", "cuda_query.o"),
         ("cuda/cuda_extend.cu", "cuda_extend.o"),
+        ("cuda/cuda_minimizer.cu", "cuda_minimizer.o"),
         ("cuda/cuda_bridge.cu", "cuda_bridge.o"),
     ];
 
@@ -54,17 +65,22 @@ fn main() {
         cmd.arg("-o");
         cmd.arg(&obj_path);
 
-        let status = cmd.status().unwrap_or_else(|e| {
+        let output = cmd.output().unwrap_or_else(|e| {
             panic!("Failed to execute `{nvcc}` (is CUDA Toolkit installed?): {e}");
         });
-        assert!(
-            status.success(),
-            "nvcc failed compiling {src} with status {status}"
-        );
+        if !output.status.success() {
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            panic!(
+                "nvcc failed compiling {src} with status {}\n--- nvcc stdout ---\n{stdout}\n--- nvcc stderr ---\n{stderr}",
+                output.status
+            );
+        }
         obj_paths.push(obj_path);
     }
 
     let lib_path = out_dir.join("libgecko_cuda_kernels.a");
+    let _ = std::fs::remove_file(&lib_path);
     let mut ar = Command::new("ar");
     ar.arg("rcs").arg(&lib_path);
     for obj in &obj_paths {

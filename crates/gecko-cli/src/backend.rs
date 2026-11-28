@@ -41,7 +41,7 @@ pub struct BackendRunOutput {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum SelectedBackend {
+pub enum SelectedBackend {
     Cuda,
     Wgpu,
     Cpu,
@@ -110,13 +110,14 @@ pub fn print_backends(allow_software_gpu: bool) {
     println!("  cpu  : AVAILABLE - {}", cpu_label());
 }
 
-fn resolve_backend(
+pub fn resolve_backend(
     requested: BackendArg,
     allow_software_gpu: bool,
     config: &CompareConfig,
     cache_dir: Option<&Path>,
 ) -> Result<SelectedBackend> {
-    let gpu_eligible = cache_dir.is_none() && (8..=32).contains(&config.word_length);
+    let cuda_eligible = cache_dir.is_none() && (8..=32).contains(&config.word_length);
+    let wgpu_eligible = cuda_eligible && config.two_hit_window.is_none();
     match requested {
         BackendArg::Cpu => Ok(SelectedBackend::Cpu),
         BackendArg::Cuda => {
@@ -141,16 +142,17 @@ fn resolve_backend(
                     config.word_length
                 );
             }
+            if config.two_hit_window.is_some() {
+                bail!("--two-hit is currently supported on `--backend cpu` and `--backend cuda`");
+            }
             Ok(SelectedBackend::Wgpu)
         }
         BackendArg::Auto => {
-            if gpu_eligible {
-                if probe_cuda_info().is_ok() {
-                    return Ok(SelectedBackend::Cuda);
-                }
-                if probe_wgpu_info(allow_software_gpu).is_ok() {
-                    return Ok(SelectedBackend::Wgpu);
-                }
+            if cuda_eligible && probe_cuda_info().is_ok() {
+                return Ok(SelectedBackend::Cuda);
+            }
+            if wgpu_eligible && probe_wgpu_info(allow_software_gpu).is_ok() {
+                return Ok(SelectedBackend::Wgpu);
             }
             Ok(SelectedBackend::Cpu)
         }
@@ -166,7 +168,10 @@ pub fn run_compare_from_paths(
     requested: BackendArg,
     allow_software_gpu: bool,
 ) -> Result<BackendRunOutput> {
+    let prof = gecko_core::profile_enabled();
+    let t_res = prof.then(Instant::now);
     let selected = resolve_backend(requested, allow_software_gpu, config, cache_dir)?;
+    let resolve_ms = t_res.map_or(0.0, |t| t.elapsed().as_secs_f64() * 1000.0);
 
     match selected {
         SelectedBackend::Cuda => {
@@ -176,6 +181,12 @@ pub fn run_compare_from_paths(
                 let (query, reference, result, info) =
                     gecko_cuda::compare_cuda_paths_overlapped(query_path, ref_path, config)?;
                 let total_compute = t0.elapsed().as_secs_f64();
+                if prof {
+                    eprintln!(
+                        "[gecko-cuda-profile] cli_dispatch resolve_ms={resolve_ms:.2} total_comp_ms={:.2}",
+                        total_compute * 1000.0
+                    );
+                }
                 let label = format!(
                     "cuda ({}, SM {}.{})",
                     info.name, info.sm_major, info.sm_minor
@@ -191,6 +202,7 @@ pub fn run_compare_from_paths(
             }
             #[cfg(not(feature = "cuda"))]
             {
+                let _ = (prof, resolve_ms);
                 bail!("CUDA backend not compiled in (rebuild with `--features cuda`)");
             }
         }
@@ -260,12 +272,18 @@ pub fn run_compare_from_paths(
 pub enum PreparedRefSession<'a> {
     #[cfg(feature = "cuda")]
     Cuda {
-        session: Box<gecko_cuda::CudaRefSession<'a>>,
+        session: Box<gecko_cuda::CudaPreparedRef<'a>>,
         label: String,
     },
     #[cfg(feature = "wgpu")]
     Wgpu {
-        session: Box<gecko_wgpu::WgpuRefSession<'a>>,
+        session: Box<gecko_wgpu::WgpuPreparedRef<'a>>,
+        label: String,
+    },
+    CpuMinimizer {
+        reference: &'a Genome,
+        min_index: Box<gecko_core::minimizer::MinimizerIndex>,
+        rev_ref: Option<Box<Genome>>,
         label: String,
     },
     CpuInMem {
@@ -293,8 +311,7 @@ impl<'a> PreparedRefSession<'a> {
             SelectedBackend::Cuda => {
                 #[cfg(feature = "cuda")]
                 {
-                    let session = gecko_cuda::CudaRefSession::prepare(reference, config)?;
-                    let info = session.info();
+                    let (session, info) = gecko_cuda::CudaPreparedRef::build(reference, config)?;
                     let label = format!(
                         "cuda ({}, SM {}.{})",
                         info.name, info.sm_major, info.sm_minor
@@ -312,9 +329,8 @@ impl<'a> PreparedRefSession<'a> {
             SelectedBackend::Wgpu => {
                 #[cfg(feature = "wgpu")]
                 {
-                    let session =
-                        gecko_wgpu::WgpuRefSession::prepare(reference, config, allow_software_gpu)?;
-                    let info = session.info();
+                    let (session, info) =
+                        gecko_wgpu::WgpuPreparedRef::build(reference, config, allow_software_gpu)?;
                     let label = format!("wgpu ({}, {})", info.name, info.backend);
                     Ok(Self::Wgpu {
                         session: Box::new(session),
@@ -328,21 +344,26 @@ impl<'a> PreparedRefSession<'a> {
                 }
             }
             SelectedBackend::Cpu => {
-                if gecko_core::ref_index::RefIndex::fits_in_budget(
-                    reference,
-                    config.word_length,
-                    config.soft_mask,
-                    config.compare_reverse,
-                    config.memory_budget,
-                ) {
-                    let (ref_index, rev_ref) = if config.compare_reverse {
+                let forward_only = !config.compare_reverse
+                    && config.freq_limit.saturating_mul(2) <= config.max_rep.max(1) as u64;
+                if config.use_minimizer_seeding(None)
+                    && gecko_core::minimizer::MinimizerIndex::fits_in_budget_with_mask(
+                        reference,
+                        config.word_length,
+                        config.soft_mask,
+                        config.compare_reverse,
+                        config.memory_budget,
+                    )
+                {
+                    let (min_index, rev_ref) = if config.compare_reverse {
                         let (idx_res, rev) = rayon::join(
                             || {
-                                gecko_core::ref_index::RefIndex::build(
+                                gecko_core::minimizer::MinimizerIndex::build(
                                     reference,
                                     config.word_length,
                                     config.freq_limit,
                                     config.soft_mask,
+                                    forward_only,
                                 )
                             },
                             || Some(Box::new(reference.reverse_complement())),
@@ -350,11 +371,57 @@ impl<'a> PreparedRefSession<'a> {
                         (idx_res?, rev)
                     } else {
                         (
-                            gecko_core::ref_index::RefIndex::build(
+                            gecko_core::minimizer::MinimizerIndex::build(
                                 reference,
                                 config.word_length,
                                 config.freq_limit,
                                 config.soft_mask,
+                                forward_only,
+                            )?,
+                            None,
+                        )
+                    };
+                    return Ok(Self::CpuMinimizer {
+                        reference,
+                        min_index: Box::new(min_index),
+                        rev_ref,
+                        label: format!("{} [minimizer]", cpu_label()),
+                    });
+                }
+
+                let spaced_mask = config.spaced_mask_2bit();
+                if gecko_core::ref_index::RefIndex::fits_in_budget_with_mask(
+                    reference,
+                    config.word_length,
+                    spaced_mask,
+                    config.soft_mask,
+                    config.compare_reverse,
+                    config.memory_budget,
+                ) {
+                    let (ref_index, rev_ref) = if config.compare_reverse {
+                        let (idx_res, rev) = rayon::join(
+                            || {
+                                gecko_core::ref_index::RefIndex::build_with_mask_and_strand(
+                                    reference,
+                                    config.word_length,
+                                    spaced_mask,
+                                    config.freq_limit,
+                                    config.soft_mask,
+                                    forward_only,
+                                )
+                            },
+                            || Some(Box::new(reference.reverse_complement())),
+                        );
+                        (idx_res?, rev)
+                    } else {
+                        (
+                            gecko_core::ref_index::RefIndex::build_with_mask_and_strand(
+                                reference,
+                                config.word_length,
+                                spaced_mask,
+                                config.freq_limit,
+                                config.soft_mask,
+                                forward_only,
                             )?,
                             None,
                         )
@@ -381,7 +448,9 @@ impl<'a> PreparedRefSession<'a> {
             Self::Cuda { label, .. } => label,
             #[cfg(feature = "wgpu")]
             Self::Wgpu { label, .. } => label,
-            Self::CpuInMem { label, .. } | Self::CpuSlabFallback { label, .. } => label,
+            Self::CpuMinimizer { label, .. }
+            | Self::CpuInMem { label, .. }
+            | Self::CpuSlabFallback { label, .. } => label,
         }
     }
 
@@ -392,20 +461,42 @@ impl<'a> PreparedRefSession<'a> {
             Self::Cuda { session, .. } => Ok(session.query(batch, config)?),
             #[cfg(feature = "wgpu")]
             Self::Wgpu { session, .. } => Ok(session.query(batch, config)?),
+            Self::CpuMinimizer {
+                reference,
+                min_index,
+                rev_ref,
+                ..
+            } => Ok(
+                gecko_core::minimizer::compare_minimizer_streaming_with_coverage(
+                    batch,
+                    reference,
+                    min_index,
+                    rev_ref.as_deref(),
+                    config,
+                    config.collect_coverage,
+                )?,
+            ),
             Self::CpuInMem {
                 reference,
                 ref_index,
                 rev_ref,
                 ..
-            } => Ok(gecko_core::pipeline::compare_with_ref_index(
+            } => Ok(gecko_core::pipeline::compare_with_ref_index_with_coverage(
                 batch,
                 reference,
                 ref_index,
                 rev_ref.as_deref(),
                 config,
+                config.collect_coverage,
             )?),
             Self::CpuSlabFallback { reference, .. } => {
-                Ok(compare_genomes(batch, reference, config, None)?)
+                Ok(gecko_core::pipeline::compare_genomes_with_coverage(
+                    batch,
+                    reference,
+                    config,
+                    None,
+                    config.collect_coverage,
+                )?)
             }
         }
     }

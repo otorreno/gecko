@@ -17,10 +17,31 @@ use gecko_core::meta::{
     collect_sequence_files, write_abundance_json, write_abundance_matrix_tsv, write_abundance_tsv,
     write_read_assignments_tsv,
 };
-use gecko_core::pipeline::CompareConfig;
+use gecko_core::pipeline::{CompareConfig, SeedingMode};
 use gecko_core::seq::{ReadBatchReader, file_stem_name};
+use gecko_core::spaced::SpacedSeed;
 
 use crate::backend::{BackendArg, PreparedRefSession};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum MetaSeedingArg {
+    /// Stride-1 exact canonical RefIndex seeding (Direct-CSR / Hash-CSR).
+    Exact,
+    /// Shift-invariant canonical minimizer super-seeding for contiguous k >= 18.
+    Minimizer,
+    /// Auto-select minimizer super-seeding for contiguous k >= 18 and exact seeding otherwise.
+    Auto,
+}
+
+impl From<MetaSeedingArg> for SeedingMode {
+    fn from(v: MetaSeedingArg) -> Self {
+        match v {
+            MetaSeedingArg::Exact => SeedingMode::Exact,
+            MetaSeedingArg::Minimizer => SeedingMode::Minimizer,
+            MetaSeedingArg::Auto => SeedingMode::Auto,
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum MultiMapArg {
@@ -138,6 +159,20 @@ pub struct MetaArgs {
     #[arg(short = 'k', long, default_value_t = 16)]
     pub word_length: usize,
 
+    /// Palindromic spaced-seed pattern (e.g. '111010110011010111') or preset
+    /// (w12s18, w14s20, w16s22, w18s26, w20s28). Overrides --word-length with the mask span.
+    #[arg(long)]
+    pub spaced_seed: Option<String>,
+
+    /// Seeding mechanism (`auto` [default], `exact`, or `minimizer` for contiguous k >= 18).
+    #[arg(long, value_enum, default_value_t = MetaSeedingArg::Auto)]
+    pub seeding: MetaSeedingArg,
+
+    /// Require two non-overlapping seed hits on the same diagonal within WINDOW bp before extension
+    /// (opt-in BLAST/LASTZ noise filter; default window 40 bp when passed without a value).
+    #[arg(long, num_args = 0..=1, default_missing_value = "40", value_name = "WINDOW")]
+    pub two_hit: Option<u32>,
+
     /// Skip reference k-mers occurring more than this many times per strand.
     #[arg(long, default_value_t = 1000)]
     pub freq_limit: u64,
@@ -221,12 +256,20 @@ pub fn run_meta(args: MetaArgs) -> Result<()> {
     let collect_assignments = formats.contains(&MetaOutputFormat::Reads);
     let collect_fragments =
         formats.contains(&MetaOutputFormat::Csv) || formats.contains(&MetaOutputFormat::Frags);
+    let collect_coverage = formats.contains(&MetaOutputFormat::Frags);
+
+    let spaced_seed = match args.spaced_seed.as_deref() {
+        Some(spec) => Some(SpacedSeed::parse(spec)?),
+        None => None,
+    };
+    let word_length = spaced_seed.as_ref().map_or(args.word_length, |s| s.span);
 
     let meta_cfg = MetaConfig {
         compare: CompareConfig {
             min_length: args.min_length,
             min_similarity: args.min_similarity,
-            word_length: args.word_length,
+            word_length,
+            spaced_seed,
             freq_limit: args.freq_limit,
             max_rep: 10_000,
             fixed_length: true,
@@ -238,6 +281,9 @@ pub fn run_meta(args: MetaArgs) -> Result<()> {
                 mismatch_penalty: args.mismatch_penalty,
                 n_penalty: args.n_penalty,
             },
+            seeding_mode: args.seeding.into(),
+            two_hit_window: args.two_hit,
+            collect_coverage,
         },
         min_read_coverage: args.min_read_cov,
         min_identity: args.min_identity,

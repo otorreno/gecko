@@ -21,8 +21,8 @@ struct QueryParams {
     stride: u32,
     flags: u32,
     inv_y_word_off: u32,
-    _pad0: u32,
-    _pad1: u32,
+    seed_mask_lo: u32,
+    seed_mask_hi: u32,
 }
 
 #[repr(C)]
@@ -53,7 +53,7 @@ struct ExtendParams {
     iupac_y_len: u32,
     iupac_yrc_off: u32,
     iupac_yrc_len: u32,
-    _pad0: u32,
+    is_spaced: u32,
     _pad1: u32,
     _pad2: u32,
 }
@@ -205,55 +205,23 @@ impl WgpuContext {
         let data = slice.get_mapped_range();
         bytemuck::cast_slice(&data).to_vec()
     }
-}
 
-/// Persistent GPU-resident reference buffers, compiled WGSL compute pipelines, and reusable
-/// scratch buffers for prepare-once, query-many execution (e.g. MetaGECKO read batches).
-pub struct WgpuPreparedRef {
-    len_y: u32,
-    shift_bits: u32,
-    has_dropped: bool,
-    buf_y: wgpu::Buffer,
-    buf_y_rc: wgpu::Buffer,
-    buf_bucket_off: wgpu::Buffer,
-    buf_keys: wgpu::Buffer,
-    buf_vals: wgpu::Buffer,
-    buf_dropped_bitmap: wgpu::Buffer,
-    inv_y: Option<Vec<u32>>,
-    sp_y: Option<Vec<u32>>,
-    sp_yrc: Option<Vec<u32>>,
-    sep_y: Vec<u32>,
-    sep_y_only_seps: bool,
-    sep_yrc: Vec<u32>,
-    sep_yrc_only_seps: bool,
-    iupac_y: Vec<u32>,
-    iupac_yrc: Vec<u32>,
-    query_pipeline: wgpu::ComputePipeline,
-    extend_pipeline: wgpu::ComputePipeline,
-    max_hits: u32,
-    max_frags: u32,
-    buf_hits: wgpu::Buffer,
-    buf_hit_count: wgpu::Buffer,
-    buf_out_frags: wgpu::Buffer,
-    buf_frag_count: wgpu::Buffer,
-    buf_q_params: wgpu::Buffer,
-    buf_e_params: wgpu::Buffer,
-}
-
-impl WgpuContext {
-    /// Upload reference sequences + Hash-CSR index and compile WGSL pipelines once on the GPU.
+    #[allow(clippy::too_many_arguments)]
     pub fn prepare_ref(
         &self,
         seq_y: &Genome,
         seq_y_rc: Option<&Genome>,
         idx: &WgpuRefIndex,
+        wl: u32,
+        spaced_mask: Option<u64>,
         soft_mask: bool,
-    ) -> Result<WgpuPreparedRef, String> {
-        let keys_bytes = (idx.keys.len() * std::mem::size_of::<crate::index::KeyU64Pair>()) as u64;
-        if keys_bytes > self.max_storage_binding {
+        compare_reverse: bool,
+    ) -> Result<PreparedWgpuRef, String> {
+        let tags_bytes = (idx.tags.len() * std::mem::size_of::<u32>()) as u64;
+        if tags_bytes > self.max_storage_binding {
             return Err(format!(
-                "Index keys buffer ({:.1} MB) exceeds WGPU max_storage_buffer_binding_size ({:.1} MB).",
-                keys_bytes as f64 / (1024.0 * 1024.0),
+                "Index tags buffer ({:.1} MB) exceeds WGPU max_storage_buffer_binding_size ({:.1} MB).",
+                tags_bytes as f64 / (1024.0 * 1024.0),
                 self.max_storage_binding as f64 / (1024.0 * 1024.0),
             ));
         }
@@ -284,11 +252,11 @@ impl WgpuContext {
                 contents: bytemuck::cast_slice(&idx.bucket_off),
                 usage: wgpu::BufferUsages::STORAGE,
             });
-        let buf_keys = self
+        let buf_tags = self
             .device
             .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("idx_keys"),
-                contents: bytemuck::cast_slice(&idx.keys),
+                label: Some("idx_tags"),
+                contents: bytemuck::cast_slice(&idx.tags),
                 usage: wgpu::BufferUsages::STORAGE,
             });
         let buf_vals = self
@@ -387,41 +355,43 @@ impl WgpuContext {
         let inv_y = seq_y.seq.invalid_seed_bitmap(soft_mask);
         let sp_y = seq_y.seq.special_bitmap();
         let sp_yrc = seq_y_rc.and_then(|rc| rc.seq.special_bitmap());
+
         let sep_y_only_seps = seq_y.seq.specials_are_only_seps();
-        let sep_y: Vec<u32> = if sep_y_only_seps {
+        let sep_y = if sep_y_only_seps {
             Vec::new()
         } else {
             seq_y.seq.sep_pos.iter().map(|&p| p as u32).collect()
         };
         let sep_yrc_only_seps = seq_y_rc.is_some_and(|rc| rc.seq.specials_are_only_seps());
-        let sep_yrc: Vec<u32> = match seq_y_rc {
+        let sep_yrc = match seq_y_rc {
             Some(rc) if !sep_yrc_only_seps => rc.seq.sep_pos.iter().map(|&p| p as u32).collect(),
             _ => Vec::new(),
         };
-        let encode_iupac = |iupac: &[(u64, u8)]| -> Vec<u32> {
-            let mut out = Vec::with_capacity(iupac.len() * 2);
-            for &(p, b) in iupac {
-                out.push(p as u32);
-                out.push(b as u32);
-            }
-            out
-        };
-        let iupac_y = encode_iupac(&seq_y.seq.iupac);
-        let iupac_yrc = match seq_y_rc {
-            Some(rc) => encode_iupac(&rc.seq.iupac),
-            None => Vec::new(),
-        };
 
-        Ok(WgpuPreparedRef {
+        Ok(PreparedWgpuRef {
             len_y: seq_y.seq.len as u32,
+            wl,
+            spaced_mask,
+            soft_mask,
+            compare_reverse,
             shift_bits: idx.shift_bits,
             has_dropped: idx.has_dropped,
+            max_hits,
+            max_frags,
             buf_y,
             buf_y_rc,
             buf_bucket_off,
-            buf_keys,
+            buf_tags,
             buf_vals,
             buf_dropped_bitmap,
+            buf_hits,
+            buf_hit_count,
+            buf_out_frags,
+            buf_frag_count,
+            buf_q_params,
+            buf_e_params,
+            query_pipeline,
+            extend_pipeline,
             inv_y,
             sp_y,
             sp_yrc,
@@ -429,37 +399,22 @@ impl WgpuContext {
             sep_y_only_seps,
             sep_yrc,
             sep_yrc_only_seps,
-            iupac_y,
-            iupac_yrc,
-            query_pipeline,
-            extend_pipeline,
-            max_hits,
-            max_frags,
-            buf_hits,
-            buf_hit_count,
-            buf_out_frags,
-            buf_frag_count,
-            buf_q_params,
-            buf_e_params,
+            iupac_y: seq_y.seq.iupac.clone(),
+            iupac_yrc: seq_y_rc.map(|rc| rc.seq.iupac.clone()).unwrap_or_default(),
         })
     }
 
-    /// Query a genome or metagenomic read batch against a persistent GPU-resident `WgpuPreparedRef`.
     #[allow(clippy::too_many_arguments)]
-    pub fn query_prepared_ref(
+    pub fn run_prepared_query(
         &self,
+        prep: &PreparedWgpuRef,
         seq_x: &Genome,
-        prep: &WgpuPreparedRef,
-        wl: u32,
         min_len: u32,
         min_similarity: f32,
-        soft_mask: bool,
-        compare_reverse: bool,
         scoring: Scoring,
     ) -> Result<GpuRunStats, String> {
         const NONE_OFF: u32 = u32::MAX;
 
-        // Upload only the query batch (0.25 bytes/bp — 4x smaller than ASCII).
         let buf_x = self
             .device
             .create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -468,18 +423,21 @@ impl WgpuContext {
                 usage: wgpu::BufferUsages::STORAGE,
             });
 
-        // Pack invalid-seed bitmaps (X then cached Y) into a single storage buffer for query.wgsl.
-        let inv_x = seq_x.seq.invalid_seed_bitmap(soft_mask);
+        // Pack invalid-seed bitmaps (X then Y) with trailing zero sentinel words.
+        let inv_x = seq_x.seq.invalid_seed_bitmap(prep.soft_mask);
         let has_inv_x = inv_x.is_some();
         let has_inv_y = prep.inv_y.is_some();
-        let inv_cap = inv_x.as_ref().map_or(0, Vec::len) + prep.inv_y.as_ref().map_or(0, Vec::len);
+        let inv_cap = inv_x.as_ref().map_or(0, |v| v.len() + 1)
+            + prep.inv_y.as_ref().map_or(0, |v| v.len() + 1);
         let mut invalid_bm_data: Vec<u32> = Vec::with_capacity(inv_cap.max(1));
         if let Some(bm) = inv_x {
             invalid_bm_data.extend_from_slice(&bm);
+            invalid_bm_data.push(0);
         }
         let inv_y_word_off = invalid_bm_data.len() as u32;
         if let Some(ref bm) = prep.inv_y {
             invalid_bm_data.extend_from_slice(bm);
+            invalid_bm_data.push(0);
         }
         if invalid_bm_data.is_empty() {
             invalid_bm_data.push(0);
@@ -492,15 +450,17 @@ impl WgpuContext {
                 usage: wgpu::BufferUsages::STORAGE,
             });
 
-        // Pack special bitmaps (X, cached Y, cached Y_rc) into a single storage buffer for extend.wgsl.
+        // Pack special bitmaps (X, Y, Y_rc) with a trailing sentinel zero word after each slice
+        // so 16-bit unaligned reads in extend.wgsl never cross into an adjacent bitmap.
         let sp_x = seq_x.seq.special_bitmap();
-        let sp_cap = sp_x.as_ref().map_or(0, Vec::len)
-            + prep.sp_y.as_ref().map_or(0, Vec::len)
-            + prep.sp_yrc.as_ref().map_or(0, Vec::len);
-        let mut special_bm_data: Vec<u32> = Vec::with_capacity(sp_cap.max(1));
+        let sp_cap = sp_x.as_ref().map_or(0, |v| v.len() + 1)
+            + prep.sp_y.as_ref().map_or(0, |v| v.len() + 1)
+            + prep.sp_yrc.as_ref().map_or(0, |v| v.len() + 1);
+        let mut special_bm_data: Vec<u32> = Vec::with_capacity(sp_cap.max(2));
         let sp_x_off = if let Some(bm) = sp_x {
             let off = special_bm_data.len() as u32;
             special_bm_data.extend_from_slice(&bm);
+            special_bm_data.push(0);
             off
         } else {
             NONE_OFF
@@ -508,6 +468,7 @@ impl WgpuContext {
         let sp_y_off = if let Some(ref bm) = prep.sp_y {
             let off = special_bm_data.len() as u32;
             special_bm_data.extend_from_slice(bm);
+            special_bm_data.push(0);
             off
         } else {
             NONE_OFF
@@ -515,11 +476,13 @@ impl WgpuContext {
         let sp_yrc_off = if let Some(ref bm) = prep.sp_yrc {
             let off = special_bm_data.len() as u32;
             special_bm_data.extend_from_slice(bm);
+            special_bm_data.push(0);
             off
         } else {
             NONE_OFF
         };
         if special_bm_data.is_empty() {
+            special_bm_data.push(0);
             special_bm_data.push(0);
         }
         let buf_special_bm = self
@@ -530,10 +493,6 @@ impl WgpuContext {
                 usage: wgpu::BufferUsages::STORAGE,
             });
 
-        // Pack sparse SEQ_SEP and rare IUPAC metadata (X, cached Y, cached Y_rc).
-        // When a sequence's specials are exclusively SEQ_SEP (common for clean FASTQ read
-        // batches), pass `NONE_OFF` so extend.wgsl resolves SEQ_SEP in O(1) without uploading
-        // hundreds of thousands of separator positions.
         let x_only_seps = seq_x.seq.specials_are_only_seps();
         let meta_cap = (if x_only_seps {
             0
@@ -541,50 +500,44 @@ impl WgpuContext {
             seq_x.seq.sep_pos.len()
         }) + prep.sep_y.len()
             + prep.sep_yrc.len()
-            + seq_x.seq.iupac.len() * 2
-            + prep.iupac_y.len()
-            + prep.iupac_yrc.len();
+            + (seq_x.seq.iupac.len() + prep.iupac_y.len() + prep.iupac_yrc.len()) * 2;
         let mut meta_data: Vec<u32> = Vec::with_capacity(meta_cap.max(1));
-
-        let sep_x_off = meta_data.len() as u32;
-        let sep_x_len = if x_only_seps {
-            NONE_OFF
-        } else {
-            meta_data.extend(seq_x.seq.sep_pos.iter().map(|&p| p as u32));
-            seq_x.seq.sep_pos.len() as u32
+        let push_seps_u64 = |buf: &mut Vec<u32>, seps: &[u64]| -> (u32, u32) {
+            let off = buf.len() as u32;
+            buf.extend(seps.iter().map(|&p| p as u32));
+            (off, seps.len() as u32)
         };
-
-        let sep_y_off = meta_data.len() as u32;
-        let sep_y_len = if prep.sep_y_only_seps {
-            NONE_OFF
-        } else {
-            meta_data.extend_from_slice(&prep.sep_y);
-            prep.sep_y.len() as u32
+        let push_seps_u32 = |buf: &mut Vec<u32>, seps: &[u32]| -> (u32, u32) {
+            let off = buf.len() as u32;
+            buf.extend_from_slice(seps);
+            (off, seps.len() as u32)
         };
-
-        let sep_yrc_off = meta_data.len() as u32;
-        let sep_yrc_len = if prep.sep_yrc_only_seps {
-            NONE_OFF
-        } else {
-            meta_data.extend_from_slice(&prep.sep_yrc);
-            prep.sep_yrc.len() as u32
+        let push_iupac = |buf: &mut Vec<u32>, iupac: &[(u64, u8)]| -> (u32, u32) {
+            let off = buf.len() as u32;
+            for &(p, b) in iupac {
+                buf.push(p as u32);
+                buf.push(b as u32);
+            }
+            (off, iupac.len() as u32)
         };
-
-        let iupac_x_off = meta_data.len() as u32;
-        for &(p, b) in &seq_x.seq.iupac {
-            meta_data.push(p as u32);
-            meta_data.push(b as u32);
-        }
-        let iupac_x_len = seq_x.seq.iupac.len() as u32;
-
-        let iupac_y_off = meta_data.len() as u32;
-        meta_data.extend_from_slice(&prep.iupac_y);
-        let iupac_y_len = (prep.iupac_y.len() / 2) as u32;
-
-        let iupac_yrc_off = meta_data.len() as u32;
-        meta_data.extend_from_slice(&prep.iupac_yrc);
-        let iupac_yrc_len = (prep.iupac_yrc.len() / 2) as u32;
-
+        let (sep_x_off, sep_x_len) = if x_only_seps {
+            (meta_data.len() as u32, NONE_OFF)
+        } else {
+            push_seps_u64(&mut meta_data, &seq_x.seq.sep_pos)
+        };
+        let (sep_y_off, sep_y_len) = if prep.sep_y_only_seps {
+            (meta_data.len() as u32, NONE_OFF)
+        } else {
+            push_seps_u32(&mut meta_data, &prep.sep_y)
+        };
+        let (sep_yrc_off, sep_yrc_len) = if prep.sep_yrc_only_seps {
+            (meta_data.len() as u32, NONE_OFF)
+        } else {
+            push_seps_u32(&mut meta_data, &prep.sep_yrc)
+        };
+        let (iupac_x_off, iupac_x_len) = push_iupac(&mut meta_data, &seq_x.seq.iupac);
+        let (iupac_y_off, iupac_y_len) = push_iupac(&mut meta_data, &prep.iupac_y);
+        let (iupac_yrc_off, iupac_yrc_len) = push_iupac(&mut meta_data, &prep.iupac_yrc);
         if meta_data.is_empty() {
             meta_data.push(0);
         }
@@ -622,7 +575,7 @@ impl WgpuContext {
                 },
                 wgpu::BindGroupEntry {
                     binding: 5,
-                    resource: prep.buf_keys.as_entire_binding(),
+                    resource: prep.buf_tags.as_entire_binding(),
                 },
                 wgpu::BindGroupEntry {
                     binding: 6,
@@ -686,6 +639,7 @@ impl WgpuContext {
             ],
         });
 
+        let wl = prep.wl;
         let mut init_tile_bp: u32 = if wl <= 14 {
             1024 * 1024
         } else if wl <= 19 {
@@ -693,18 +647,19 @@ impl WgpuContext {
         } else {
             8 * 1024 * 1024
         };
-        if !soft_mask && init_tile_bp > 1024 * 1024 {
+        if !prep.soft_mask && init_tile_bp > 1024 * 1024 {
             init_tile_bp >>= 1;
         }
         let stride: u32 = 16;
         let len_x = seq_x.seq.len as u32;
         let len_y = prep.len_y;
-        let max_hits = prep.max_hits;
-        let max_frags = prep.max_frags;
-        let flags = u32::from(compare_reverse)
+        let is_spaced = prep.spaced_mask.is_some();
+        let seed_mask = prep.spaced_mask.unwrap_or(0u64);
+        let flags = u32::from(prep.compare_reverse)
             | (u32::from(prep.has_dropped) << 1)
             | (u32::from(has_inv_x) << 2)
-            | (u32::from(has_inv_y) << 3);
+            | (u32::from(has_inv_y) << 3)
+            | (u32::from(is_spaced) << 4);
         let sim_th_x100 = (min_similarity * 100.0).round().max(0.0) as u32;
 
         let mut raw_frags = Vec::new();
@@ -728,12 +683,12 @@ impl WgpuContext {
                 shift_bits: prep.shift_bits,
                 tile_start,
                 tile_end,
-                max_hits,
+                max_hits: prep.max_hits,
                 stride,
                 flags,
                 inv_y_word_off,
-                _pad0: 0,
-                _pad1: 0,
+                seed_mask_lo: seed_mask as u32,
+                seed_mask_hi: (seed_mask >> 32) as u32,
             };
             self.queue
                 .write_buffer(&prep.buf_q_params, 0, bytemuck::bytes_of(&q_params));
@@ -752,13 +707,13 @@ impl WgpuContext {
             self.queue.submit(Some(enc.finish()));
 
             let n_hits = self.read_u32_buffer(&prep.buf_hit_count);
-            if n_hits > max_hits && (tile_end - tile_start) > 1 {
+            if n_hits > prep.max_hits && (tile_end - tile_start) > 1 {
                 let mid = tile_start + (tile_end - tile_start) / 2;
                 tile_stack.push((mid, tile_end));
                 tile_stack.push((tile_start, mid));
                 continue;
             }
-            let n_hits = n_hits.min(max_hits);
+            let n_hits = n_hits.min(prep.max_hits);
 
             if n_hits > 0 {
                 let e_params = ExtendParams {
@@ -768,7 +723,7 @@ impl WgpuContext {
                     min_len,
                     sim_th_x100,
                     n_hits,
-                    max_frags,
+                    max_frags: prep.max_frags,
                     match_score: scoring.match_score as i32,
                     mismatch_penalty: scoring.mismatch_penalty as i32,
                     n_penalty: scoring.n_penalty as i32,
@@ -787,7 +742,7 @@ impl WgpuContext {
                     iupac_y_len,
                     iupac_yrc_off,
                     iupac_yrc_len,
-                    _pad0: 0,
+                    is_spaced: u32::from(is_spaced),
                     _pad1: 0,
                     _pad2: 0,
                 };
@@ -806,13 +761,13 @@ impl WgpuContext {
                 self.queue.submit(Some(enc.finish()));
 
                 let n_frags_raw = self.read_u32_buffer(&prep.buf_frag_count);
-                if n_frags_raw > max_frags && (tile_end - tile_start) > 1 {
+                if n_frags_raw > prep.max_frags && (tile_end - tile_start) > 1 {
                     let mid = tile_start + (tile_end - tile_start) / 2;
                     tile_stack.push((mid, tile_end));
                     tile_stack.push((tile_start, mid));
                     continue;
                 }
-                let n_frags = n_frags_raw.min(max_frags) as usize;
+                let n_frags = n_frags_raw.min(prep.max_frags) as usize;
                 if n_frags > 0 {
                     let tile_frags: Vec<FragOut> =
                         self.read_vec_buffer(&prep.buf_out_frags, n_frags);
@@ -830,31 +785,40 @@ impl WgpuContext {
             raw_frags,
         })
     }
+}
 
-    #[allow(clippy::too_many_arguments, dead_code)]
-    pub fn run_query_and_extend(
-        &self,
-        seq_x: &Genome,
-        seq_y: &Genome,
-        seq_y_rc: Option<&Genome>,
-        idx: &WgpuRefIndex,
-        wl: u32,
-        min_len: u32,
-        min_similarity: f32,
-        soft_mask: bool,
-        compare_reverse: bool,
-        scoring: Scoring,
-    ) -> Result<GpuRunStats, String> {
-        let prep = self.prepare_ref(seq_y, seq_y_rc, idx, soft_mask)?;
-        self.query_prepared_ref(
-            seq_x,
-            &prep,
-            wl,
-            min_len,
-            min_similarity,
-            soft_mask,
-            compare_reverse,
-            scoring,
-        )
-    }
+/// GPU-resident WGPU reference buffers + compiled pipelines reusable across multiple queries.
+pub struct PreparedWgpuRef {
+    len_y: u32,
+    wl: u32,
+    spaced_mask: Option<u64>,
+    soft_mask: bool,
+    compare_reverse: bool,
+    shift_bits: u32,
+    has_dropped: bool,
+    max_hits: u32,
+    max_frags: u32,
+    buf_y: wgpu::Buffer,
+    buf_y_rc: wgpu::Buffer,
+    buf_bucket_off: wgpu::Buffer,
+    buf_tags: wgpu::Buffer,
+    buf_vals: wgpu::Buffer,
+    buf_dropped_bitmap: wgpu::Buffer,
+    buf_hits: wgpu::Buffer,
+    buf_hit_count: wgpu::Buffer,
+    buf_out_frags: wgpu::Buffer,
+    buf_frag_count: wgpu::Buffer,
+    buf_q_params: wgpu::Buffer,
+    buf_e_params: wgpu::Buffer,
+    query_pipeline: wgpu::ComputePipeline,
+    extend_pipeline: wgpu::ComputePipeline,
+    inv_y: Option<Vec<u32>>,
+    sp_y: Option<Vec<u32>>,
+    sp_yrc: Option<Vec<u32>>,
+    sep_y: Vec<u32>,
+    sep_y_only_seps: bool,
+    sep_yrc: Vec<u32>,
+    sep_yrc_only_seps: bool,
+    iupac_y: Vec<(u64, u8)>,
+    iupac_yrc: Vec<(u64, u8)>,
 }

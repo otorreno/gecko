@@ -193,8 +193,8 @@ pub struct MetaArgs {
     #[arg(long, default_value_t = 0)]
     pub tie_margin: u64,
 
-    /// Maximum base pairs per streaming read batch (e.g. 32M, 64M, 256M).
-    #[arg(long, default_value = "64M", value_parser = parse_meta_byte_size)]
+    /// Maximum base pairs per streaming read batch (e.g. 4M, 8M, 32M, 64M).
+    #[arg(long, default_value = "8M", value_parser = parse_meta_byte_size)]
     pub batch_size: usize,
 
     /// Memory budget for CPU reference indexing before slab-streaming fallback (e.g. 2G, 8G).
@@ -324,102 +324,154 @@ pub fn run_meta(args: MetaArgs) -> Result<()> {
     std::fs::create_dir_all(&args.outdir)?;
     let mut sample_results: Vec<MetaSampleResult> = Vec::with_capacity(read_files.len());
 
-    // 3. Stream each metagenome sample in bounded batches through the prepared reference session.
-    //    A dedicated producer thread decompresses and 2-bit-packs batch i+1 concurrently while
-    //    the main thread runs GPU/CPU alignment + taxonomic accumulation on batch i (strictly
-    //    bounded to 2 batches in memory via a rendezvous sync_channel(0)).
-    for read_path in &read_files {
-        let sample_name = file_stem_name(read_path);
-        let t_sample = Instant::now();
-        let mut batch_reader = ReadBatchReader::open_with_options(
-            read_path,
-            meta_cfg.batch_bases,
-            meta_cfg.min_read_len,
-            meta_cfg.collect_assignments,
-        )
-        .with_context(|| format!("failed to open reads '{}'", read_path.display()))?;
+    // 3. Stream ALL metagenome samples in bounded batches through the prepared reference session.
+    //    A single persistent producer thread continuously decompresses and 2-bit-packs batches
+    //    across sample boundaries into a bounded `sync_channel(1)` while the main thread runs
+    //    GPU/CPU alignment, accumulation, and output writing — eliminating both intra-sample
+    //    and inter-sample cold-start stalls while capping in-flight RAM to <= 3 small batches.
+    enum StreamEvent {
+        Batch {
+            sample_idx: usize,
+            batch: Box<gecko_core::seq::ReadBatch>,
+        },
+        SampleEnd {
+            sample_idx: usize,
+        },
+    }
 
-        let mut acc = MetaSampleAccumulator::new(&sample_name, &meta_ref);
-        let mut query_secs = 0.0f64;
+    std::thread::scope(|scope| -> Result<()> {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<Result<StreamEvent>>(1);
+        let read_files_ref = &read_files;
+        let batch_bases = meta_cfg.batch_bases;
+        let min_read_len = meta_cfg.min_read_len;
+        let keep_ids = meta_cfg.collect_assignments;
 
-        std::thread::scope(|scope| -> Result<()> {
-            let (tx, rx) = std::sync::mpsc::sync_channel::<
-                gecko_core::error::Result<gecko_core::seq::ReadBatch>,
-            >(0);
-            let reader_handle = scope.spawn(move || {
+        let reader_handle = scope.spawn(move || {
+            for (sample_idx, read_path) in read_files_ref.iter().enumerate() {
+                let mut batch_reader = match ReadBatchReader::open_with_options(
+                    read_path,
+                    batch_bases,
+                    min_read_len,
+                    keep_ids,
+                )
+                .with_context(|| format!("failed to open reads '{}'", read_path.display()))
+                {
+                    Ok(r) => r,
+                    Err(e) => {
+                        let _ = tx.send(Err(e));
+                        return;
+                    }
+                };
                 loop {
                     match batch_reader.next_batch() {
                         Ok(Some(batch)) => {
-                            if tx.send(Ok(batch)).is_err() {
-                                break;
+                            if tx
+                                .send(Ok(StreamEvent::Batch {
+                                    sample_idx,
+                                    batch: Box::new(batch),
+                                }))
+                                .is_err()
+                            {
+                                return;
                             }
                         }
                         Ok(None) => break,
                         Err(e) => {
-                            let _ = tx.send(Err(e));
-                            break;
+                            let _ = tx.send(Err(e.into()));
+                            return;
                         }
                     }
                 }
-            });
-
-            for batch_res in rx {
-                let batch = batch_res?;
-                let t_q = Instant::now();
-                let cmp = session.query_batch(&batch.genome, &meta_cfg.compare)?;
-                query_secs += t_q.elapsed().as_secs_f64();
-                acc.ingest_batch(&batch, &meta_ref, cmp, &meta_cfg);
+                if tx.send(Ok(StreamEvent::SampleEnd { sample_idx })).is_err() {
+                    return;
+                }
             }
+        });
 
-            reader_handle
-                .join()
-                .map_err(|_| anyhow::anyhow!("read batch loader thread panicked"))?;
-            Ok(())
-        })?;
+        let mut active: Option<(usize, Instant, MetaSampleAccumulator, f64)> = None;
+        let mut next_sample_start = Instant::now();
 
-        let res = acc.finish(&meta_ref);
-        let sample_s = t_sample.elapsed().as_secs_f64();
-        let reads_per_s = if sample_s > 0.0 {
-            (res.reads_analyzed as f64) / sample_s
-        } else {
-            0.0
-        };
-        let mapped_pct = if res.reads_analyzed > 0 {
-            (res.mapped_reads as f64) * 100.0 / (res.reads_analyzed as f64)
-        } else {
-            0.0
-        };
-        let detected_taxa = res
-            .profiles
-            .iter()
-            .filter(|p| p.assigned_reads > 0.0)
-            .count();
+        for event_res in rx {
+            match event_res? {
+                StreamEvent::Batch { sample_idx, batch } => {
+                    let (_, _, acc, query_secs) = active.get_or_insert_with(|| {
+                        let sample_name = file_stem_name(&read_files[sample_idx]);
+                        (
+                            sample_idx,
+                            next_sample_start,
+                            MetaSampleAccumulator::new(&sample_name, &meta_ref),
+                            0.0f64,
+                        )
+                    });
+                    let t_q = Instant::now();
+                    let cmp = session.query_batch(&batch.genome, &meta_cfg.compare)?;
+                    *query_secs += t_q.elapsed().as_secs_f64();
+                    acc.ingest_batch(&batch, &meta_ref, cmp, &meta_cfg);
+                }
+                StreamEvent::SampleEnd { sample_idx } => {
+                    let read_path = &read_files[sample_idx];
+                    let (_, t_sample, acc, query_secs) = active.take().unwrap_or_else(|| {
+                        let sample_name = file_stem_name(read_path);
+                        (
+                            sample_idx,
+                            next_sample_start,
+                            MetaSampleAccumulator::new(&sample_name, &meta_ref),
+                            0.0f64,
+                        )
+                    });
 
-        eprintln!(
-            "[metagecko] Sample '{}': {}/{} reads mapped ({:.2}%, unique={}, multi={}), {} taxa detected, {} batches | {:.3}s ({:.0} reads/s, compute={:.3}s)",
-            res.sample_name,
-            res.mapped_reads,
-            res.reads_analyzed,
-            mapped_pct,
-            res.unique_mapped_reads,
-            res.multi_mapped_reads,
-            detected_taxa,
-            res.batches_processed,
-            sample_s,
-            reads_per_s,
-            query_secs
-        );
+                    let res = acc.finish(&meta_ref);
+                    let sample_s = t_sample.elapsed().as_secs_f64();
+                    let reads_per_s = if sample_s > 0.0 {
+                        (res.reads_analyzed as f64) / sample_s
+                    } else {
+                        0.0
+                    };
+                    let mapped_pct = if res.reads_analyzed > 0 {
+                        (res.mapped_reads as f64) * 100.0 / (res.reads_analyzed as f64)
+                    } else {
+                        0.0
+                    };
+                    let detected_taxa = res
+                        .profiles
+                        .iter()
+                        .filter(|p| p.assigned_reads > 0.0)
+                        .count();
 
-        write_sample_outputs(
-            &args.outdir,
-            read_path,
-            &meta_ref,
-            &res,
-            &meta_cfg,
-            &formats,
-        )?;
-        sample_results.push(res);
-    }
+                    eprintln!(
+                        "[metagecko] Sample '{}': {}/{} reads mapped ({:.2}%, unique={}, multi={}), {} taxa detected, {} batches | {:.3}s ({:.0} reads/s, compute={:.3}s)",
+                        res.sample_name,
+                        res.mapped_reads,
+                        res.reads_analyzed,
+                        mapped_pct,
+                        res.unique_mapped_reads,
+                        res.multi_mapped_reads,
+                        detected_taxa,
+                        res.batches_processed,
+                        sample_s,
+                        reads_per_s,
+                        query_secs
+                    );
+
+                    write_sample_outputs(
+                        &args.outdir,
+                        read_path,
+                        &meta_ref,
+                        &res,
+                        &meta_cfg,
+                        &formats,
+                    )?;
+                    sample_results.push(res);
+                    next_sample_start = Instant::now();
+                }
+            }
+        }
+
+        reader_handle
+            .join()
+            .map_err(|_| anyhow::anyhow!("read batch loader thread panicked"))?;
+        Ok(())
+    })?;
 
     // 4. Multi-sample comparative abundance matrices (G x M) when >= 2 samples
     if sample_results.len() >= 2 {

@@ -10,6 +10,7 @@ use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 
+use rayon::prelude::*;
 use serde::Serialize;
 
 use crate::error::{GeckoError, Result};
@@ -416,63 +417,82 @@ impl MetaSampleAccumulator {
         self.total_raw_hsps += result.fragments.len() as u64;
 
         let y_total = reference.genome.total_bases;
+        let records = &batch.genome.records;
+        let n_records = records.len();
 
-        // 1. Filter batch fragments by read coverage & identity, then group by batch-local seq_x.
-        let mut by_read: BTreeMap<usize, Vec<Fragment>> = BTreeMap::new();
-        for f in result.fragments {
-            let local_read_idx = f.seq_x as usize;
-            if local_read_idx >= batch.genome.records.len() {
-                continue;
-            }
-            let read_len = batch.genome.records[local_read_idx].len.max(1);
-            let read_cov = (f.length as f32) * 100.0 / (read_len as f32);
-            let ident_pct = (f.ident as f32) * 100.0 / (f.length.max(1) as f32);
-            if read_cov < config.min_read_coverage || ident_pct < config.min_identity {
-                continue;
-            }
-            by_read.entry(local_read_idx).or_default().push(f);
+        // 1. Filter batch fragments in place by read coverage & identity (zero extra allocations).
+        let mut frags = result.fragments;
+        if config.min_read_coverage > 0.0 || config.min_identity > 0.0 {
+            frags.retain(|f| {
+                let local_read_idx = f.seq_x as usize;
+                if local_read_idx >= n_records {
+                    return false;
+                }
+                let read_len = records[local_read_idx].len.max(1);
+                let read_cov = (f.length as f32) * 100.0 / (read_len as f32);
+                let ident_pct = (f.ident as f32) * 100.0 / (f.length.max(1) as f32);
+                read_cov >= config.min_read_coverage && ident_pct >= config.min_identity
+            });
+        } else {
+            frags.retain(|f| (f.seq_x as usize) < n_records);
         }
 
-        // 2. Resolve multi-mapping per read and accumulate exact per-genome metrics.
-        for (local_read_idx, mut hits) in by_read {
-            let read_rec = &batch.genome.records[local_read_idx];
+        // 2. Sort flat Vec<Fragment> by (seq_x, score desc, length desc, ident desc, seq_y, y_start)
+        //    in parallel — replaces BTreeMap<usize, Vec<Fragment>> (~600k heap allocs/batch -> 0).
+        let cmp_frag = |a: &Fragment, b: &Fragment| {
+            a.seq_x
+                .cmp(&b.seq_x)
+                .then_with(|| b.score.cmp(&a.score))
+                .then_with(|| b.length.cmp(&a.length))
+                .then_with(|| b.ident.cmp(&a.ident))
+                .then_with(|| a.seq_y.cmp(&b.seq_y))
+                .then_with(|| a.y_start.cmp(&b.y_start))
+        };
+        if frags.len() >= 8192 {
+            frags.par_sort_unstable_by(cmp_frag);
+        } else {
+            frags.sort_unstable_by(cmp_frag);
+        }
+
+        // 3. Scan contiguous per-read slices with a single reusable `hit_genomes` scratch Vec.
+        let mut hit_genomes: Vec<usize> = Vec::with_capacity(16);
+        let mut i = 0usize;
+        while i < frags.len() {
+            let local_read_idx = frags[i].seq_x as usize;
+            let mut j = i + 1;
+            while j < frags.len() && frags[j].seq_x as usize == local_read_idx {
+                j += 1;
+            }
+
+            let read_rec = &records[local_read_idx];
             let read_len = read_rec.len.max(1);
             let global_read_idx = batch.first_read_id + local_read_idx as u64;
 
-            // Deterministic ordering: highest score, then length, then identity, then genome_id, then y_start.
-            hits.sort_unstable_by(|a, b| {
-                b.score
-                    .cmp(&a.score)
-                    .then_with(|| b.length.cmp(&a.length))
-                    .then_with(|| b.ident.cmp(&a.ident))
-                    .then_with(|| a.seq_y.cmp(&b.seq_y))
-                    .then_with(|| a.y_start.cmp(&b.y_start))
-            });
-
-            let best_score = hits[0].score;
-            let selected: Vec<Fragment> = match config.multi_mapping {
-                MultiMappingMode::Best => {
-                    hits.truncate(1);
-                    hits
-                }
+            let best_score = frags[i].score;
+            let sel_end = match config.multi_mapping {
+                MultiMappingMode::Best => i + 1,
                 MultiMappingMode::Fractional => {
                     let cutoff = best_score.saturating_sub(config.tie_score_margin);
-                    hits.into_iter().filter(|h| h.score >= cutoff).collect()
+                    let mut k = i + 1;
+                    while k < j && frags[k].score >= cutoff {
+                        k += 1;
+                    }
+                    k
                 }
-                MultiMappingMode::All => hits,
+                MultiMappingMode::All => j,
             };
 
-            if selected.is_empty() {
-                continue;
-            }
+            let selected = &frags[i..sel_end];
 
-            // Collect distinct genomes hit by this read's selected alignments.
-            let mut hit_genomes: Vec<usize> = selected
-                .iter()
-                .map(|f| reference.genome_for_record(f.seq_y as usize))
-                .collect();
-            hit_genomes.sort_unstable();
-            hit_genomes.dedup();
+            // Collect distinct genomes hit by this read's selected alignments (zero heap alloc).
+            hit_genomes.clear();
+            for f in selected {
+                hit_genomes.push(reference.genome_for_record(f.seq_y as usize));
+            }
+            if hit_genomes.len() > 1 {
+                hit_genomes.sort_unstable();
+                hit_genomes.dedup();
+            }
 
             let n_genomes_hit = hit_genomes.len();
             let is_unique = n_genomes_hit == 1;
@@ -496,7 +516,7 @@ impl MetaSampleAccumulator {
             }
 
             // Record HSP-level coverage, intervals, assignments, and optional fragments.
-            for mut f in selected {
+            for f in selected {
                 let gid = reference.genome_for_record(f.seq_y as usize);
                 let gacc = &mut self.genomes[gid];
                 let ident_pct = (f.ident as f64) * 100.0 / (f.length.max(1) as f64);
@@ -550,10 +570,13 @@ impl MetaSampleAccumulator {
                 }
 
                 if config.collect_fragments {
-                    f.seq_x = global_read_idx;
-                    self.fragments.push(f);
+                    let mut frag_out = f.clone();
+                    frag_out.seq_x = global_read_idx;
+                    self.fragments.push(frag_out);
                 }
             }
+
+            i = j;
         }
     }
 
@@ -575,7 +598,7 @@ impl MetaSampleAccumulator {
 
         let mut profiles: Vec<GenomeProfile> = self
             .genomes
-            .into_iter()
+            .into_par_iter()
             .enumerate()
             .map(|(gid, mut acc)| {
                 let info = &reference.genomes[gid];

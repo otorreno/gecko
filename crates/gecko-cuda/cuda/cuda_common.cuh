@@ -164,9 +164,12 @@ __device__ __forceinline__ uint8_t base_2bit_to_ascii(uint32_t b) {
     return (b == 0U) ? (uint8_t)'A' : (b == 1U) ? (uint8_t)'C' : (b == 2U) ? (uint8_t)'G' : (uint8_t)'T';
 }
 
+#define GECKO_SPECIALS_ONLY_SEPS 0xFFFFFFFFU
+
 /* Called ONLY when is_bit_set(seq.special_bm, pos) is true. Returns 0 for SEQ_SEP,
  * uppercase IUPAC byte for rare ambiguity codes, or 'N' otherwise. */
 __device__ __forceinline__ uint8_t decode_special_byte(const GpuSeqView &seq, uint32_t pos) {
+    if (seq.n_seps == GECKO_SPECIALS_ONLY_SEPS) return 0U;
     if (seq.n_seps > 0U) {
         uint32_t lo = 0U, hi = seq.n_seps;
         while (lo < hi) {

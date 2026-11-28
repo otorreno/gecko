@@ -257,7 +257,7 @@ pub fn run_meta(args: MetaArgs) -> Result<()> {
     let ref_load_s = t_ref.elapsed().as_secs_f64();
 
     let t_prep = Instant::now();
-    let session = PreparedRefSession::prepare(
+    let mut session = PreparedRefSession::prepare(
         &meta_ref.genome,
         &meta_cfg.compare,
         args.backend,
@@ -278,23 +278,58 @@ pub fn run_meta(args: MetaArgs) -> Result<()> {
     std::fs::create_dir_all(&args.outdir)?;
     let mut sample_results: Vec<MetaSampleResult> = Vec::with_capacity(read_files.len());
 
-    // 3. Stream each metagenome sample in bounded batches through the prepared reference session
+    // 3. Stream each metagenome sample in bounded batches through the prepared reference session.
+    //    A dedicated producer thread decompresses and 2-bit-packs batch i+1 concurrently while
+    //    the main thread runs GPU/CPU alignment + taxonomic accumulation on batch i (strictly
+    //    bounded to 2 batches in memory via a rendezvous sync_channel(0)).
     for read_path in &read_files {
         let sample_name = file_stem_name(read_path);
         let t_sample = Instant::now();
-        let mut batch_reader =
-            ReadBatchReader::open(read_path, meta_cfg.batch_bases, meta_cfg.min_read_len)
-                .with_context(|| format!("failed to open reads '{}'", read_path.display()))?;
+        let mut batch_reader = ReadBatchReader::open_with_options(
+            read_path,
+            meta_cfg.batch_bases,
+            meta_cfg.min_read_len,
+            meta_cfg.collect_assignments,
+        )
+        .with_context(|| format!("failed to open reads '{}'", read_path.display()))?;
 
         let mut acc = MetaSampleAccumulator::new(&sample_name, &meta_ref);
         let mut query_secs = 0.0f64;
 
-        while let Some(batch) = batch_reader.next_batch()? {
-            let t_q = Instant::now();
-            let cmp = session.query_batch(&batch.genome, &meta_cfg.compare)?;
-            query_secs += t_q.elapsed().as_secs_f64();
-            acc.ingest_batch(&batch, &meta_ref, cmp, &meta_cfg);
-        }
+        std::thread::scope(|scope| -> Result<()> {
+            let (tx, rx) = std::sync::mpsc::sync_channel::<
+                gecko_core::error::Result<gecko_core::seq::ReadBatch>,
+            >(0);
+            let reader_handle = scope.spawn(move || {
+                loop {
+                    match batch_reader.next_batch() {
+                        Ok(Some(batch)) => {
+                            if tx.send(Ok(batch)).is_err() {
+                                break;
+                            }
+                        }
+                        Ok(None) => break,
+                        Err(e) => {
+                            let _ = tx.send(Err(e));
+                            break;
+                        }
+                    }
+                }
+            });
+
+            for batch_res in rx {
+                let batch = batch_res?;
+                let t_q = Instant::now();
+                let cmp = session.query_batch(&batch.genome, &meta_cfg.compare)?;
+                query_secs += t_q.elapsed().as_secs_f64();
+                acc.ingest_batch(&batch, &meta_ref, cmp, &meta_cfg);
+            }
+
+            reader_handle
+                .join()
+                .map_err(|_| anyhow::anyhow!("read batch loader thread panicked"))?;
+            Ok(())
+        })?;
 
         let res = acc.finish(&meta_ref);
         let sample_s = t_sample.elapsed().as_secs_f64();

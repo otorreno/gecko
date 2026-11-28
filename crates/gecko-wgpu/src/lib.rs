@@ -9,9 +9,51 @@ use gecko_core::formats::frags::Fragment;
 use gecko_core::pipeline::{CompareConfig, CompareResult, CompareStats};
 use gecko_core::seq::Genome;
 use gecko_core::stream::dedup_fragments;
+use rayon::prelude::*;
 
-use self::gpu::{WgpuContext, WgpuPreparedRef};
+use self::gpu::{FragOut, WgpuContext, WgpuPreparedRef};
 use self::index::WgpuRefIndex;
+
+#[inline]
+fn convert_wgpu_frag(
+    gf: &FragOut,
+    query: &Genome,
+    reference: &Genome,
+    ref_rc: Option<&Genome>,
+    n_seqs_y: u64,
+    match_sc: f64,
+) -> (bool, Fragment) {
+    let is_rev = gf.strand != 0;
+    let seq_x = query.seq_index_for_data_pos(gf.x_start as u64) as u64;
+    let seq_y_buf = if is_rev {
+        ref_rc.map_or(0, |rc| rc.seq_index_for_data_pos(gf.y_start as u64) as u64)
+    } else {
+        reference.seq_index_for_data_pos(gf.y_start as u64) as u64
+    };
+    let length = (gf.x_end - gf.x_start + 1) as u64;
+    let sim = ((gf.score as f64) * 100.0 / ((length as f64) * match_sc)) as f32;
+
+    let frag = Fragment {
+        diag: (gf.x_start as i64) - (gf.y_start as i64),
+        x_start: (gf.x_start as u64) - seq_x,
+        y_start: (gf.y_start as u64) - seq_y_buf,
+        x_end: (gf.x_end as u64) - seq_x,
+        y_end: (gf.y_end as u64) - seq_y_buf,
+        length,
+        ident: gf.ident as u64,
+        score: gf.score as u64,
+        similarity: sim,
+        seq_x,
+        seq_y: if is_rev {
+            n_seqs_y - seq_y_buf - 1
+        } else {
+            seq_y_buf
+        },
+        block: 0,
+        strand: if is_rev { 'r' } else { 'f' },
+    };
+    (is_rev, frag)
+}
 
 /// Summary of an available WGPU adapter.
 #[derive(Debug, Clone)]
@@ -146,55 +188,67 @@ impl<'a> WgpuRefSession<'a> {
             )
             .map_err(GeckoError::InvalidParameter)?;
 
-        let mut frags_f = Vec::new();
-        let mut frags_r = Vec::new();
-        let mut coverage = CoverageMatrix::new();
         let n_seqs_y = self.reference.num_records() as u64;
         let match_sc = config.scoring.match_score as f64;
+        let raw_slice = &gpu_stats.raw_frags;
+        let ref_rc = self.ref_rc.as_ref();
 
-        for gf in &gpu_stats.raw_frags {
-            let is_rev = gf.strand != 0;
-            let seq_x = query.seq_index_for_data_pos(gf.x_start as u64) as u64;
-            let seq_y_buf = if is_rev {
-                self.ref_rc
-                    .as_ref()
-                    .map_or(0, |rc| rc.seq_index_for_data_pos(gf.y_start as u64) as u64)
-            } else {
-                self.reference.seq_index_for_data_pos(gf.y_start as u64) as u64
-            };
-            let length = (gf.x_end - gf.x_start + 1) as u64;
-            let sim = ((gf.score as f64) * 100.0 / ((length as f64) * match_sc)) as f32;
-
-            coverage.record(length, sim);
-
-            let frag = Fragment {
-                diag: (gf.x_start as i64) - (gf.y_start as i64),
-                x_start: (gf.x_start as u64) - seq_x,
-                y_start: (gf.y_start as u64) - seq_y_buf,
-                x_end: (gf.x_end as u64) - seq_x,
-                y_end: (gf.y_end as u64) - seq_y_buf,
-                length,
-                ident: gf.ident as u64,
-                score: gf.score as u64,
-                similarity: sim,
-                seq_x,
-                seq_y: if is_rev {
-                    n_seqs_y - seq_y_buf - 1
-                } else {
-                    seq_y_buf
-                },
-                block: 0,
-                strand: if is_rev { 'r' } else { 'f' },
-            };
-            if is_rev {
-                frags_r.push(frag);
-            } else {
-                frags_f.push(frag);
+        let (mut frags_f, mut frags_r, coverage) = if raw_slice.len() >= 8192 {
+            let n_threads = rayon::current_num_threads().max(1);
+            let chunk_size = raw_slice.len().div_ceil(n_threads).max(4096);
+            let mut parts: Vec<(Vec<Fragment>, Vec<Fragment>, CoverageMatrix)> = raw_slice
+                .par_chunks(chunk_size)
+                .map(|chunk| {
+                    let mut local_f = Vec::with_capacity(chunk.len() / 2);
+                    let mut local_r = Vec::with_capacity(chunk.len() / 2);
+                    let mut local_cov = CoverageMatrix::new();
+                    for gf in chunk {
+                        let (is_rev, frag) = convert_wgpu_frag(
+                            gf,
+                            query,
+                            self.reference,
+                            ref_rc,
+                            n_seqs_y,
+                            match_sc,
+                        );
+                        local_cov.record(frag.length, frag.similarity);
+                        if is_rev {
+                            local_r.push(frag);
+                        } else {
+                            local_f.push(frag);
+                        }
+                    }
+                    (local_f, local_r, local_cov)
+                })
+                .collect();
+            let (mut ff, mut fr, mut cov) = parts.remove(0);
+            for (bf, br, bcov) in parts {
+                ff.extend(bf);
+                fr.extend(br);
+                cov.merge_from(&bcov);
             }
-        }
+            (ff, fr, cov)
+        } else {
+            let mut frags_f = Vec::with_capacity(raw_slice.len() / 2);
+            let mut frags_r = Vec::with_capacity(raw_slice.len() / 2);
+            let mut coverage = CoverageMatrix::new();
+            for gf in raw_slice {
+                let (is_rev, frag) =
+                    convert_wgpu_frag(gf, query, self.reference, ref_rc, n_seqs_y, match_sc);
+                coverage.record(frag.length, frag.similarity);
+                if is_rev {
+                    frags_r.push(frag);
+                } else {
+                    frags_f.push(frag);
+                }
+            }
+            (frags_f, frags_r, coverage)
+        };
 
-        dedup_fragments(&mut frags_f);
-        dedup_fragments(&mut frags_r);
+        rayon::join(
+            || dedup_fragments(&mut frags_f),
+            || dedup_fragments(&mut frags_r),
+        );
 
         let forward_fragments = frags_f.len() as u64;
         let reverse_fragments = frags_r.len() as u64;

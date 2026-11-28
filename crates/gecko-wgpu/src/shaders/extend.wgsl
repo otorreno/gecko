@@ -92,6 +92,9 @@ fn base_2bit_to_ascii(b: u32) -> u32 {
 }
 
 fn decode_special(pos: u32, sep_off: u32, sep_len: u32, iupac_off: u32, iupac_len: u32) -> u32 {
+    if (sep_len == NONE_OFF) {
+        return 0u; // Fast path: every special bit in this sequence is a SEQ_SEP
+    }
     if (sep_len > 0u) {
         var lo: u32 = 0u;
         var hi: u32 = sep_len;
@@ -181,16 +184,18 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                 fscore = fscore - mm_pen;
             }
         } else {
-            let cx = select(
-                base_2bit_to_ascii(base_2bit_x(px)),
-                decode_special(px, params.sep_x_off, params.sep_x_len, params.iupac_x_off, params.iupac_x_len),
-                sp_x
-            );
-            let cy = select(
-                base_2bit_to_ascii(base_2bit_y(py, is_rev)),
-                decode_special(py, sep_y_off, sep_y_len, iupac_y_off, iupac_y_len),
-                sp_y
-            );
+            var cx: u32 = 0u;
+            if (sp_x) {
+                cx = decode_special(px, params.sep_x_off, params.sep_x_len, params.iupac_x_off, params.iupac_x_len);
+            } else {
+                cx = base_2bit_to_ascii(base_2bit_x(px));
+            }
+            var cy: u32 = 0u;
+            if (sp_y) {
+                cy = decode_special(py, sep_y_off, sep_y_len, iupac_y_off, iupac_y_len);
+            } else {
+                cy = base_2bit_to_ascii(base_2bit_y(py, is_rev));
+            }
             if (cx == 0u || cy == 0u) {
                 break;
             }
@@ -240,16 +245,18 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                 fscore = fscore - mm_pen;
             }
         } else {
-            let cx = select(
-                base_2bit_to_ascii(base_2bit_x(px)),
-                decode_special(px, params.sep_x_off, params.sep_x_len, params.iupac_x_off, params.iupac_x_len),
-                sp_x
-            );
-            let cy = select(
-                base_2bit_to_ascii(base_2bit_y(py, is_rev)),
-                decode_special(py, sep_y_off, sep_y_len, iupac_y_off, iupac_y_len),
-                sp_y
-            );
+            var cx: u32 = 0u;
+            if (sp_x) {
+                cx = decode_special(px, params.sep_x_off, params.sep_x_len, params.iupac_x_off, params.iupac_x_len);
+            } else {
+                cx = base_2bit_to_ascii(base_2bit_x(px));
+            }
+            var cy: u32 = 0u;
+            if (sp_y) {
+                cy = decode_special(py, sep_y_off, sep_y_len, iupac_y_off, iupac_y_len);
+            } else {
+                cy = base_2bit_to_ascii(base_2bit_y(py, is_rev));
+            }
             if (cx == 0u || cy == 0u) {
                 break;
             }

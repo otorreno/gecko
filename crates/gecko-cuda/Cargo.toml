@@ -13,3 +13,4 @@ cuda-native = []
 
 [dependencies]
 gecko-core = { path = "../gecko-core" }
+rayon = "1"

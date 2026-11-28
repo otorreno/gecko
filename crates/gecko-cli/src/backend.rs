@@ -386,7 +386,7 @@ impl<'a> PreparedRefSession<'a> {
     }
 
     /// Query a metagenomic read batch against the prepared reference session.
-    pub fn query_batch(&self, batch: &Genome, config: &CompareConfig) -> Result<CompareResult> {
+    pub fn query_batch(&mut self, batch: &Genome, config: &CompareConfig) -> Result<CompareResult> {
         match self {
             #[cfg(feature = "cuda")]
             Self::Cuda { session, .. } => Ok(session.query(batch, config)?),

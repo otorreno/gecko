@@ -68,7 +68,7 @@ static int upload_packed_seq(const GeckoPackedSeqHost *src, GpuSeqBuf &dst) {
         }
     }
 
-    if (src->n_seps > 0 && src->sep_pos) {
+    if (src->n_seps != GECKO_SPECIALS_ONLY_SEPS && src->n_seps > 0 && src->sep_pos) {
         CUDA_CHECK(cudaMalloc(&dst.d_sep_pos, (size_t)src->n_seps * sizeof(uint32_t)));
         CUDA_CHECK(cudaMemcpy(dst.d_sep_pos, src->sep_pos, (size_t)src->n_seps * sizeof(uint32_t), cudaMemcpyHostToDevice));
     }
@@ -91,6 +91,143 @@ static void free_gpu_seq(GpuSeqBuf &s) {
     memset(&s, 0, sizeof(s));
 }
 
+/* Grow-only reusable GPU buffers for streaming query batches (zero per-batch cudaMalloc/cudaFree). */
+struct GpuSeqScratch {
+    uint64_t *d_bits;
+    size_t cap_bits_words;
+    uint32_t *d_special_bm;
+    size_t cap_special_words;
+    uint32_t *d_invalid_bm;
+    size_t cap_invalid_words;
+    uint32_t *d_sep_pos;
+    size_t cap_seps;
+    uint32_t *d_iupac_pos;
+    uint8_t  *d_iupac_byte;
+    size_t cap_iupac;
+};
+
+static void free_gpu_seq_scratch(GpuSeqScratch &sc) {
+    if (sc.d_bits) cudaFree(sc.d_bits);
+    if (sc.d_special_bm) cudaFree(sc.d_special_bm);
+    if (sc.d_invalid_bm) cudaFree(sc.d_invalid_bm);
+    if (sc.d_sep_pos) cudaFree(sc.d_sep_pos);
+    if (sc.d_iupac_pos) cudaFree(sc.d_iupac_pos);
+    if (sc.d_iupac_byte) cudaFree(sc.d_iupac_byte);
+    memset(&sc, 0, sizeof(sc));
+}
+
+static int upload_packed_seq_reusable(
+    const GeckoPackedSeqHost *src,
+    GpuSeqScratch &sc,
+    GpuSeqView &out_view
+) {
+    memset(&out_view, 0, sizeof(out_view));
+    out_view.len = src->len;
+    out_view.n_seps = src->n_seps;
+    out_view.n_iupac = src->n_iupac;
+
+    size_t bits_words = (size_t)((src->len + 31ULL) / 32ULL) + 2;
+    size_t copy_words = (src->bits_words < bits_words) ? (size_t)src->bits_words : bits_words;
+    if (bits_words > sc.cap_bits_words) {
+        if (sc.d_bits) {
+            cudaFree(sc.d_bits);
+            sc.d_bits = nullptr;
+            sc.cap_bits_words = 0;
+        }
+        CUDA_CHECK(cudaMalloc(&sc.d_bits, bits_words * sizeof(uint64_t)));
+        sc.cap_bits_words = bits_words;
+    }
+    if (copy_words > 0 && src->bits) {
+        CUDA_CHECK(cudaMemcpy(sc.d_bits, src->bits, copy_words * sizeof(uint64_t), cudaMemcpyHostToDevice));
+    }
+    if (bits_words > copy_words) {
+        CUDA_CHECK(cudaMemset(sc.d_bits + copy_words, 0, (bits_words - copy_words) * sizeof(uint64_t)));
+    }
+    out_view.bits = sc.d_bits;
+
+    size_t bm_words = (size_t)((src->len + 31ULL) / 32ULL) + 2;
+    size_t bm_copy = (src->bm_words < bm_words) ? (size_t)src->bm_words : bm_words;
+    if (src->special_bm) {
+        if (bm_words > sc.cap_special_words) {
+            if (sc.d_special_bm) {
+                cudaFree(sc.d_special_bm);
+                sc.d_special_bm = nullptr;
+                sc.cap_special_words = 0;
+            }
+            CUDA_CHECK(cudaMalloc(&sc.d_special_bm, bm_words * sizeof(uint32_t)));
+            sc.cap_special_words = bm_words;
+        }
+        if (bm_copy > 0) {
+            CUDA_CHECK(cudaMemcpy(sc.d_special_bm, src->special_bm, bm_copy * sizeof(uint32_t), cudaMemcpyHostToDevice));
+        }
+        if (bm_words > bm_copy) {
+            CUDA_CHECK(cudaMemset(sc.d_special_bm + bm_copy, 0, (bm_words - bm_copy) * sizeof(uint32_t)));
+        }
+        out_view.special_bm = sc.d_special_bm;
+    }
+
+    if (src->invalid_bm) {
+        if (src->invalid_bm == src->special_bm && out_view.special_bm) {
+            out_view.invalid_bm = out_view.special_bm;
+        } else {
+            if (bm_words > sc.cap_invalid_words) {
+                if (sc.d_invalid_bm) {
+                    cudaFree(sc.d_invalid_bm);
+                    sc.d_invalid_bm = nullptr;
+                    sc.cap_invalid_words = 0;
+                }
+                CUDA_CHECK(cudaMalloc(&sc.d_invalid_bm, bm_words * sizeof(uint32_t)));
+                sc.cap_invalid_words = bm_words;
+            }
+            if (bm_copy > 0) {
+                CUDA_CHECK(cudaMemcpy(sc.d_invalid_bm, src->invalid_bm, bm_copy * sizeof(uint32_t), cudaMemcpyHostToDevice));
+            }
+            if (bm_words > bm_copy) {
+                CUDA_CHECK(cudaMemset(sc.d_invalid_bm + bm_copy, 0, (bm_words - bm_copy) * sizeof(uint32_t)));
+            }
+            out_view.invalid_bm = sc.d_invalid_bm;
+        }
+    }
+
+    if (src->n_seps != GECKO_SPECIALS_ONLY_SEPS && src->n_seps > 0 && src->sep_pos) {
+        size_t need_seps = (size_t)src->n_seps;
+        if (need_seps > sc.cap_seps) {
+            if (sc.d_sep_pos) {
+                cudaFree(sc.d_sep_pos);
+                sc.d_sep_pos = nullptr;
+                sc.cap_seps = 0;
+            }
+            CUDA_CHECK(cudaMalloc(&sc.d_sep_pos, need_seps * sizeof(uint32_t)));
+            sc.cap_seps = need_seps;
+        }
+        CUDA_CHECK(cudaMemcpy(sc.d_sep_pos, src->sep_pos, need_seps * sizeof(uint32_t), cudaMemcpyHostToDevice));
+        out_view.sep_pos = sc.d_sep_pos;
+    }
+
+    if (src->n_iupac > 0 && src->iupac_pos && src->iupac_byte) {
+        size_t need_iupac = (size_t)src->n_iupac;
+        if (need_iupac > sc.cap_iupac) {
+            if (sc.d_iupac_pos) {
+                cudaFree(sc.d_iupac_pos);
+                sc.d_iupac_pos = nullptr;
+            }
+            if (sc.d_iupac_byte) {
+                cudaFree(sc.d_iupac_byte);
+                sc.d_iupac_byte = nullptr;
+            }
+            sc.cap_iupac = 0;
+            CUDA_CHECK(cudaMalloc(&sc.d_iupac_pos, need_iupac * sizeof(uint32_t)));
+            CUDA_CHECK(cudaMalloc(&sc.d_iupac_byte, need_iupac * sizeof(uint8_t)));
+            sc.cap_iupac = need_iupac;
+        }
+        CUDA_CHECK(cudaMemcpy(sc.d_iupac_pos, src->iupac_pos, need_iupac * sizeof(uint32_t), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(sc.d_iupac_byte, src->iupac_byte, need_iupac * sizeof(uint8_t), cudaMemcpyHostToDevice));
+        out_view.iupac_pos = sc.d_iupac_pos;
+        out_view.iupac_byte = sc.d_iupac_byte;
+    }
+    return 0;
+}
+
 struct GeckoCudaRefHandle {
     GpuSeqBuf seqY;
     GpuSeqBuf seqY_rc;
@@ -98,7 +235,44 @@ struct GeckoCudaRefHandle {
     bool soft_mask;
     bool compare_reverse;
     GpuRefIndex idx;
+
+    /* Persistent per-session tile scratch & reusable seqX buffers (allocated once). */
+    GpuSeqScratch seqX_scratch;
+    uint64_t *d_hits;
+    uint64_t *d_hits_sorted;
+    uint64_t *d_long_seeds;
+    uint8_t  *d_hit_flags;
+    GpuFrag  *d_out_frags;
+    uint32_t *d_hit_count;
+    uint32_t *d_filt_count;
+    uint32_t *d_long_count;
+    uint32_t *d_frag_count;
 };
+
+static void free_tile_scratch(GeckoCudaRefHandle *h) {
+    if (h->d_hits) { cudaFree(h->d_hits); h->d_hits = nullptr; }
+    if (h->d_hits_sorted) { cudaFree(h->d_hits_sorted); h->d_hits_sorted = nullptr; }
+    if (h->d_long_seeds) { cudaFree(h->d_long_seeds); h->d_long_seeds = nullptr; }
+    if (h->d_hit_flags) { cudaFree(h->d_hit_flags); h->d_hit_flags = nullptr; }
+    if (h->d_out_frags) { cudaFree(h->d_out_frags); h->d_out_frags = nullptr; }
+    if (h->d_hit_count) { cudaFree(h->d_hit_count); h->d_hit_count = nullptr; }
+    if (h->d_filt_count) { cudaFree(h->d_filt_count); h->d_filt_count = nullptr; }
+    if (h->d_long_count) { cudaFree(h->d_long_count); h->d_long_count = nullptr; }
+    if (h->d_frag_count) { cudaFree(h->d_frag_count); h->d_frag_count = nullptr; }
+}
+
+static int alloc_tile_scratch(GeckoCudaRefHandle *h) {
+    CUDA_CHECK(cudaMalloc(&h->d_hits, GECKO_MAX_TILE_HITS * sizeof(uint64_t)));
+    CUDA_CHECK(cudaMalloc(&h->d_hits_sorted, GECKO_MAX_TILE_HITS * sizeof(uint64_t)));
+    CUDA_CHECK(cudaMalloc(&h->d_long_seeds, GECKO_MAX_TILE_HITS * sizeof(uint64_t)));
+    CUDA_CHECK(cudaMalloc(&h->d_hit_flags, GECKO_MAX_TILE_HITS * sizeof(uint8_t)));
+    CUDA_CHECK(cudaMalloc(&h->d_out_frags, GECKO_MAX_TILE_FRAGS * sizeof(GpuFrag)));
+    CUDA_CHECK(cudaMalloc(&h->d_hit_count, sizeof(uint32_t)));
+    CUDA_CHECK(cudaMalloc(&h->d_filt_count, sizeof(uint32_t)));
+    CUDA_CHECK(cudaMalloc(&h->d_long_count, sizeof(uint32_t)));
+    CUDA_CHECK(cudaMalloc(&h->d_frag_count, sizeof(uint32_t)));
+    return 0;
+}
 
 struct GeckoCudaResult {
     GpuFrag *frags;
@@ -181,7 +355,7 @@ extern "C" GeckoCudaRefHandle *gecko_cuda_prepare_ref(
             h->seqY_rc.d_special_bm,
             ref_seq->len);
 
-        if (ref_seq->n_seps > 0 && ref_seq->sep_pos) {
+        if (ref_seq->n_seps != GECKO_SPECIALS_ONLY_SEPS && ref_seq->n_seps > 0 && ref_seq->sep_pos) {
             std::vector<uint32_t> rev_seps(ref_seq->n_seps);
             for (uint32_t k = 0; k < ref_seq->n_seps; k++) {
                 rev_seps[k] = (uint32_t)(ref_seq->len - 1ULL - ref_seq->sep_pos[ref_seq->n_seps - 1U - k]);
@@ -205,11 +379,19 @@ extern "C" GeckoCudaRefHandle *gecko_cuda_prepare_ref(
     }
 
     h->idx = gpu_build_ref_index(h->seqY.view(), wl, freq_limit);
+    if (alloc_tile_scratch(h) != 0) {
+        free_tile_scratch(h);
+        gpu_free_ref_index(h->idx);
+        free_gpu_seq(h->seqY);
+        free_gpu_seq(h->seqY_rc);
+        delete h;
+        return nullptr;
+    }
     return h;
 }
 
 extern "C" int gecko_cuda_query_and_extend(
-    const GeckoCudaRefHandle *h,
+    GeckoCudaRefHandle *h,
     const GeckoPackedSeqHost *query_seq,
     uint32_t min_len,
     float sim_th,
@@ -224,28 +406,11 @@ extern "C" int gecko_cuda_query_and_extend(
     out->index_valid = h->idx.n_valid;
     out->bucket_bits = h->idx.bucket_bits;
 
-    GpuSeqBuf seqX{};
-    if (upload_packed_seq(query_seq, seqX) != 0) {
-        free_gpu_seq(seqX);
+    GpuSeqView viewX{};
+    if (upload_packed_seq_reusable(query_seq, h->seqX_scratch, viewX) != 0) {
         return -1;
     }
 
-    uint64_t *d_hits = nullptr, *d_hits_sorted = nullptr, *d_long_seeds = nullptr;
-    uint8_t *d_hit_flags = nullptr;
-    uint32_t *d_hit_count = nullptr, *d_filt_count = nullptr, *d_long_count = nullptr, *d_frag_count = nullptr;
-    GpuFrag *d_out_frags = nullptr;
-
-    CUDA_CHECK(cudaMalloc(&d_hits, GECKO_MAX_TILE_HITS * sizeof(uint64_t)));
-    CUDA_CHECK(cudaMalloc(&d_hits_sorted, GECKO_MAX_TILE_HITS * sizeof(uint64_t)));
-    CUDA_CHECK(cudaMalloc(&d_long_seeds, GECKO_MAX_TILE_HITS * sizeof(uint64_t)));
-    CUDA_CHECK(cudaMalloc(&d_hit_flags, GECKO_MAX_TILE_HITS * sizeof(uint8_t)));
-    CUDA_CHECK(cudaMalloc(&d_out_frags, GECKO_MAX_TILE_FRAGS * sizeof(GpuFrag)));
-    CUDA_CHECK(cudaMalloc(&d_hit_count, sizeof(uint32_t)));
-    CUDA_CHECK(cudaMalloc(&d_filt_count, sizeof(uint32_t)));
-    CUDA_CHECK(cudaMalloc(&d_long_count, sizeof(uint32_t)));
-    CUDA_CHECK(cudaMalloc(&d_frag_count, sizeof(uint32_t)));
-
-    GpuSeqView viewX = seqX.view();
     GpuSeqView viewY = h->seqY.view();
     GpuSeqView viewY_rc = h->compare_reverse ? h->seqY_rc.view() : viewY;
 
@@ -284,7 +449,7 @@ extern "C" int gecko_cuda_query_and_extend(
             viewX, viewY, h->idx,
             h->wl, h->compare_reverse,
             tile_start, tile_end,
-            d_hits, d_hits_sorted, d_hit_flags, d_hit_count, d_filt_count,
+            h->d_hits, h->d_hits_sorted, h->d_hit_flags, h->d_hit_count, h->d_filt_count,
             (uint32_t)GECKO_MAX_TILE_HITS, raw_leftmax, hit_overflow);
         if (hit_overflow && (tile_end - tile_start) > 1) {
             uint64_t mid = tile_start + (tile_end - tile_start) / 2;
@@ -299,9 +464,9 @@ extern "C" int gecko_cuda_query_and_extend(
 
         bool frag_overflow = false;
         uint32_t n_frags = gpu_extend_tile_two_tier(
-            d_hits, n_filt, viewX, viewY, viewY_rc,
+            h->d_hits, n_filt, viewX, viewY, viewY_rc,
             h->wl, min_len, sim_th, match_score, mismatch_penalty, n_penalty,
-            d_long_seeds, d_long_count, d_out_frags, d_frag_count,
+            h->d_long_seeds, h->d_long_count, h->d_out_frags, h->d_frag_count,
             (uint32_t)GECKO_MAX_TILE_FRAGS, frag_overflow);
         if (frag_overflow && (tile_end - tile_start) > 1) {
             uint64_t mid = tile_start + (tile_end - tile_start) / 2;
@@ -315,22 +480,11 @@ extern "C" int gecko_cuda_query_and_extend(
 
         if (n_frags > 0) {
             tile_frags.resize(n_frags);
-            CUDA_CHECK(cudaMemcpy(tile_frags.data(), d_out_frags, (size_t)n_frags * sizeof(GpuFrag), cudaMemcpyDeviceToHost));
+            CUDA_CHECK(cudaMemcpy(tile_frags.data(), h->d_out_frags, (size_t)n_frags * sizeof(GpuFrag), cudaMemcpyDeviceToHost));
             all_frags.insert(all_frags.end(), tile_frags.begin(), tile_frags.end());
         }
     }
     CUDA_CHECK(cudaDeviceSynchronize());
-
-    free_gpu_seq(seqX);
-    CUDA_CHECK(cudaFree(d_hits));
-    CUDA_CHECK(cudaFree(d_hits_sorted));
-    CUDA_CHECK(cudaFree(d_long_seeds));
-    CUDA_CHECK(cudaFree(d_hit_flags));
-    CUDA_CHECK(cudaFree(d_out_frags));
-    CUDA_CHECK(cudaFree(d_hit_count));
-    CUDA_CHECK(cudaFree(d_filt_count));
-    CUDA_CHECK(cudaFree(d_long_count));
-    CUDA_CHECK(cudaFree(d_frag_count));
 
     if (!all_frags.empty()) {
         out->frags = (GpuFrag *)malloc(all_frags.size() * sizeof(GpuFrag));
@@ -343,6 +497,8 @@ extern "C" int gecko_cuda_query_and_extend(
 
 extern "C" void gecko_cuda_free_ref(GeckoCudaRefHandle *h) {
     if (!h) return;
+    free_tile_scratch(h);
+    free_gpu_seq_scratch(h->seqX_scratch);
     gpu_free_ref_index(h->idx);
     free_gpu_seq(h->seqY);
     free_gpu_seq(h->seqY_rc);

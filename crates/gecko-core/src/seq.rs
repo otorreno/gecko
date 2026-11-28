@@ -70,6 +70,14 @@ impl PackedSeq {
             + self.special_runs.capacity() * std::mem::size_of::<(u64, u64)>()
     }
 
+    /// Returns `true` when every set bit in `special_bitmap()` is guaranteed to be a `SEQ_SEP`
+    /// (zero `'N'` runs and zero rare IUPAC bytes). Allows O(1) read-boundary termination on
+    /// CPU, CUDA, and WGPU without uploading or binary-searching `sep_pos`.
+    #[inline(always)]
+    pub fn specials_are_only_seps(&self) -> bool {
+        self.n_runs.is_empty() && self.iupac.is_empty() && !self.sep_pos.is_empty()
+    }
+
     /// Return the 2-bit base value (`0..=3`) at coordinate `pos`.
     #[inline(always)]
     pub fn base_2bit(&self, pos: usize) -> u8 {
@@ -1327,9 +1335,9 @@ pub fn file_stem_name(path: &Path) -> String {
 }
 
 /// Helper to read a file that might be gzip-compressed.
-pub fn open_maybe_gz(path: &Path) -> Result<Box<dyn Read>> {
+pub fn open_maybe_gz(path: &Path) -> Result<Box<dyn Read + Send>> {
     let file = File::open(path)?;
-    let mut reader = BufReader::with_capacity(1 << 16, file);
+    let mut reader = BufReader::with_capacity(256 << 10, file);
     let is_gz = {
         let buf = reader.fill_buf()?;
         buf.len() >= 2 && buf[0] == 0x1f && buf[1] == 0x8b
@@ -1356,6 +1364,14 @@ fn trim_eol(line: &mut Vec<u8>) {
     }
 }
 
+#[inline(always)]
+fn trim_cr(mut s: &[u8]) -> &[u8] {
+    while let Some(&b'\r') = s.last() {
+        s = &s[..s.len() - 1];
+    }
+    s
+}
+
 /// A single bounded-memory batch of metagenomic reads ready for CPU/CUDA/WGPU querying.
 #[derive(Debug, Clone)]
 pub struct ReadBatch {
@@ -1376,20 +1392,34 @@ pub struct ReadBatch {
 /// bounded on multi-gigabyte metagenomes and ensuring every batch fits comfortably inside
 /// GPU `u32` coordinate limits (`< 2.14 Gbp`) on CUDA and WGPU backends.
 pub struct ReadBatchReader {
-    reader: BufReader<Box<dyn Read>>,
+    reader: BufReader<Box<dyn Read + Send>>,
     sample_name: String,
     path: std::path::PathBuf,
     is_fastq: bool,
     max_batch_bases: usize,
     min_read_len: u64,
+    keep_ids: bool,
     next_read_id: u64,
     pending_fasta_header: Option<Vec<u8>>,
     eof: bool,
 }
 
 impl ReadBatchReader {
-    /// Open a plain or gzipped FASTA/FASTQ metagenome file for chunked batch streaming.
+    /// Open a plain or gzipped FASTA/FASTQ metagenome file for chunked batch streaming
+    /// (retaining per-read ID/header strings).
     pub fn open(path: impl AsRef<Path>, max_batch_bases: usize, min_read_len: u64) -> Result<Self> {
+        Self::open_with_options(path, max_batch_bases, min_read_len, true)
+    }
+
+    /// Open a plain or gzipped FASTA/FASTQ metagenome file with explicit control over whether
+    /// per-read ID/header `String`s are allocated (`keep_ids = false` eliminates ~2 heap
+    /// allocations per read when only taxonomic abundance/JSON outputs are requested).
+    pub fn open_with_options(
+        path: impl AsRef<Path>,
+        max_batch_bases: usize,
+        min_read_len: u64,
+        keep_ids: bool,
+    ) -> Result<Self> {
         let path_ref = path.as_ref();
         let raw = open_maybe_gz(path_ref)?;
         let mut reader = BufReader::with_capacity(4 << 20, raw);
@@ -1402,6 +1432,7 @@ impl ReadBatchReader {
             is_fastq,
             max_batch_bases: max_batch_bases.max(1024),
             min_read_len,
+            keep_ids,
             next_read_id: 0,
             pending_fasta_header: None,
             eof: first.is_none(),
@@ -1421,19 +1452,117 @@ impl ReadBatchReader {
     }
 
     fn next_fastq_batch(&mut self) -> Result<Option<ReadBatch>> {
-        let mut builder = PackedSeqBuilder::with_capacity_bases(self.max_batch_bases.min(8 << 20));
-        let mut records: Vec<SeqRecord> = Vec::new();
+        let mut builder = PackedSeqBuilder::with_capacity_bases(self.max_batch_bases);
+        let mut records: Vec<SeqRecord> =
+            Vec::with_capacity((self.max_batch_bases / 150).min(1 << 20));
         let mut total_bases = 0u64;
         let first_read_id = self.next_read_id;
         let mut raw_reads = 0u64;
         let mut short_skipped = 0u64;
+        let keep_ids = self.keep_ids;
 
+        // Fallback scratch buffers used only for records straddling a 4 MiB BufReader boundary.
         let mut header_line = Vec::with_capacity(256);
         let mut seq_line = Vec::with_capacity(512);
         let mut plus_line = Vec::with_capacity(64);
         let mut qual_line = Vec::with_capacity(512);
 
-        loop {
+        'batch: loop {
+            // Fast path: scan complete 4-line FASTQ records directly inside the 4 MiB BufReader
+            // buffer using SIMD `memchr::memchr` (zero per-line copies, zero `read_until` calls).
+            let consumed = {
+                let buf = self.reader.fill_buf()?;
+                if buf.is_empty() {
+                    self.eof = true;
+                    break 'batch;
+                }
+                let mut pos = 0usize;
+                let n = buf.len();
+                while pos < n {
+                    // Skip blank lines between records.
+                    if buf[pos] == b'\n' || buf[pos] == b'\r' {
+                        pos += 1;
+                        continue;
+                    }
+                    // Locate all 4 newlines of this FASTQ record inside the current buffer slice.
+                    let Some(nl1_rel) = memchr::memchr(b'\n', &buf[pos..]) else {
+                        break;
+                    };
+                    let nl1 = pos + nl1_rel;
+                    let s2 = nl1 + 1;
+                    let Some(nl2_rel) = memchr::memchr(b'\n', &buf[s2..]) else {
+                        break;
+                    };
+                    let nl2 = s2 + nl2_rel;
+                    let s3 = nl2 + 1;
+                    let Some(nl3_rel) = memchr::memchr(b'\n', &buf[s3..]) else {
+                        break;
+                    };
+                    let nl3 = s3 + nl3_rel;
+                    let s4 = nl3 + 1;
+                    let Some(nl4_rel) = memchr::memchr(b'\n', &buf[s4..]) else {
+                        break;
+                    };
+                    let nl4 = s4 + nl4_rel;
+
+                    let hdr_slice = trim_cr(&buf[pos..nl1]);
+                    if hdr_slice.is_empty() || hdr_slice[0] != b'@' {
+                        return Err(GeckoError::InvalidFasta {
+                            path: self.path.clone(),
+                            message: format!(
+                                "expected '@' at start of FASTQ record, found '{}'",
+                                hdr_slice.first().copied().unwrap_or(b' ') as char
+                            ),
+                        });
+                    }
+                    let seq_slice = trim_cr(&buf[s2..nl2]);
+                    pos = nl4 + 1;
+
+                    raw_reads += 1;
+                    if (seq_slice.len() as u64) < self.min_read_len {
+                        short_skipped += 1;
+                        continue;
+                    }
+                    if !records.is_empty() {
+                        builder.push_sep();
+                    }
+                    let (id, header) = if keep_ids {
+                        let hdr = String::from_utf8_lossy(&hdr_slice[1..])
+                            .trim_start()
+                            .to_string();
+                        let rid = hdr.split_whitespace().next().unwrap_or("").to_string();
+                        (rid, hdr)
+                    } else {
+                        (String::new(), String::new())
+                    };
+                    let start_with_sep = builder.len as u64;
+                    let added = builder.push_fasta_bytes(seq_slice);
+                    records.push(SeqRecord {
+                        id,
+                        header,
+                        start_with_sep,
+                        start_no_sep: total_bases,
+                        len: added,
+                    });
+                    total_bases += added;
+
+                    if builder.len >= self.max_batch_bases {
+                        break;
+                    }
+                }
+                pos
+            };
+
+            if consumed > 0 {
+                self.reader.consume(consumed);
+                if builder.len >= self.max_batch_bases {
+                    break 'batch;
+                }
+                continue;
+            }
+
+            // Slow path: a single FASTQ record straddles the 4 MiB buffer boundary or lacks a
+            // trailing newline at EOF — parse exactly one record via `read_until`.
             header_line.clear();
             let n = self.reader.read_until(b'\n', &mut header_line)?;
             if n == 0 {
@@ -1478,10 +1607,15 @@ impl ReadBatchReader {
             if !records.is_empty() {
                 builder.push_sep();
             }
-            let header = String::from_utf8_lossy(&header_line[1..])
-                .trim_start()
-                .to_string();
-            let id = header.split_whitespace().next().unwrap_or("").to_string();
+            let (id, header) = if keep_ids {
+                let hdr = String::from_utf8_lossy(&header_line[1..])
+                    .trim_start()
+                    .to_string();
+                let rid = hdr.split_whitespace().next().unwrap_or("").to_string();
+                (rid, hdr)
+            } else {
+                (String::new(), String::new())
+            };
             let start_with_sep = builder.len as u64;
             let added = builder.push_fasta_bytes(&seq_line);
             records.push(SeqRecord {
@@ -1517,12 +1651,14 @@ impl ReadBatchReader {
     }
 
     fn next_fasta_batch(&mut self) -> Result<Option<ReadBatch>> {
-        let mut builder = PackedSeqBuilder::with_capacity_bases(self.max_batch_bases.min(8 << 20));
-        let mut records: Vec<SeqRecord> = Vec::new();
+        let mut builder = PackedSeqBuilder::with_capacity_bases(self.max_batch_bases);
+        let mut records: Vec<SeqRecord> =
+            Vec::with_capacity((self.max_batch_bases / 150).min(1 << 20));
         let mut total_bases = 0u64;
         let first_read_id = self.next_read_id;
         let mut raw_reads = 0u64;
         let mut short_skipped = 0u64;
+        let keep_ids = self.keep_ids;
 
         let mut line = Vec::with_capacity(512);
         let mut cur_header: Option<Vec<u8>> = self.pending_fasta_header.take();
@@ -1531,6 +1667,7 @@ impl ReadBatchReader {
         let flush_record = |header_bytes: &[u8],
                             seq_bytes: &[u8],
                             min_read_len: u64,
+                            keep_ids: bool,
                             builder: &mut PackedSeqBuilder,
                             records: &mut Vec<SeqRecord>,
                             total_bases: &mut u64,
@@ -1544,10 +1681,15 @@ impl ReadBatchReader {
             if !records.is_empty() {
                 builder.push_sep();
             }
-            let header = String::from_utf8_lossy(header_bytes)
-                .trim_start()
-                .to_string();
-            let id = header.split_whitespace().next().unwrap_or("").to_string();
+            let (id, header) = if keep_ids {
+                let hdr = String::from_utf8_lossy(header_bytes)
+                    .trim_start()
+                    .to_string();
+                let rid = hdr.split_whitespace().next().unwrap_or("").to_string();
+                (rid, hdr)
+            } else {
+                (String::new(), String::new())
+            };
             let start_with_sep = builder.len as u64;
             let added = builder.push_fasta_bytes(seq_bytes);
             records.push(SeqRecord {
@@ -1570,6 +1712,7 @@ impl ReadBatchReader {
                         &hdr,
                         &cur_seq,
                         self.min_read_len,
+                        keep_ids,
                         &mut builder,
                         &mut records,
                         &mut total_bases,
@@ -1589,6 +1732,7 @@ impl ReadBatchReader {
                         &hdr,
                         &cur_seq,
                         self.min_read_len,
+                        keep_ids,
                         &mut builder,
                         &mut records,
                         &mut total_bases,
@@ -1601,7 +1745,11 @@ impl ReadBatchReader {
                         break;
                     }
                 }
-                cur_header = Some(line[1..].to_vec());
+                cur_header = Some(if keep_ids {
+                    line[1..].to_vec()
+                } else {
+                    Vec::new()
+                });
             } else {
                 if cur_header.is_none() {
                     return Err(GeckoError::InvalidFasta {
@@ -1804,5 +1952,52 @@ mod tests {
             assert_eq!(s_simd.iupac, s_scalar.iupac);
             assert_eq!(s_simd.special_runs, s_scalar.special_runs);
         }
+    }
+
+    #[test]
+    fn fast_fastq_batch_reader_and_specials_only_seps() {
+        let dir = tempfile::tempdir().unwrap();
+        let fq_path = dir.path().join("reads.fastq");
+        let s1 = "ACGTACGTACGT".repeat(50); // 600 bp
+        let s2 = "TGCATGCATGCA".repeat(50); // 600 bp
+        let s3 = "GGGGCCCCAAAA".repeat(50); // 600 bp
+        let q = "I".repeat(600);
+        // Mix LF, CRLF, short read (< 10 bp), and final record without trailing newline.
+        let fq = format!(
+            "@r1 desc one\r\n{s1}\r\n+\r\n{q}\r\n\
+             @r_short\nACGT\n+\nIIII\n\
+             @r2 desc two\n{s2}\n+\n{q}\n\
+             @r3_no_nl\n{s3}\n+\n{q}"
+        );
+        std::fs::write(&fq_path, fq).unwrap();
+
+        let mut r_keep = ReadBatchReader::open_with_options(&fq_path, 1024, 10, true).unwrap();
+        let b1 = r_keep.next_batch().unwrap().unwrap();
+        let b2 = r_keep.next_batch().unwrap().unwrap();
+        assert!(r_keep.next_batch().unwrap().is_none());
+        assert_eq!(b1.genome.records.len(), 2);
+        assert_eq!(b1.short_reads_skipped, 1);
+        assert_eq!(b1.genome.records[0].id, "r1");
+        assert_eq!(b1.genome.records[1].id, "r2");
+        assert!(b1.genome.seq.specials_are_only_seps());
+        assert_eq!(b2.genome.records.len(), 1);
+        assert_eq!(b2.genome.records[0].id, "r3_no_nl");
+        assert!(!b2.genome.seq.specials_are_only_seps()); // single record, no separators
+
+        let mut r_noids = ReadBatchReader::open_with_options(&fq_path, 1024, 10, false).unwrap();
+        let nb1 = r_noids.next_batch().unwrap().unwrap();
+        let nb2 = r_noids.next_batch().unwrap().unwrap();
+        assert!(r_noids.next_batch().unwrap().is_none());
+        assert_eq!(nb1.genome.seq.bits, b1.genome.seq.bits);
+        assert_eq!(nb1.genome.seq.sep_pos, b1.genome.seq.sep_pos);
+        assert!(nb1.genome.records.iter().all(|r| r.id.is_empty()));
+        assert_eq!(nb2.genome.seq.bits, b2.genome.seq.bits);
+        assert!(nb2.genome.records[0].id.is_empty());
+
+        // Adding an N or IUPAC base disables `specials_are_only_seps()`.
+        let g_n = Genome::from_records("gn", [("a", b"ACGTNACGT"), ("b", b"TGCATGCAT")]);
+        assert!(!g_n.seq.specials_are_only_seps());
+        let g_iupac = Genome::from_records("gi", [("a", b"ACGTRACGT"), ("b", b"TGCATGCAT")]);
+        assert!(!g_iupac.seq.specials_are_only_seps());
     }
 }

@@ -223,7 +223,9 @@ pub struct WgpuPreparedRef {
     sp_y: Option<Vec<u32>>,
     sp_yrc: Option<Vec<u32>>,
     sep_y: Vec<u32>,
+    sep_y_only_seps: bool,
     sep_yrc: Vec<u32>,
+    sep_yrc_only_seps: bool,
     iupac_y: Vec<u32>,
     iupac_yrc: Vec<u32>,
     query_pipeline: wgpu::ComputePipeline,
@@ -385,10 +387,16 @@ impl WgpuContext {
         let inv_y = seq_y.seq.invalid_seed_bitmap(soft_mask);
         let sp_y = seq_y.seq.special_bitmap();
         let sp_yrc = seq_y_rc.and_then(|rc| rc.seq.special_bitmap());
-        let sep_y: Vec<u32> = seq_y.seq.sep_pos.iter().map(|&p| p as u32).collect();
+        let sep_y_only_seps = seq_y.seq.specials_are_only_seps();
+        let sep_y: Vec<u32> = if sep_y_only_seps {
+            Vec::new()
+        } else {
+            seq_y.seq.sep_pos.iter().map(|&p| p as u32).collect()
+        };
+        let sep_yrc_only_seps = seq_y_rc.is_some_and(|rc| rc.seq.specials_are_only_seps());
         let sep_yrc: Vec<u32> = match seq_y_rc {
-            Some(rc) => rc.seq.sep_pos.iter().map(|&p| p as u32).collect(),
-            None => Vec::new(),
+            Some(rc) if !sep_yrc_only_seps => rc.seq.sep_pos.iter().map(|&p| p as u32).collect(),
+            _ => Vec::new(),
         };
         let encode_iupac = |iupac: &[(u64, u8)]| -> Vec<u32> {
             let mut out = Vec::with_capacity(iupac.len() * 2);
@@ -418,7 +426,9 @@ impl WgpuContext {
             sp_y,
             sp_yrc,
             sep_y,
+            sep_y_only_seps,
             sep_yrc,
+            sep_yrc_only_seps,
             iupac_y,
             iupac_yrc,
             query_pipeline,
@@ -462,7 +472,8 @@ impl WgpuContext {
         let inv_x = seq_x.seq.invalid_seed_bitmap(soft_mask);
         let has_inv_x = inv_x.is_some();
         let has_inv_y = prep.inv_y.is_some();
-        let mut invalid_bm_data: Vec<u32> = Vec::new();
+        let inv_cap = inv_x.as_ref().map_or(0, Vec::len) + prep.inv_y.as_ref().map_or(0, Vec::len);
+        let mut invalid_bm_data: Vec<u32> = Vec::with_capacity(inv_cap.max(1));
         if let Some(bm) = inv_x {
             invalid_bm_data.extend_from_slice(&bm);
         }
@@ -482,8 +493,12 @@ impl WgpuContext {
             });
 
         // Pack special bitmaps (X, cached Y, cached Y_rc) into a single storage buffer for extend.wgsl.
-        let mut special_bm_data: Vec<u32> = Vec::new();
-        let sp_x_off = if let Some(bm) = seq_x.seq.special_bitmap() {
+        let sp_x = seq_x.seq.special_bitmap();
+        let sp_cap = sp_x.as_ref().map_or(0, Vec::len)
+            + prep.sp_y.as_ref().map_or(0, Vec::len)
+            + prep.sp_yrc.as_ref().map_or(0, Vec::len);
+        let mut special_bm_data: Vec<u32> = Vec::with_capacity(sp_cap.max(1));
+        let sp_x_off = if let Some(bm) = sp_x {
             let off = special_bm_data.len() as u32;
             special_bm_data.extend_from_slice(&bm);
             off
@@ -516,18 +531,44 @@ impl WgpuContext {
             });
 
         // Pack sparse SEQ_SEP and rare IUPAC metadata (X, cached Y, cached Y_rc).
-        let mut meta_data: Vec<u32> = Vec::new();
+        // When a sequence's specials are exclusively SEQ_SEP (common for clean FASTQ read
+        // batches), pass `NONE_OFF` so extend.wgsl resolves SEQ_SEP in O(1) without uploading
+        // hundreds of thousands of separator positions.
+        let x_only_seps = seq_x.seq.specials_are_only_seps();
+        let meta_cap = (if x_only_seps {
+            0
+        } else {
+            seq_x.seq.sep_pos.len()
+        }) + prep.sep_y.len()
+            + prep.sep_yrc.len()
+            + seq_x.seq.iupac.len() * 2
+            + prep.iupac_y.len()
+            + prep.iupac_yrc.len();
+        let mut meta_data: Vec<u32> = Vec::with_capacity(meta_cap.max(1));
+
         let sep_x_off = meta_data.len() as u32;
-        meta_data.extend(seq_x.seq.sep_pos.iter().map(|&p| p as u32));
-        let sep_x_len = seq_x.seq.sep_pos.len() as u32;
+        let sep_x_len = if x_only_seps {
+            NONE_OFF
+        } else {
+            meta_data.extend(seq_x.seq.sep_pos.iter().map(|&p| p as u32));
+            seq_x.seq.sep_pos.len() as u32
+        };
 
         let sep_y_off = meta_data.len() as u32;
-        meta_data.extend_from_slice(&prep.sep_y);
-        let sep_y_len = prep.sep_y.len() as u32;
+        let sep_y_len = if prep.sep_y_only_seps {
+            NONE_OFF
+        } else {
+            meta_data.extend_from_slice(&prep.sep_y);
+            prep.sep_y.len() as u32
+        };
 
         let sep_yrc_off = meta_data.len() as u32;
-        meta_data.extend_from_slice(&prep.sep_yrc);
-        let sep_yrc_len = prep.sep_yrc.len() as u32;
+        let sep_yrc_len = if prep.sep_yrc_only_seps {
+            NONE_OFF
+        } else {
+            meta_data.extend_from_slice(&prep.sep_yrc);
+            prep.sep_yrc.len() as u32
+        };
 
         let iupac_x_off = meta_data.len() as u32;
         for &(p, b) in &seq_x.seq.iupac {

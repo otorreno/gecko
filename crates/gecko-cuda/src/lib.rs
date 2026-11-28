@@ -34,8 +34,11 @@ mod ffi {
     use gecko_core::pipeline::{CompareConfig, CompareResult, CompareStats};
     use gecko_core::seq::Genome;
     use gecko_core::stream::dedup_fragments;
+    use rayon::prelude::*;
 
     use super::CudaDeviceInfo;
+
+    const SPECIALS_ONLY_SEPS: u32 = u32::MAX;
 
     #[repr(C)]
     pub struct GeckoCudaRefHandle {
@@ -91,6 +94,7 @@ mod ffi {
         invalid_bm: Option<Vec<u32>>,
         alias_invalid_to_special: bool,
         sep_pos: Vec<u32>,
+        specials_only_seps: bool,
         iupac_pos: Vec<u32>,
         iupac_byte: Vec<u8>,
         len: u64,
@@ -106,7 +110,12 @@ mod ffi {
             } else {
                 seq.invalid_seed_bitmap(soft_mask)
             };
-            let sep_pos: Vec<u32> = seq.sep_pos.iter().map(|&p| p as u32).collect();
+            let specials_only_seps = seq.specials_are_only_seps();
+            let sep_pos: Vec<u32> = if specials_only_seps {
+                Vec::new()
+            } else {
+                seq.sep_pos.iter().map(|&p| p as u32).collect()
+            };
             let mut iupac_pos = Vec::with_capacity(seq.iupac.len());
             let mut iupac_byte = Vec::with_capacity(seq.iupac.len());
             for &(p, b) in &seq.iupac {
@@ -119,6 +128,7 @@ mod ffi {
                 invalid_bm,
                 alias_invalid_to_special: alias,
                 sep_pos,
+                specials_only_seps,
                 iupac_pos,
                 iupac_byte,
                 len: seq.len as u64,
@@ -153,7 +163,11 @@ mod ffi {
                 } else {
                     self.sep_pos.as_ptr()
                 },
-                n_seps: self.sep_pos.len() as u32,
+                n_seps: if self.specials_only_seps {
+                    SPECIALS_ONLY_SEPS
+                } else {
+                    self.sep_pos.len() as u32
+                },
                 iupac_pos: if self.iupac_pos.is_empty() {
                     std::ptr::null()
                 } else {
@@ -188,7 +202,7 @@ mod ffi {
         ) -> *mut GeckoCudaRefHandle;
 
         fn gecko_cuda_query_and_extend(
-            handle: *const GeckoCudaRefHandle,
+            handle: *mut GeckoCudaRefHandle,
             query_seq: *const GeckoPackedSeqHost,
             min_len: u32,
             sim_th: f32,
@@ -283,6 +297,47 @@ mod ffi {
         finalize_cuda_result_with_rc_starts(query, reference, &rc_starts, config, raw)
     }
 
+    #[inline]
+    fn convert_gpu_frag(
+        gf: &GpuFrag,
+        query: &Genome,
+        reference: &Genome,
+        rc_starts: &[u64],
+        n_seqs_y: u64,
+        match_sc: f64,
+    ) -> (bool, Fragment) {
+        let is_rev = gf.strand != 0;
+        let seq_x = query.seq_index_for_data_pos(gf.x_start as u64) as u64;
+        let seq_y_buf = if is_rev {
+            find_rc_seq_id(rc_starts, gf.y_start as u64)
+        } else {
+            reference.seq_index_for_data_pos(gf.y_start as u64) as u64
+        };
+        let length = (gf.x_end - gf.x_start + 1) as u64;
+        let sim = ((gf.score as f64) * 100.0 / ((length as f64) * match_sc)) as f32;
+
+        let frag = Fragment {
+            diag: gf.diag,
+            x_start: (gf.x_start as u64) - seq_x,
+            y_start: (gf.y_start as u64) - seq_y_buf,
+            x_end: (gf.x_end as u64) - seq_x,
+            y_end: (gf.y_end as u64) - seq_y_buf,
+            length,
+            ident: gf.ident as u64,
+            score: gf.score as u64,
+            similarity: sim,
+            seq_x,
+            seq_y: if is_rev {
+                n_seqs_y - seq_y_buf - 1
+            } else {
+                seq_y_buf
+            },
+            block: 0,
+            strand: if is_rev { 'r' } else { 'f' },
+        };
+        (is_rev, frag)
+    }
+
     fn finalize_cuda_result_with_rc_starts(
         query: &Genome,
         reference: &Genome,
@@ -293,56 +348,62 @@ mod ffi {
         let n_seqs_y = reference.num_records() as u64;
         let match_sc = config.scoring.match_score as f64;
 
-        let mut frags_f = Vec::new();
-        let mut frags_r = Vec::new();
-        let mut coverage = CoverageMatrix::new();
-
         let slice = if !raw.frags.is_null() && raw.n_frags > 0 {
             unsafe { std::slice::from_raw_parts(raw.frags, raw.n_frags as usize) }
         } else {
             &[]
         };
 
-        for gf in slice {
-            let is_rev = gf.strand != 0;
-            let seq_x = query.seq_index_for_data_pos(gf.x_start as u64) as u64;
-            let seq_y_buf = if is_rev {
-                find_rc_seq_id(rc_starts, gf.y_start as u64)
-            } else {
-                reference.seq_index_for_data_pos(gf.y_start as u64) as u64
-            };
-            let length = (gf.x_end - gf.x_start + 1) as u64;
-            let sim = ((gf.score as f64) * 100.0 / ((length as f64) * match_sc)) as f32;
-            coverage.record(length, sim);
-
-            let frag = Fragment {
-                diag: gf.diag,
-                x_start: (gf.x_start as u64) - seq_x,
-                y_start: (gf.y_start as u64) - seq_y_buf,
-                x_end: (gf.x_end as u64) - seq_x,
-                y_end: (gf.y_end as u64) - seq_y_buf,
-                length,
-                ident: gf.ident as u64,
-                score: gf.score as u64,
-                similarity: sim,
-                seq_x,
-                seq_y: if is_rev {
-                    n_seqs_y - seq_y_buf - 1
-                } else {
-                    seq_y_buf
-                },
-                block: 0,
-                strand: if is_rev { 'r' } else { 'f' },
-            };
-            if is_rev {
-                frags_r.push(frag);
-            } else {
-                frags_f.push(frag);
+        let (mut frags_f, mut frags_r, coverage) = if slice.len() >= 8192 {
+            let n_threads = rayon::current_num_threads().max(1);
+            let chunk_size = slice.len().div_ceil(n_threads).max(4096);
+            let mut parts: Vec<(Vec<Fragment>, Vec<Fragment>, CoverageMatrix)> = slice
+                .par_chunks(chunk_size)
+                .map(|chunk| {
+                    let mut local_f = Vec::with_capacity(chunk.len() / 2);
+                    let mut local_r = Vec::with_capacity(chunk.len() / 2);
+                    let mut local_cov = CoverageMatrix::new();
+                    for gf in chunk {
+                        let (is_rev, frag) =
+                            convert_gpu_frag(gf, query, reference, rc_starts, n_seqs_y, match_sc);
+                        local_cov.record(frag.length, frag.similarity);
+                        if is_rev {
+                            local_r.push(frag);
+                        } else {
+                            local_f.push(frag);
+                        }
+                    }
+                    (local_f, local_r, local_cov)
+                })
+                .collect();
+            let (mut ff, mut fr, mut cov) = parts.remove(0);
+            for (bf, br, bcov) in parts {
+                ff.extend(bf);
+                fr.extend(br);
+                cov.merge_from(&bcov);
             }
-        }
+            (ff, fr, cov)
+        } else {
+            let mut frags_f = Vec::with_capacity(slice.len() / 2);
+            let mut frags_r = Vec::with_capacity(slice.len() / 2);
+            let mut coverage = CoverageMatrix::new();
+            for gf in slice {
+                let (is_rev, frag) =
+                    convert_gpu_frag(gf, query, reference, rc_starts, n_seqs_y, match_sc);
+                coverage.record(frag.length, frag.similarity);
+                if is_rev {
+                    frags_r.push(frag);
+                } else {
+                    frags_f.push(frag);
+                }
+            }
+            (frags_f, frags_r, coverage)
+        };
 
-        dedup_fragments(&mut frags_f);
-        dedup_fragments(&mut frags_r);
+        rayon::join(
+            || dedup_fragments(&mut frags_f),
+            || dedup_fragments(&mut frags_r),
+        );
 
         let forward_fragments = frags_f.len() as u64;
         let reverse_fragments = frags_r.len() as u64;
@@ -576,7 +637,7 @@ mod ffi {
             &self.info
         }
 
-        pub fn query(&self, query: &Genome, config: &CompareConfig) -> Result<CompareResult> {
+        pub fn query(&mut self, query: &Genome, config: &CompareConfig) -> Result<CompareResult> {
             if query.seq.len >= (1usize << 31) {
                 return Err(GeckoError::InvalidParameter(
                     "CUDA backend requires query batch < 2.14 Gb".into(),
@@ -666,7 +727,7 @@ impl<'a> CudaRefSession<'a> {
     }
 
     /// Stream a query/read batch against the GPU-resident reference index.
-    pub fn query(&self, query: &Genome, config: &CompareConfig) -> Result<CompareResult> {
+    pub fn query(&mut self, query: &Genome, config: &CompareConfig) -> Result<CompareResult> {
         #[cfg(has_cuda_kernels)]
         {
             self.inner.query(query, config)

@@ -1,21 +1,22 @@
 #!/usr/bin/env python3
 """Generate publication-grade 300-DPI PDF & PNG figures for the BMC Bioinformatics GECKO 2 manuscript."""
 import csv
+import io
 import json
-import re
 import zipfile
 from pathlib import Path
 import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
+import matplotlib.image as mpimg
 import numpy as np
 
 PAPER_DIR = Path(__file__).resolve().parent
 FIG_DIR = PAPER_DIR / "figures"
 FIG_DIR.mkdir(exist_ok=True)
 
-ZIP_PATH = Path("/home/antigravity/gecko2_paper_results.zip")
-CHR24_MD = Path("/home/antigravity/human_vs_chimp_backend_timings_(1).md")
+ZIP_RUN1 = Path("/home/antigravity/gecko2_paper_results.zip")
+ZIP_RUN3 = Path("/home/antigravity/gecko2_paper_results_(2).zip")
 
 plt.rcParams.update({
     "font.family": "sans-serif",
@@ -30,29 +31,32 @@ plt.rcParams.update({
     "axes.spines.right": False,
 })
 
-def load_24chr_md(path: Path):
-    rows = []
-    for line in path.read_text().splitlines():
-        if not line.startswith("| chr"):
-            continue
-        parts = [p.strip() for p in line.strip().strip("|").split("|")]
-        ch = parts[0].split()[0]
-        rows.append({
-            "chr": ch,
-            "cpu_wall": float(parts[3].rstrip("s")),
-            "c_fast_wall": float(parts[7].rstrip("s")),
-            "cuda_wall": float(parts[13].rstrip("s")),
-        })
-    return rows
 
 def main():
-    zf = zipfile.ZipFile(ZIP_PATH)
-    e1 = json.loads(zf.read("exp1_original_paper_pairwise.json"))
-    e2_rows = list(csv.DictReader(zf.read("exp2_all_vs_all_45pairs.csv").decode().splitlines()))
-    chr24 = load_24chr_md(CHR24_MD)
+    zf1 = zipfile.ZipFile(ZIP_RUN1)
+    zf3 = zipfile.ZipFile(ZIP_RUN3)
+
+    e1 = json.loads(zf1.read("exp1_original_paper_pairwise.json"))
+    e2_rows = list(csv.DictReader(zf1.read("exp2_all_vs_all_45pairs.csv").decode().splitlines()))
+    e3_json = json.loads(zf1.read("exp3_human_vs_chimp_24chr.json"))
+    e4a_rows = list(csv.DictReader(zf1.read("exp4a_slab_memory.csv").decode().splitlines()))
+    e4b_rows = list(csv.DictReader(zf1.read("exp4b_wl_fl_sensitivity.csv").decode().splitlines()))
+    e5_json = json.loads(zf3.read("exp5_human_chimp_all_at_once.json"))
+    e6_json = json.loads(zf3.read("exp6_yeast_plants_gpu_showcase.json"))
+
+    chr_order = [f"chr{i}" for i in range(1, 23)] + ["chrX", "chrY"]
+    chr24 = []
+    for ch in chr_order:
+        if ch in e3_json:
+            chr24.append({
+                "chr": ch,
+                "cpu_wall": e3_json[ch]["cpu"]["wall_s"],
+                "c_fast_wall": e3_json[ch]["c_fast"]["wall_s"],
+                "cuda_wall": e3_json[ch]["cuda"]["wall_s"],
+            })
 
     # =========================================================================
-    # FIGURE 2: 4-Panel Primary Performance Overview
+    # FIGURE 2: 4-Panel Primary Performance Overview (Exp 1, 2, 3)
     # =========================================================================
     fig, axes = plt.subplots(2, 2, figsize=(13.2, 9.0))
 
@@ -76,16 +80,19 @@ def main():
         ms = 9.0 if mk == "*" else 6.0
         ax.plot(x, ys, marker=mk, linestyle=ls, color=col, linewidth=2.0, markersize=ms, label=lbl)
 
-    # Annotate key speedups on Panel A
-    ax.annotate("340× vs v1\n(0 B disk)", xy=(3, e1["drosophila"]["cuda"]["wall_s"]),
-                xytext=(2.18, 0.08), fontsize=7.8, fontweight="bold", color="#1e8449",
+    dros_sp = e1["drosophila"]["legacy_v1"]["wall_s"] / e1["drosophila"]["cuda"]["wall_s"]
+    chr1_pub_sp = 11848.15 / e1["hs_pt_chr1"]["cuda"]["wall_s"]
+    chr1_cpu_sp = e1["hs_pt_chr1"]["cpu"]["wall_s"] / e1["hs_pt_chr1"]["cuda"]["wall_s"]
+    ax.annotate(f"{dros_sp:.0f}× vs v1\n(0 B disk)", xy=(3, e1["drosophila"]["cuda"]["wall_s"]),
+                xytext=(2.05, 0.06), fontsize=7.8, fontweight="bold", color="#1e8449",
                 arrowprops=dict(arrowstyle="->", color="#1e8449", lw=1.0))
-    ax.annotate("2,282× vs 2015 v1\n12.0× vs Rust CPU", xy=(4, e1["hs_pt_chr1"]["cuda"]["wall_s"]),
-                xytext=(3.05, 0.14), fontsize=7.6, fontweight="bold", color="#1e8449",
+    ax.annotate(f"{chr1_pub_sp:,.0f}× vs 2015 v1\n{chr1_cpu_sp:.1f}× vs Rust CPU",
+                xy=(4, e1["hs_pt_chr1"]["cuda"]["wall_s"]),
+                xytext=(2.85, 0.14), fontsize=7.6, fontweight="bold", color="#1e8449",
                 arrowprops=dict(arrowstyle="->", color="#1e8449", lw=1.0))
 
     ax.set_yscale("log")
-    ax.set_ylim(0.005, 40000)
+    ax.set_ylim(0.005, 45000)
     ax.set_xticks(x); ax.set_xticklabels(short_names)
     ax.set_ylabel("Wall Time (s, log scale)")
     ax.set_title("(A) Original 2015 Table 2 Replication (4 kb → 249 Mb)")
@@ -100,7 +107,7 @@ def main():
     cols   = ["#27ae60", "#7f8c8d", "#95a5a6", "#aeb6bf", "#566573"]
     bars = ax.bar(labels, vals, color=cols, edgecolor="black", linewidth=0.6, width=0.62)
     ax.set_yscale("log")
-    ax.set_ylim(30, 3.5e7)
+    ax.set_ylim(20, 4.5e7)
     ax.set_ylabel("Total Wall Time for 45 Pairs (s, log scale)")
     ax.set_title("(B) 10-Species Mammalian Chr1 All-vs-All (45 Pairs)")
     ax.grid(True, axis="y", which="both", alpha=0.22)
@@ -117,21 +124,24 @@ def main():
     # --- Panel C: Exp 3 (Full 24-Chromosome Human x Chimp Scaling) ---
     ax = axes[1, 0]
     xc = np.arange(len(chr24))
-    ax.plot(xc, [r["cpu_wall"] for r in chr24], marker="o", color="#2980b9", lw=1.7, ms=4.5,
-            label="GECKO 2 Rust CPU (669.7 s total)")
+    cpu_tot3 = sum(r["cpu_wall"] for r in chr24)
+    cf_tot3  = sum(r["c_fast_wall"] for r in chr24)
+    cu_tot3  = sum(r["cuda_wall"] for r in chr24)
     ax.plot(xc, [r["c_fast_wall"] for r in chr24], marker="^", color="#e67e22", lw=1.5, ms=4.5, ls="--",
-            label="C gecko_fast (619.3 s total)")
+            label=f"C gecko_fast ({cf_tot3:.1f} s total)")
+    ax.plot(xc, [r["cpu_wall"] for r in chr24], marker="o", color="#2980b9", lw=1.7, ms=4.5,
+            label=f"GECKO 2 Rust CPU ({cpu_tot3:.1f} s total)")
     ax.plot(xc, [r["cuda_wall"] for r in chr24], marker="*", color="#27ae60", lw=1.9, ms=7.0,
-            label="GECKO 2 CUDA T4 (67.2 s total, 10.0×)")
+            label=f"GECKO 2 CUDA T4 ({cu_tot3:.1f} s, {cpu_tot3/cu_tot3:.1f}×; 22.8 s streamed)")
     ax.set_yscale("log")
-    ax.set_ylim(0.6, 120)
+    ax.set_ylim(0.3, 120)
     ax.set_xticks(xc)
     ax.set_xticklabels([r["chr"].replace("chr", "") for r in chr24], rotation=45)
     ax.set_xlabel("Chromosome (Human GRCh38.p14 × Chimp Clint_PTRv2)")
     ax.set_ylabel("Wall Time (s, log scale)")
-    ax.set_title("(C) Full 24-Chromosome Whole-Genome Scaling (~3.1 Gb × 2.9 Gb)")
+    ax.set_title("(C) Full 24-Chromosome Whole-Genome Scaling (3.09 Gb × 2.83 Gb)")
     ax.grid(True, which="both", alpha=0.22)
-    ax.legend(loc="lower left", frameon=True, framealpha=0.92)
+    ax.legend(loc="lower left", frameon=True, framealpha=0.92, fontsize=7.6)
 
     # --- Panel D: Exp 2 Subset (HS chr1 x 9 Mammals: Same-Machine CPU vs CUDA) ---
     ax = axes[1, 1]
@@ -144,10 +154,10 @@ def main():
     ax.bar(xd - w/2, cpu_v, width=w, color="#2980b9", edgecolor="black", lw=0.5, label="GECKO 2 Rust CPU (2 vCPUs)")
     ax.bar(xd + w/2, cu_v,  width=w, color="#27ae60", edgecolor="black", lw=0.5, label="GECKO 2 CUDA (Tesla T4)")
     for i, (cv, gv) in enumerate(zip(cpu_v, cu_v)):
-        ax.text(i, max(cv, gv) + 2.2, f"{cv/gv:.1f}×", ha="center", va="bottom",
+        ax.text(i, max(cv, gv) + 1.1, f"{cv/gv:.1f}×", ha="center", va="bottom",
                 fontsize=7.8, fontweight="bold", color="#1e8449")
     ax.set_xticks(xd); ax.set_xticklabels(sp_labels)
-    ax.set_ylim(0, max(cpu_v) * 1.18)
+    ax.set_ylim(0, max(cpu_v) * 1.20)
     ax.set_xlabel("Target Mammalian Chromosome 1 (vs. Homo sapiens chr1)")
     ax.set_ylabel("Wall Time (s)")
     ax.set_title("(D) Same-Machine CPU vs. CUDA Across 9 Mammals (2015 Fig. 2)")
@@ -172,19 +182,19 @@ def main():
         for j, b in enumerate(codes):
             if j > i and (a, b) in lookup:
                 mat[i, j] = lookup[(a, b)]
-    im = ax1.imshow(mat, cmap="YlGnBu", vmin=1.0, vmax=5.2)
+    im = ax1.imshow(mat, cmap="YlGnBu", vmin=0.5, vmax=2.6)
     for i in range(10):
         for j in range(10):
             if not np.isnan(mat[i, j]):
                 val = mat[i, j]
-                ax1.text(j, i, f"{val:.1f}", ha="center", va="center", fontsize=7.5,
-                         color="white" if val > 3.6 else "#1c2833", fontweight="bold")
+                ax1.text(j, i, f"{val:.2f}", ha="center", va="center", fontsize=6.9,
+                         color="white" if val > 1.85 else "#1c2833", fontweight="bold")
             elif i == j:
                 ax1.text(j, i, "—", ha="center", va="center", fontsize=8, color="#bdc3c7")
     ax1.set_xticks(range(10)); ax1.set_xticklabels(codes)
     ax1.set_yticks(range(10)); ax1.set_yticklabels(codes)
     ax1.spines["top"].set_visible(True); ax1.spines["right"].set_visible(True)
-    ax1.set_title("(A) 10-Species Chr1 All-vs-All CUDA Wall Time (s) — Total: 108.5 s")
+    ax1.set_title(f"(A) 10-Species Chr1 All-vs-All CUDA Wall Time (s) — Total: {cu_tot:.1f} s")
     cbar = plt.colorbar(im, ax=ax1, fraction=0.046, pad=0.04)
     cbar.set_label("Wall Time (s)")
 
@@ -207,11 +217,10 @@ def main():
     ax2.grid(True, axis="y", which="both", alpha=0.22)
     ax2.legend(loc="upper left", frameon=True, framealpha=0.92, fontsize=7.6)
 
-    ax2.set_xlim(-0.55, 5.05)
-    # Annotate key numbers on Panel B
+    ax2.set_xlim(-0.55, 5.10)
     ax2.text(3 - w, v1_wr[3] * 1.25, "7.3 GiB\ndisk", ha="center", va="bottom", fontsize=7.2, fontweight="bold", color="#922b21")
-    ax2.text(4, cpu_r[4] * 1.25, "3.0 GiB\n0 B disk", ha="center", va="bottom", fontsize=7.2, fontweight="bold", color="#1f618d")
-    ax2.annotate("494 MiB\n(6.3× less)", xy=(4 + w, cu_r[4]), xytext=(4 + w + 0.30, cu_r[4] * 2.1),
+    ax2.text(4, cpu_r[4] * 1.28, f"{cpu_r[4]/1024:.2f} GiB\n0 B disk", ha="center", va="bottom", fontsize=7.2, fontweight="bold", color="#1f618d")
+    ax2.annotate(f"{cu_r[4]:.0f} MiB\n({cpu_r[4]/cu_r[4]:.1f}× less)", xy=(4 + w, cu_r[4]), xytext=(4 + w + 0.30, cu_r[4] * 2.5),
                  ha="center", va="bottom", fontsize=7.2, fontweight="bold", color="#1e8449",
                  arrowprops=dict(arrowstyle="->", color="#1e8449", lw=0.9))
 
@@ -227,10 +236,11 @@ def main():
 
     # --- Panel A: Ablation 4A (Zero-Spill Slab Memory Scaling on HS x PT chr1) ---
     budgets = ["512M", "1G", "2G", "4G"]
-    cpu_rss = [702.7, 1019.1, 1625.8, 3111.4]
-    cu_rss  = [652.1,  652.1,  652.1,  652.1]
-    cpu_wt  = [301.53, 185.92, 121.55, 61.67]
-    cu_wt   = [5.02,     4.81,   5.08,  4.78]
+    b_map = {(r["backend"], r["mem_budget"]): r for r in e4a_rows}
+    cpu_rss = [float(b_map[("cpu", b)]["rss_mib"]) for b in budgets]
+    cu_rss  = [float(b_map[("cuda", b)]["rss_mib"]) for b in budgets]
+    cpu_wt  = [float(b_map[("cpu", b)]["wall_s"]) for b in budgets]
+    cu_wt   = [float(b_map[("cuda", b)]["wall_s"]) for b in budgets]
 
     xa = np.arange(len(budgets))
     w = 0.34
@@ -239,38 +249,41 @@ def main():
     ax1.bar(xa + w/2, cu_rss,  width=w, color="#27ae60", alpha=0.80, edgecolor="black", lw=0.5,
             label="CUDA T4 Peak Host RSS (MiB)")
     ax1.set_xticks(xa); ax1.set_xticklabels(budgets)
-    ax1.set_xlabel("Host RAM Budget (-m) on HS×PT chr1 (0 B temp disk)")
+    ax1.set_xlabel("Host RAM Budget (-m) on HS×PT chr1 (0 B temp disk, 100.0% exact)")
     ax1.set_ylabel("Peak Host RSS (MiB)")
-    ax1.set_ylim(0, 3950)
+    ax1.set_ylim(0, 1750)
     ax1.grid(True, axis="y", alpha=0.22)
-    ax1.set_title("(A) Ablation 4A: Zero-Spill Slab Memory Scaling")
+    ax1.set_title("(A) Ablation 4A: Zero-Spill Global-FL Slab Memory Scaling")
 
     ax1_r = ax1.twinx()
     ax1_r.plot(xa, cpu_wt, marker="o", ls="--", color="#1f618d", lw=2.0, ms=6.0, label="Rust CPU Wall (s)")
     ax1_r.plot(xa, cu_wt,  marker="*", ls="-",  color="#1e8449", lw=2.0, ms=8.5, label="CUDA T4 Wall (s)")
     ax1_r.set_ylabel("Wall Time (s)")
-    ax1_r.set_ylim(0, 365)
+    ax1_r.set_ylim(0, 62)
     ax1_r.spines["top"].set_visible(False)
 
-    ax1_r.annotate("60.1× faster\n(5.02 s vs 301.5 s)", xy=(0, 5.02), xytext=(0.82, 128),
+    sp_512 = cpu_wt[0] / cu_wt[0]
+    ax1_r.annotate(f"{sp_512:.1f}× faster\n({cu_wt[0]:.2f} s vs {cpu_wt[0]:.1f} s)",
+                   xy=(0, cu_wt[0]), xytext=(0.75, 19),
                    fontsize=7.5, fontweight="bold", color="#1e8449",
                    bbox=dict(boxstyle="round,pad=0.25", fc="#eafaf1", ec="#27ae60", lw=0.7),
                    arrowprops=dict(arrowstyle="->", color="#1e8449", lw=1.0, connectionstyle="arc3,rad=-0.12"))
-    ax1.annotate("4.4× less\nCPU RSS", xy=(0 - w/2, 702.7), xytext=(0.15, 1750),
-                 fontsize=7.5, fontweight="bold", color="#1f618d",
+    ax1.annotate("165,910 HSPs\n(100.0% invariant)", xy=(0 - w/2, cpu_rss[0]), xytext=(0.05, 1340),
+                 fontsize=7.4, fontweight="bold", color="#1f618d",
                  arrowprops=dict(arrowstyle="->", color="#1f618d", lw=0.9))
 
     h1, l1 = ax1.get_legend_handles_labels()
     h2, l2 = ax1_r.get_legend_handles_labels()
-    ax1.legend(h1 + h2, l1 + l2, loc="upper right", frameon=True, framealpha=0.92, fontsize=7.3)
+    ax1.legend(h1 + h2, l1 + l2, loc="upper right", frameon=True, framealpha=0.92, fontsize=7.2)
 
     # --- Panel B: Ablation 4B ((WL, FL) Sensitivity Frontier on Drosophila 2R x 3) ---
     wls = [12, 16, 24, 32]
-    fl20_sp   = [19.99, 4.14, 3.27, 3.37]
-    fl100_sp  = [19.05, 5.33, 3.43, 3.46]
-    fl1000_sp = [15.37, 3.85, 4.04, 3.87]
-    fl20_comp = [25.27, 5.98, 5.07, 5.19]
-    hsps_hi   = ["11.0k–13.4k\nHSPs", "9.8k–11.1k\nHSPs", "5.7k–6.0k\nHSPs", "3.5k\nHSPs"]
+    m4b = {(int(r["wl"]), int(r["fl"])): r for r in e4b_rows}
+    fl20_sp   = [float(m4b[(wl, 20)]["wall_speedup"]) for wl in wls]
+    fl100_sp  = [float(m4b[(wl, 100)]["wall_speedup"]) for wl in wls]
+    fl1000_sp = [float(m4b[(wl, 1000)]["wall_speedup"]) for wl in wls]
+    fl20_comp = [float(m4b[(wl, 20)]["compute_speedup"]) for wl in wls]
+    hsps_hi   = ["11.0k–13.4k\nHSPs", "9.8k–11.2k\nHSPs", "5.7k–6.0k\nHSPs", "3.5k\nHSPs"]
 
     xb = np.arange(len(wls))
     wb = 0.25
@@ -280,26 +293,32 @@ def main():
     ax2.plot(xb - wb, fl20_comp, marker="D", ls="None", color="#d35400", ms=5.5, zorder=5,
              label="FL = 20 Compute Speedup")
 
-    for bars, vals in [(b1, fl20_sp), (b2, fl100_sp), (b3, fl1000_sp)]:
-        for bar, v in zip(bars, vals):
-            ax2.text(bar.get_x() + bar.get_width()/2, v + 0.45, f"{v:.1f}×", ha="center", va="bottom",
+    for b_idx, (bars, vals) in enumerate([(b1, fl20_sp), (b2, fl100_sp), (b3, fl1000_sp)]):
+        for i, (bar, v) in enumerate(zip(bars, vals)):
+            tx = bar.get_x() + bar.get_width()/2
+            ty = v + 0.28
+            ha = "center"
+            if b_idx == 0 and abs(fl20_comp[i] - v) < 0.9:
+                tx -= 0.11
+                ty = v + 0.10
+                ha = "right"
+            ax2.text(tx, ty, f"{v:.1f}×", ha=ha, va="bottom",
                      fontsize=7.0, fontweight="bold", color="#1c2833")
-    ax2.text(0 - wb, fl20_comp[0] + 0.65, "25.3× comp", ha="center", va="bottom",
+    ax2.text(0 - wb, fl20_comp[0] + 0.45, f"{fl20_comp[0]:.1f}× comp", ha="center", va="bottom",
              fontsize=7.4, fontweight="bold", color="#d35400")
     for i, htxt in enumerate(hsps_hi):
-        y_pos = 21.8 if i > 0 else 11.2
         if i > 0:
-            ax2.text(i, 9.5, htxt, ha="center", va="bottom", fontsize=7.2, color="#566573",
+            ax2.text(i, 6.2, htxt, ha="center", va="bottom", fontsize=7.2, color="#566573",
                      bbox=dict(boxstyle="round,pad=0.22", fc="#f8f9f9", ec="#d5d8dc", lw=0.6))
         else:
-            ax2.text(0.55, 22.8, "WL=12: 3.8× more HSPs\n(13,389; 100.000% recall)", ha="left", va="center",
+            ax2.text(0.58, 13.6, "WL=12: 3.8× more HSPs\n(13,414; 100.0% exact)", ha="left", va="center",
                      fontsize=7.4, fontweight="bold", color="#1e8449",
                      bbox=dict(boxstyle="round,pad=0.28", fc="#eafaf1", ec="#27ae60", lw=0.7))
 
-    ax2.set_xticks(xb); ax2.set_xticklabels([f"WL = {w}" for w in wls])
+    ax2.set_xticks(xb); ax2.set_xticklabels([f"WL = {wl}" for wl in wls])
     ax2.set_xlabel("Seed Word Length (D. melanogaster 2R × D. pseudoobscura 3, 20 Mb)")
     ax2.set_ylabel("CUDA T4 Speedup over Rust CPU (×)")
-    ax2.set_ylim(0, 28.5)
+    ax2.set_ylim(0, 17.8)
     ax2.grid(True, axis="y", alpha=0.22)
     ax2.set_title("(B) Ablation 4B: Dense Short-Seed & Frequency-Limit Frontier")
     ax2.legend(loc="upper right", frameon=True, framealpha=0.92, fontsize=7.4)
@@ -309,9 +328,89 @@ def main():
     plt.savefig(FIG_DIR / "gecko2_ablations.png", dpi=300, bbox_inches="tight")
     plt.close(fig)
 
+    # =========================================================================
+    # FIGURE 5: Eukaryotic Multi-Genome GPU Showcase + 3 Synteny Dotplots (Exp 5 & 6)
+    # =========================================================================
+    fig = plt.figure(figsize=(13.2, 8.6))
+    gs = fig.add_gridspec(2, 3, height_ratios=[0.95, 1.35], hspace=0.34, wspace=0.14)
+
+    # Top row spans all 3 columns: Multi-genome GPU vs CPU benchmark summary (Exp 5A, 6A, 6B, 6C)
+    ax_top = fig.add_subplot(gs[0, :])
+    suites = [
+        "Yeast Clade\n(6 spp., 15 pairs,\n71 Mb, k=16)",
+        "Arabidopsis Clade\n(4 gen., 6 pairs,\n621 Mb, k=20)",
+        "Oryza sativa Rice\n(4 cv., 6 pairs,\n1.53 Gb, k=28)",
+        "Human × Chimp\n(24 chrs matched,\n5.92 Gb, k=32)",
+    ]
+    cpu_times = [
+        e6_json["yeast_saccharomyces"]["runs"]["cpu_all"]["wall_s"],
+        e6_json["plant_arabidopsis"]["runs"]["cpu_all"]["wall_s"],
+        e6_json["plant_oryza_rice"]["runs"]["cpu_1pair_sample"]["wall_s"] * 6.0,
+        cpu_tot3,
+    ]
+    cu1_times = [
+        e6_json["yeast_saccharomyces"]["runs"]["cuda_1stream"]["wall_s"],
+        e6_json["plant_arabidopsis"]["runs"]["cuda_1stream"]["wall_s"],
+        e6_json["plant_oryza_rice"]["runs"]["cuda_1stream"]["wall_s"],
+        e5_json["mode_5a"]["cuda_1stream"]["wall_s"],
+    ]
+    cu2_times = [
+        e6_json["yeast_saccharomyces"]["runs"]["cuda_2streams"]["wall_s"],
+        e6_json["plant_arabidopsis"]["runs"]["cuda_2streams"]["wall_s"],
+        e6_json["plant_oryza_rice"]["runs"]["cuda_2streams"]["wall_s"],
+        e5_json["mode_5a"]["cuda_2streams"]["wall_s"],
+    ]
+    xt = np.arange(len(suites))
+    wt = 0.25
+    ax_top.bar(xt - wt, cpu_times, width=wt, color="#2980b9", edgecolor="black", lw=0.5, label="GECKO 2 Rust CPU (2 vCPUs)")
+    ax_top.bar(xt,      cu1_times, width=wt, color="#2ecc71", edgecolor="black", lw=0.5, label="GECKO 2 CUDA T4 (1 stream)")
+    ax_top.bar(xt + wt, cu2_times, width=wt, color="#1e8449", edgecolor="black", lw=0.5, label="GECKO 2 CUDA T4 (2 streams)")
+    ax_top.set_yscale("log")
+    ax_top.set_ylim(0.8, 1800)
+    ax_top.set_xticks(xt); ax_top.set_xticklabels(suites)
+    ax_top.set_ylabel("Total Wall Time (s, log)")
+    ax_top.set_title("(A) Multi-Species Eukaryotic All-vs-All & Streaming Whole-Genome GPU Throughput (Experiments 5A & 6)")
+    ax_top.grid(True, axis="y", which="both", alpha=0.22)
+    ax_top.legend(loc="upper left", frameon=True, framealpha=0.92, ncol=3, fontsize=8.0)
+
+    for i in range(len(suites)):
+        best_cu = min(cu1_times[i], cu2_times[i])
+        sp = cpu_times[i] / best_cu
+        est_tag = "*" if i == 2 else ""
+        ax_top.text(i - wt, cpu_times[i] * 1.18, f"{cpu_times[i]:.1f}s{est_tag}", ha="center", va="bottom",
+                    fontsize=7.6, color="#1f618d", fontweight="bold")
+        best_x = (i + wt) if cu2_times[i] < cu1_times[i] else i
+        ax_top.text(best_x, best_cu * 1.22, f"{best_cu:.2f}s\n({sp:.1f}×)", ha="center", va="bottom",
+                    fontsize=7.6, color="#1e8449", fontweight="bold")
+
+    # Bottom row: 3 synteny dotplots rendered directly by GECKO 2
+    dot_specs = [
+        ("exp6_yeast_saccharomyces_S_cerevisiae-S_paradoxus.png",
+         "(B) S. cerevisiae × S. paradoxus\n(12.2 Mb, 16 chrs; 15,745 HSPs)"),
+        ("exp6_plant_arabidopsis_A_thaliana_ColCC-A_thaliana_Ler0.png",
+         "(C) A. thaliana Col-CC × Ler-0\n(142 Mb, 5 chrs; 590,634 HSPs)"),
+        ("exp6_plant_oryza_rice_Osativa_Nipponbare-Osativa_R498.png",
+         "(D) O. sativa Nipponbare × R498\n(391 Mb, 12 chrs; 546,271 HSPs)"),
+    ]
+    for col_idx, (fname, title) in enumerate(dot_specs):
+        ax_d = fig.add_subplot(gs[1, col_idx])
+        img = mpimg.imread(io.BytesIO(zf3.read(fname)))
+        ax_d.imshow(img)
+        ax_d.set_xticks([]); ax_d.set_yticks([])
+        for sp_name in ("top", "right", "left", "bottom"):
+            ax_d.spines[sp_name].set_visible(True)
+            ax_d.spines[sp_name].set_color("#bdc3c7")
+            ax_d.spines[sp_name].set_linewidth(0.7)
+        ax_d.set_title(title, fontsize=9.0, fontweight="bold", pad=6)
+
+    plt.savefig(FIG_DIR / "gecko2_eukaryote_showcase.pdf", bbox_inches="tight")
+    plt.savefig(FIG_DIR / "gecko2_eukaryote_showcase.png", dpi=300, bbox_inches="tight")
+    plt.close(fig)
+
     print("Generated publication figures in paper/figures/:")
     for p in sorted(FIG_DIR.glob("gecko2_*")):
-        print(f"  {p.name:36s} {p.stat().st_size:8,d} B")
+        print(f"  {p.name:38s} {p.stat().st_size:8,d} B")
+
 
 if __name__ == "__main__":
     main()

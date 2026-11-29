@@ -4,11 +4,15 @@ use crate::formats::frags::Fragment;
 use crate::hits::Hit;
 use crate::seq::{Genome, PackedSeq, SEQ_SEP};
 
-/// Default GECKO scoring parameters (+4 match, -4 mismatch, -1 ambiguous 'N').
+/// Default GECKO scoring parameters (+4 match, -4 mismatch/transversion, -4 transition, -1 'N').
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Scoring {
     pub match_score: i64,
     pub mismatch_penalty: i64,
+    /// Penalty subtracted on purine/pyrimidine transitions (`A<->G`, `C<->T`).
+    /// Defaults to `mismatch_penalty` (`4`); setting a lower value (e.g. `1`) enables
+    /// transition-weighted divergent-genome scoring without penalizing the default AVX2 path.
+    pub transition_penalty: i64,
     pub n_penalty: i64,
 }
 
@@ -17,6 +21,7 @@ impl Default for Scoring {
         Self {
             match_score: 4,
             mismatch_penalty: 4,
+            transition_penalty: 4,
             n_penalty: 1,
         }
     }
@@ -26,8 +31,23 @@ impl Scoring {
     /// Whether this scoring matches GECKO's default `+4/-4/-1` scheme accelerated by 2-bit/AVX2.
     #[inline(always)]
     pub fn is_default_gecko(&self) -> bool {
-        self.match_score == 4 && self.mismatch_penalty == 4 && self.n_penalty == 1
+        self.match_score == 4
+            && self.mismatch_penalty == 4
+            && self.transition_penalty == 4
+            && self.n_penalty == 1
     }
+
+    /// Whether purine/pyrimidine transitions use a distinct penalty from transversions.
+    #[inline(always)]
+    pub fn has_transition_weight(&self) -> bool {
+        self.transition_penalty != self.mismatch_penalty
+    }
+}
+
+/// Returns `true` iff uppercase ASCII bases `(a, b)` form a transition (`A<->G` or `C<->T`).
+#[inline(always)]
+pub(crate) fn is_transition_byte(a: u8, b: u8) -> bool {
+    matches!((a, b), (b'A', b'G') | (b'G', b'A') | (b'C', b'T') | (b'T', b'C'))
 }
 
 /// Parameters controlling bidirectional ungapped HSP extension (`FragHits`).
@@ -402,7 +422,8 @@ fn finalize_extend_outcome(
 }
 
 /// Compute initial seed `(identities, score)` from a precomputed 2-bit XOR `seed_diff`
-/// (`seq_x.load_32(pos_x) ^ seq_y.load_32(pos_y)`), avoiding redundant loads on spaced seeds.
+/// (`seq_x.load_32(pos_x) ^ seq_y.load_32(pos_y)`), avoiding redundant loads on spaced or
+/// transition-tolerant seeds.
 #[inline(always)]
 pub(crate) fn seed_init_stats_from_diff(
     seed_diff: u64,
@@ -419,10 +440,20 @@ pub(crate) fn seed_init_stats_from_diff(
         (1u64 << (2 * wl)) - 1
     };
     let diff = seed_diff & span_mask;
-    let mm = ((diff | (diff >> 1)) & 0x5555_5555_5555_5555).count_ones() as u64;
-    let ident = wl - mm;
-    let score = ident as i64 * scoring.match_score - mm as i64 * scoring.mismatch_penalty;
-    (ident, score)
+    if !scoring.has_transition_weight() {
+        let mm = ((diff | (diff >> 1)) & 0x5555_5555_5555_5555).count_ones() as u64;
+        let ident = wl - mm;
+        let score = ident as i64 * scoring.match_score - mm as i64 * scoring.mismatch_penalty;
+        (ident, score)
+    } else {
+        let ts = (((diff >> 1) & !diff) & 0x5555_5555_5555_5555).count_ones() as u64;
+        let tv = (diff & 0x5555_5555_5555_5555).count_ones() as u64;
+        let ident = wl - ts - tv;
+        let score = ident as i64 * scoring.match_score
+            - ts as i64 * scoring.transition_penalty
+            - tv as i64 * scoring.mismatch_penalty;
+        (ident, score)
+    }
 }
 
 #[inline(always)]
@@ -774,6 +805,7 @@ fn extend_forward_scalar(
 
     let point = scoring.match_score;
     let mismatch = scoring.mismatch_penalty;
+    let trans_pen = scoring.transition_penalty;
     let n_pen = scoring.n_penalty;
 
     while frag_len < ldiag {
@@ -794,6 +826,8 @@ fn extend_forward_scalar(
                 ycol_max = ycol;
                 max_identities = n_identities;
             }
+        } else if is_transition_byte(vx, vy) {
+            fscore -= trans_pen;
         } else {
             fscore -= mismatch;
         }
@@ -832,6 +866,7 @@ fn extend_backward_scalar(
 
     let point = scoring.match_score;
     let mismatch = scoring.mismatch_penalty;
+    let trans_pen = scoring.transition_penalty;
     let n_pen = scoring.n_penalty;
 
     if ldiag2 > 0 {
@@ -857,6 +892,8 @@ fn extend_backward_scalar(
                     ycol_max2 = ycol2;
                     max_identities = n_identities;
                 }
+            } else if is_transition_byte(vx, vy) {
+                fscore -= trans_pen;
             } else {
                 fscore -= mismatch;
             }
@@ -2010,10 +2047,11 @@ pub(crate) fn exact_rejected_skip_checked(
 
     // Block-2 lookahead (`suf_min[b + 2]`) holds iff a contiguous `wl`-mer (`+wl * match_score`)
     // cannot drop below `S(p - 1)` within block `b + 1` and cannot zero-tie before block `b + 2`,
-    // which requires `wl >= 2` and `max(mismatch_penalty, n_penalty) <= match_score`.
+    // which requires `wl >= 2` and `max(mismatch_penalty, transition_penalty, n_penalty) <= match_score`.
     // Otherwise fall back to unconditionally sound block-1 lookahead (`suf_min[b + 1]`).
     let lookahead = if wl >= 2
         && scoring.mismatch_penalty <= scoring.match_score
+        && scoring.transition_penalty <= scoring.match_score
         && scoring.n_penalty <= scoring.match_score
     {
         2usize
@@ -2034,6 +2072,7 @@ pub(crate) fn exact_rejected_skip_checked(
 
     let point = scoring.match_score;
     let mismatch = scoring.mismatch_penalty;
+    let trans_pen = scoring.transition_penalty;
     let n_pen = scoring.n_penalty;
 
     let base_x = pos_x as usize;
@@ -2058,8 +2097,11 @@ pub(crate) fn exact_rejected_skip_checked(
                 .min((end - off) as u64) as usize;
             if safe > 0 {
                 for _ in 0..safe {
-                    if seq_x.base_2bit(base_x + off) == seq_y.base_2bit(base_y + off) {
+                    let d = seq_x.base_2bit(base_x + off) ^ seq_y.base_2bit(base_y + off);
+                    if d == 0 {
                         s += point;
+                    } else if d == 2 {
+                        s -= trans_pen;
                     } else {
                         s -= mismatch;
                     }
@@ -2081,6 +2123,8 @@ pub(crate) fn exact_rejected_skip_checked(
                     s -= n_pen;
                 } else if vx == vy {
                     s += point;
+                } else if is_transition_byte(vx, vy) {
+                    s -= trans_pen;
                 } else {
                     s -= mismatch;
                 }
@@ -2365,6 +2409,7 @@ mod tests {
         let harsh = Scoring {
             match_score: 4,
             mismatch_penalty: 8,
+            transition_penalty: 8,
             n_penalty: 1,
         };
         let skip_harsh_good = exact_rejected_skip_checked(
@@ -2907,6 +2952,7 @@ mod tests {
             scoring: Scoring {
                 match_score: 4,
                 mismatch_penalty: 4,
+                transition_penalty: 4,
                 n_penalty: 1,
             },
             collect_coverage: true,
@@ -2916,6 +2962,7 @@ mod tests {
             scoring: Scoring {
                 match_score: 8,
                 mismatch_penalty: 8,
+                transition_penalty: 8,
                 n_penalty: 2,
             },
             ..cfg_1x.clone()

@@ -436,6 +436,231 @@ static __global__ void query_left_maximal_kernel(
     }
 }
 
+/* ---- Opt-in 1-Transition-Tolerant Seed Query Kernel (--transitions 1, 0 B stack) ----
+ * Probes the exact canonical key plus every single-transition care-position neighbor using
+ * hardware bit-scan (__ffsll) over eff_mask & 0x5555...5555 (zero local arrays, zero stack
+ * spills) and exact per-probe 2-bit verification (x_seed_lsb ^ flip_r). Never invoked when
+ * max_transitions == 0, preserving 100% identical SASS and throughput on default paths. */
+template <bool DIRECT_CSR, typename ValT, typename PosT>
+static __global__ void query_transitions_kernel(
+    GpuSeqView seqX,
+    GpuSeqView seqY,
+    const uint32_t * __restrict__ bucket_off,
+    const uint32_t * __restrict__ idx_tags,
+    const ValT * __restrict__ idx_vals,
+    int shift_bits,
+    int tag_shift,
+    uint32_t part_start,
+    uint32_t part_end,
+    uint32_t bucket_base,
+    int wl,
+    uint64_t seed_mask,
+    bool compare_reverse,
+    uint64_t tile_start,
+    uint64_t tile_end,
+    uint32_t num_waves,
+    HitKeyLayout key_layout,
+    uint64_t * __restrict__ out_hits,
+    uint32_t * __restrict__ hit_count,
+    uint32_t max_hits
+) {
+    __shared__ uint64_t s_hits[GECKO_HIT_STAGE_CAP];
+    __shared__ uint32_t s_cnt;
+    __shared__ uint32_t s_base;
+
+    if (threadIdx.x == 0) {
+        s_cnt = 0U;
+    }
+    __syncthreads();
+
+    const uint64_t stride_bp = (uint64_t)num_waves * 16ULL;
+    uint64_t gtid = (uint64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    uint64_t t_start = tile_start + gtid * stride_bp;
+    const bool active = (t_start < tile_end);
+    const uint64_t t_end = active
+        ? ((t_start + stride_bp < tile_end) ? (t_start + stride_bp) : tile_end)
+        : t_start;
+
+    uint64_t mask = (wl == 32) ? ~0ULL : ((1ULL << (2 * wl)) - 1ULL);
+    uint64_t eff_mask = (seed_mask != 0ULL) ? seed_mask : mask;
+    uint64_t care_bits_lo = eff_mask & 0x5555555555555555ULL;
+    bool part_filter = !DIRECT_CSR && (part_start != 0U || part_end != 256U);
+    int rc_shift = 2 * (wl - 1);
+    int rev_rshift = 64 - 2 * wl;
+
+    uint64_t i = active
+        ? ((t_start >= (uint64_t)(wl - 1)) ? (t_start - (uint64_t)(wl - 1)) : 0ULL)
+        : t_end;
+    uint64_t kf = 0ULL, kr = 0ULL;
+    int valid = 0;
+
+    for (uint32_t wave = 0U; wave < num_waves; ++wave) {
+        if (active) {
+            uint64_t sub_end = t_start + (uint64_t)(wave + 1U) * 16ULL;
+            if (sub_end > t_end) sub_end = t_end;
+
+            while (i < sub_end) {
+                uint32_t w_idx = (uint32_t)(i >> 5);
+                uint32_t lane = (uint32_t)(i & 31ULL);
+                uint32_t avail = (uint32_t)((32U - lane < sub_end - i) ? (32U - lane) : (sub_end - i));
+                uint32_t inv_word = seqX.invalid_bm ? (__ldg(&seqX.invalid_bm[w_idx]) >> lane) : 0U;
+                uint32_t avail_mask = (avail == 32U) ? 0xFFFFFFFFU : ((1U << avail) - 1U);
+                if ((inv_word & avail_mask) == avail_mask) {
+                    valid = 0;
+                    kf = 0ULL;
+                    kr = 0ULL;
+                    i += avail;
+                    continue;
+                }
+                uint64_t bword = __ldg(&seqX.bits[w_idx]) >> (lane << 1);
+                for (uint32_t k = 0U; k < avail; k++) {
+                    uint64_t b = bword & 3ULL;
+                    bword >>= 2;
+                    if (((inv_word >> k) & 1U) == 0U) {
+                        kf = ((kf << 2) | b) & mask;
+                        kr = (kr >> 2) | ((b ^ 3ULL) << rc_shift);
+                        uint64_t cur_i = i + k;
+                        if (++valid >= wl && cur_i >= t_start) {
+                            PosT posX = (PosT)(cur_i + 1ULL - (uint64_t)wl);
+                            uint64_t sf_base = kf & eff_mask;
+                            uint64_t sr_base = kr & eff_mask;
+                            uint64_t x_seed_lsb = 0ULL;
+                            if constexpr (!DIRECT_CSR) {
+                                x_seed_lsb = load_32_2bit(seqX.bits, posX);
+                            }
+
+                            uint64_t rem_mask = care_bits_lo;
+                            bool first_iter = true;
+                            while (true) {
+                                uint64_t flip_f = 0ULL;
+                                uint64_t flip_r = 0ULL;
+                                if (!first_iter) {
+                                    if (rem_mask == 0ULL) break;
+                                    int bit2 = __ffsll((long long)rem_mask) - 1;
+                                    rem_mask &= (rem_mask - 1ULL);
+                                    flip_f = 2ULL << bit2;
+                                    flip_r = 2ULL << (rc_shift - bit2);
+                                }
+                                first_iter = false;
+
+                                uint64_t sf = sf_base ^ flip_f;
+                                uint64_t sr = sr_base ^ flip_r;
+                                uint32_t x_strand = (sf <= sr) ? 0U : 1U;
+                                uint64_t canon = x_strand ? sr : sf;
+                                bool is_pal = (sf == sr);
+
+                                uint32_t st, en, j;
+                                uint32_t tag = 0U;
+                                if constexpr (DIRECT_CSR) {
+                                    uint32_t bkt = (uint32_t)canon;
+                                    st = __ldg(&bucket_off[bkt]);
+                                    en = __ldg(&bucket_off[bkt + 1U]);
+                                    if (st == en) continue;
+                                    j = st;
+                                } else {
+                                    uint64_t h = fmix64(canon);
+                                    if (part_filter) {
+                                        uint32_t p = (uint32_t)(h >> 56);
+                                        if (p < part_start || p >= part_end) continue;
+                                    }
+                                    uint32_t bkt = (uint32_t)(h >> shift_bits) - bucket_base;
+                                    st = __ldg(&bucket_off[bkt]);
+                                    en = __ldg(&bucket_off[bkt + 1U]);
+                                    if (st == en) continue;
+
+                                    tag = (uint32_t)(h >> tag_shift);
+                                    j = st;
+                                    if (en - st <= 16U) {
+                                        while (j < en && __ldg(&idx_tags[j]) < tag) j++;
+                                    } else {
+                                        uint32_t lo = st, hi = en;
+                                        while (lo < hi) {
+                                            uint32_t mid = lo + ((hi - lo) >> 1);
+                                            if (__ldg(&idx_tags[mid]) < tag) lo = mid + 1U;
+                                            else hi = mid;
+                                        }
+                                        j = lo;
+                                    }
+                                    if (j >= en || __ldg(&idx_tags[j]) != tag) continue;
+                                }
+
+                                uint64_t x_probe_lsb = 0ULL;
+                                if constexpr (!DIRECT_CSR) {
+                                    x_probe_lsb = (x_seed_lsb ^ flip_r) & eff_mask;
+                                }
+
+                                while (j < en && (DIRECT_CSR || __ldg(&idx_tags[j]) == tag)) {
+                                    ValT ps = __ldg(&idx_vals[j]);
+                                    PosT posY_orig = (PosT)(ps >> 1);
+                                    uint32_t y_strand = (uint32_t)ps & 1U;
+                                    uint64_t y_word = 0ULL;
+                                    if constexpr (!DIRECT_CSR) {
+                                        y_word = load_32_2bit(seqY.bits, posY_orig);
+                                    }
+
+                                    if (is_pal || (x_strand == y_strand)) {
+                                        bool match_ok = DIRECT_CSR || (((y_word ^ x_probe_lsb) & eff_mask) == 0ULL);
+                                        if (match_ok) {
+                                            stage_hit_dev(s_hits, &s_cnt, out_hits, hit_count, max_hits,
+                                                          pack_hit_key_tile<PosT>(key_layout, 0U, posX, posY_orig));
+                                        }
+                                    }
+                                    if (compare_reverse && (is_pal || (x_strand != y_strand))) {
+                                        bool match_ok = true;
+                                        if constexpr (!DIRECT_CSR) {
+                                            uint64_t y_rc_lsb = (~reverse_32_2bit_dev(y_word)) >> rev_rshift;
+                                            match_ok = (((y_rc_lsb ^ x_probe_lsb) & eff_mask) == 0ULL);
+                                        }
+                                        if (match_ok) {
+                                            PosT posY_rc = (PosT)(seqY.len - (uint64_t)posY_orig - (uint64_t)wl);
+                                            stage_hit_dev(s_hits, &s_cnt, out_hits, hit_count, max_hits,
+                                                          pack_hit_key_tile<PosT>(key_layout, 1U, posX, posY_rc));
+                                        }
+                                    }
+                                    j++;
+                                }
+                            }
+                        }
+                    } else {
+                        valid = 0;
+                        kf = 0ULL;
+                        kr = 0ULL;
+                    }
+                }
+                i += avail;
+            }
+        }
+
+        __syncthreads();
+        uint32_t raw_cnt = s_cnt;
+        if (raw_cnt > 0U) {
+            uint32_t flush_cnt = (raw_cnt < GECKO_HIT_STAGE_CAP) ? raw_cnt : GECKO_HIT_STAGE_CAP;
+            if (threadIdx.x == 0) {
+                if (*(volatile const uint32_t *)hit_count <= max_hits) {
+                    s_base = atomicAdd(hit_count, flush_cnt);
+                } else {
+                    s_base = max_hits;
+                }
+            }
+            __syncthreads();
+            uint32_t base = s_base;
+            if (base < max_hits) {
+                uint32_t rem = max_hits - base;
+                uint32_t n_write = (flush_cnt < rem) ? flush_cnt : rem;
+                for (uint32_t k = threadIdx.x; k < n_write; k += blockDim.x) {
+                    out_hits[base + k] = s_hits[k];
+                }
+            }
+        }
+        if (wave + 1U < num_waves) {
+            if (raw_cnt > 0U && threadIdx.x == 0) {
+                s_cnt = 0U;
+            }
+            __syncthreads();
+        }
+    }
+}
+
 /* ---- F16: L2-Resident Wave-Scheduled Hash-Partitioned Probe Kernels ---- */
 
 struct L2PartPlan {
@@ -1422,6 +1647,7 @@ static uint32_t gpu_query_tile_left_maximal_impl(
     uint64_t seed_mask,
     bool compare_reverse,
     uint32_t two_hit_window,
+    uint8_t max_transitions,
     uint64_t tile_start,
     uint64_t tile_end,
     HitKeyLayout key_layout,
@@ -1465,7 +1691,7 @@ static uint32_t gpu_query_tile_left_maximal_impl(
     bool ran_l2_part = false;
 
     /* F16 + W3-F13b: L2-Resident Wave-Scheduled Hash-Partitioned Probe (optional Hybrid pre-bypass) */
-    if (query_mode == GECKO_QMODE_L2_PART || query_mode == GECKO_QMODE_HYBRID) {
+    if (max_transitions == 0U && (query_mode == GECKO_QMODE_L2_PART || query_mode == GECKO_QMODE_HYBRID)) {
         L2PartPlan plan = choose_l2_part_plan(idx, l2_cache_bytes);
         if (plan.P >= 2U &&
             tile_len <= (1ULL << 24) &&
@@ -1607,7 +1833,25 @@ static uint32_t gpu_query_tile_left_maximal_impl(
 
         {
             CudaEventScope ev(prof, prof ? &prof->mono_probe_ms : nullptr, stream);
-            if (idx.is_direct_csr) {
+            if (max_transitions > 0U) {
+                if (idx.is_direct_csr) {
+                    query_transitions_kernel<true, ValT, PosT><<<grid, 256, 0, stream>>>(
+                        seqX, seqY,
+                        idx.d_bucket_off, nullptr, idx_vals,
+                        0, 0, 0U, 256U, 0U,
+                        wl, seed_mask, compare_reverse,
+                        tile_start, tile_end, num_waves, key_layout,
+                        d_hits, d_hit_count, max_hits);
+                } else {
+                    query_transitions_kernel<false, ValT, PosT><<<grid, 256, 0, stream>>>(
+                        seqX, seqY,
+                        idx.d_bucket_off, idx.d_tags, idx_vals,
+                        idx.shift_bits, idx.tag_shift, idx.part_start, idx.part_end, idx.bucket_base,
+                        wl, seed_mask, compare_reverse,
+                        tile_start, tile_end, num_waves, key_layout,
+                        d_hits, d_hit_count, max_hits);
+                }
+            } else if (idx.is_direct_csr) {
                 query_left_maximal_kernel<true, false, ValT, PosT><<<grid, 256, 0, stream>>>(
                     seqX, seqY,
                     idx.d_bucket_off, nullptr, idx_vals, idx.d_dropped_bitmap, nullptr,
@@ -1686,7 +1930,7 @@ static uint32_t gpu_query_tile_left_maximal_impl(
         uint64_t span_mask = (wl == 32) ? ~0ULL : ((1ULL << (2 * wl)) - 1ULL);
         bool is_spaced = (seed_mask != 0ULL && seed_mask != span_mask);
         bool part_filter = (idx.part_start != 0U || idx.part_end != 256U);
-        bool check_self_prev = !is_spaced && (!part_filter || idx.has_global_dropped_bm);
+        bool check_self_prev = !is_spaced && (max_transitions == 0U) && (!part_filter || idx.has_global_dropped_bm);
         uint8_t *d_flags = reinterpret_cast<uint8_t *>(d_out_frags);
 
         size_t sel_bytes = 0;
@@ -1732,6 +1976,7 @@ uint32_t gpu_query_tile_left_maximal(
     uint64_t seed_mask,
     bool compare_reverse,
     uint32_t two_hit_window,
+    uint8_t max_transitions,
     uint64_t tile_start,
     uint64_t tile_end,
     HitKeyLayout key_layout,
@@ -1759,7 +2004,7 @@ uint32_t gpu_query_tile_left_maximal(
     if (!idx.is_wide_vals && !use_wide_coords) {
         return gpu_query_tile_left_maximal_impl<uint32_t, uint32_t>(
             seqX, seqY, seqY_rc, idx, idx.d_vals, wl, seed_mask, compare_reverse,
-            two_hit_window, tile_start, tile_end, key_layout, l2_cache_bytes, query_mode,
+            two_hit_window, max_transitions, tile_start, tile_end, key_layout, l2_cache_bytes, query_mode,
             d_stats_buf, d_hits, d_hits_sorted, d_out_frags, d_hit_count,
             d_cub_temp, cub_temp_cap, max_hits, out_raw_leftmax, out_overflowed,
             out_sorted_hits, out_alt_buf, out_valid_q, out_bypassed_q,
@@ -1767,7 +2012,7 @@ uint32_t gpu_query_tile_left_maximal(
     } else if (!idx.is_wide_vals) {
         return gpu_query_tile_left_maximal_impl<uint32_t, uint64_t>(
             seqX, seqY, seqY_rc, idx, idx.d_vals, wl, seed_mask, compare_reverse,
-            two_hit_window, tile_start, tile_end, key_layout, l2_cache_bytes, query_mode,
+            two_hit_window, max_transitions, tile_start, tile_end, key_layout, l2_cache_bytes, query_mode,
             d_stats_buf, d_hits, d_hits_sorted, d_out_frags, d_hit_count,
             d_cub_temp, cub_temp_cap, max_hits, out_raw_leftmax, out_overflowed,
             out_sorted_hits, out_alt_buf, out_valid_q, out_bypassed_q,
@@ -1775,7 +2020,7 @@ uint32_t gpu_query_tile_left_maximal(
     } else {
         return gpu_query_tile_left_maximal_impl<uint64_t, uint64_t>(
             seqX, seqY, seqY_rc, idx, idx.d_vals64, wl, seed_mask, compare_reverse,
-            two_hit_window, tile_start, tile_end, key_layout, l2_cache_bytes, query_mode,
+            two_hit_window, max_transitions, tile_start, tile_end, key_layout, l2_cache_bytes, query_mode,
             d_stats_buf, d_hits, d_hits_sorted, d_out_frags, d_hit_count,
             d_cub_temp, cub_temp_cap, max_hits, out_raw_leftmax, out_overflowed,
             out_sorted_hits, out_alt_buf, out_valid_q, out_bypassed_q,

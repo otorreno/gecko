@@ -210,6 +210,11 @@ struct CompareArgs {
     #[arg(long, num_args = 0..=1, default_missing_value = "40", value_name = "WINDOW")]
     two_hit: Option<u32>,
 
+    /// Maximum transitions (A<->G, C<->T) tolerated inside a seed hit (0 = exact [default, zero
+    /// overhead]; 1 = LASTZ/KegAlign T=1 transition-tolerant seed probing for divergent genomes).
+    #[arg(long, default_value_t = 0, value_parser = clap::value_parser!(u8).range(0..=1))]
+    transitions: u8,
+
     /// Skip 32-mers occurring more than this many times in a genome.
     #[arg(long, default_value_t = 1000)]
     freq_limit: u64,
@@ -259,9 +264,14 @@ struct CompareArgs {
     #[arg(long, default_value_t = 4)]
     match_score: i64,
 
-    /// Mismatch penalty (positive value subtracted on mismatch).
+    /// Mismatch / transversion penalty (positive value subtracted on mismatch).
     #[arg(long, default_value_t = 4)]
     mismatch_penalty: i64,
+
+    /// Optional purine/pyrimidine transition (A<->G, C<->T) penalty (defaults to --mismatch-penalty;
+    /// lower values such as 1 increase sensitivity on divergent genomes with zero default overhead).
+    #[arg(long)]
+    transition_penalty: Option<i64>,
 
     /// Ambiguous 'N' base penalty (positive value subtracted on 'N').
     #[arg(long, default_value_t = 1)]
@@ -400,6 +410,14 @@ struct AllVsAllArgs {
     /// Require two non-overlapping seed hits on the same diagonal within WINDOW bp before extension.
     #[arg(long, num_args = 0..=1, default_missing_value = "40", value_name = "WINDOW")]
     two_hit: Option<u32>,
+
+    /// Maximum transitions (A<->G, C<->T) tolerated inside a seed hit (0 = exact [default]; 1 = T=1).
+    #[arg(long, default_value_t = 0, value_parser = clap::value_parser!(u8).range(0..=1))]
+    transitions: u8,
+
+    /// Optional purine/pyrimidine transition (A<->G, C<->T) penalty (defaults to mismatch penalty 4).
+    #[arg(long)]
+    transition_penalty: Option<i64>,
 
     /// Include lowercase (soft-masked) bases when generating k-mer seeds.
     #[arg(long)]
@@ -587,10 +605,12 @@ fn cmd_compare(args: CompareArgs) -> Result<()> {
         scoring: Scoring {
             match_score: args.match_score,
             mismatch_penalty: args.mismatch_penalty,
+            transition_penalty: args.transition_penalty.unwrap_or(args.mismatch_penalty),
             n_penalty: args.n_penalty,
         },
         seeding_mode: args.seeding.into(),
         two_hit_window: args.two_hit,
+        max_transitions: args.transitions,
         collect_coverage: formats.contains(&OutputFormat::Mat),
     };
 
@@ -1211,6 +1231,10 @@ fn cmd_all_vs_all(args: AllVsAllArgs) -> Result<()> {
         .map(gecko_core::SpacedSeed::parse)
         .transpose()?;
     let word_length = spaced_seed.as_ref().map_or(args.word_length, |sp| sp.span);
+    let mut scoring = Scoring::default();
+    if let Some(tp) = args.transition_penalty {
+        scoring.transition_penalty = tp;
+    }
     let config = CompareConfig {
         min_length: args.min_length,
         min_similarity: args.min_similarity,
@@ -1220,8 +1244,10 @@ fn cmd_all_vs_all(args: AllVsAllArgs) -> Result<()> {
         soft_mask: !args.no_soft_mask,
         memory_budget: args.memory,
         compare_reverse: !args.forward_only,
+        scoring,
         seeding_mode: args.seeding.into(),
         two_hit_window: args.two_hit,
+        max_transitions: args.transitions,
         collect_coverage: formats.contains(&OutputFormat::Mat),
         ..Default::default()
     };

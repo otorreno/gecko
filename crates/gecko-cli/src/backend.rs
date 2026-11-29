@@ -117,7 +117,10 @@ pub fn resolve_backend(
     cache_dir: Option<&Path>,
 ) -> Result<SelectedBackend> {
     let cuda_eligible = cache_dir.is_none() && (8..=32).contains(&config.word_length);
-    let wgpu_eligible = cuda_eligible && config.two_hit_window.is_none();
+    let wgpu_eligible = cuda_eligible
+        && config.two_hit_window.is_none()
+        && config.max_transitions == 0
+        && !config.scoring.has_transition_weight();
     match requested {
         BackendArg::Cpu => Ok(SelectedBackend::Cpu),
         BackendArg::Cuda => {
@@ -144,6 +147,16 @@ pub fn resolve_backend(
             }
             if config.two_hit_window.is_some() {
                 bail!("--two-hit is currently supported on `--backend cpu` and `--backend cuda`");
+            }
+            if config.max_transitions > 0 {
+                bail!(
+                    "--transitions is currently supported on `--backend cpu` and `--backend cuda`"
+                );
+            }
+            if config.scoring.has_transition_weight() {
+                bail!(
+                    "--transition-penalty is currently supported on `--backend cpu` and `--backend cuda`"
+                );
             }
             Ok(SelectedBackend::Wgpu)
         }

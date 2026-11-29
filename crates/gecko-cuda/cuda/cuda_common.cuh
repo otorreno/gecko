@@ -105,11 +105,11 @@ struct GeckoCudaConfig {
     int32_t  match_score;      /* off 28: > 0 */
     int32_t  mismatch_penalty; /* off 32: >= 0 */
     int32_t  n_penalty;        /* off 36: >= 0 */
-    uint8_t  soft_mask;        /* off 40: 0 or 1 */
-    uint8_t  compare_reverse;  /* off 41: 0 or 1 */
-    uint8_t  seeding_mode;     /* off 42: 0=Exact, 1=Minimizer, 2=Auto */
-    uint8_t  _pad0;            /* off 43: must be 0 */
-    uint32_t _pad1;            /* off 44: explicit tail padding to 48 bytes, must be 0 */
+    uint8_t  soft_mask;          /* off 40: 0 or 1 */
+    uint8_t  compare_reverse;    /* off 41: 0 or 1 */
+    uint8_t  seeding_mode;       /* off 42: 0=Exact, 1=Minimizer, 2=Auto */
+    uint8_t  max_transitions;    /* off 43: 0 = exact seed, 1 = 1-transition-tolerant seed */
+    int32_t  transition_penalty; /* off 44: >= 0 (defaults to mismatch_penalty) */
 };
 static_assert(sizeof(GeckoCudaConfig) == 48, "GeckoCudaConfig must be exactly 48 bytes");
 
@@ -461,12 +461,13 @@ GECKO_HD bool gecko_cuda_should_use_minimizer(
     int wl,
     bool is_spaced,
     uint32_t two_hit_window,
-    uint32_t freq_limit
+    uint32_t freq_limit,
+    uint8_t max_transitions = 0U
 ) {
     if (seeding_mode != GECKO_SEEDING_MINIMIZER && seeding_mode != GECKO_SEEDING_AUTO) {
         return false;
     }
-    if (is_spaced || two_hit_window > 0U || freq_limit == 0U) return false;
+    if (is_spaced || two_hit_window > 0U || freq_limit == 0U || max_transitions > 0U) return false;
     int kp = 0, w = 0;
     return gecko_minimizer_params(wl, kp, w);
 }
@@ -1398,6 +1399,7 @@ uint32_t gpu_query_tile_left_maximal(
     uint64_t seed_mask,
     bool compare_reverse,
     uint32_t two_hit_window,
+    uint8_t max_transitions,
     uint64_t tile_start,
     uint64_t tile_end,
     HitKeyLayout key_layout,
@@ -1478,6 +1480,7 @@ uint32_t gpu_extend_tile_two_tier(
     float sim_th,
     int match_score,
     int mismatch_penalty,
+    int transition_penalty,
     int n_penalty,
     uint64_t *d_long_seeds,
     uint32_t *d_long_count,

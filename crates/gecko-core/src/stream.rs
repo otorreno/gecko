@@ -1210,6 +1210,8 @@ fn compare_streaming_typed<PS: PsSlice, C: DiagPairOps>(
     let rc_shift = (2 * (wl - 1)) as u32;
     let ny = reference.seq.len as u64;
 
+    let max_transitions = config.max_transitions;
+    let inexact_seed = ref_index.spaced_mask.is_some() || max_transitions > 0;
     let fwd_opts = ExtendOptions {
         min_length: config.min_length,
         min_similarity: config.min_similarity,
@@ -1217,7 +1219,7 @@ fn compare_streaming_typed<PS: PsSlice, C: DiagPairOps>(
         fixed_length: config.fixed_length,
         strand: 'f',
         scoring: config.scoring,
-        spaced_seed: ref_index.spaced_mask.is_some(),
+        spaced_seed: inexact_seed,
     };
     let rev_opts = ExtendOptions {
         strand: 'r',
@@ -1233,15 +1235,21 @@ fn compare_streaming_typed<PS: PsSlice, C: DiagPairOps>(
         s = e;
     }
 
-    let has_unique_bm = !ref_index.unique_bm.is_empty();
-    let spaced_prefix_nonneg = if let Some(seed_mask) = ref_index.spaced_mask {
+    let has_unique_bm = !ref_index.unique_bm.is_empty() && max_transitions == 0;
+    let spaced_prefix_nonneg = if max_transitions > 0 {
+        false
+    } else if let Some(seed_mask) = ref_index.spaced_mask {
+        let worst_pen = config
+            .scoring
+            .mismatch_penalty
+            .max(config.scoring.transition_penalty);
         let mut s = 0i64;
         let mut ok = true;
         for i in 0..wl {
             if ((seed_mask >> (2 * i)) & 3) != 0 {
                 s += config.scoring.match_score;
             } else {
-                s -= config.scoring.mismatch_penalty;
+                s -= worst_pen;
             }
             if s < 0 {
                 ok = false;
@@ -1298,25 +1306,47 @@ fn compare_streaming_typed<PS: PsSlice, C: DiagPairOps>(
                     };
                 }
 
-                scan_query_chunk(
-                    query,
-                    reference,
-                    rev_ref,
-                    ref_index,
-                    ps_slice,
-                    chunk_start,
-                    chunk_end,
-                    wl,
-                    ny,
-                    mask,
-                    rc_shift,
-                    config.soft_mask,
-                    config.max_rep.max(1),
-                    fwd_opts,
-                    rev_opts,
-                    isa,
-                    &mut state,
-                );
+                if max_transitions == 0 {
+                    scan_query_chunk(
+                        query,
+                        reference,
+                        rev_ref,
+                        ref_index,
+                        ps_slice,
+                        chunk_start,
+                        chunk_end,
+                        wl,
+                        ny,
+                        mask,
+                        rc_shift,
+                        config.soft_mask,
+                        config.max_rep.max(1),
+                        fwd_opts,
+                        rev_opts,
+                        isa,
+                        &mut state,
+                    );
+                } else {
+                    scan_query_chunk_transitions(
+                        query,
+                        reference,
+                        rev_ref,
+                        ref_index,
+                        ps_slice,
+                        chunk_start,
+                        chunk_end,
+                        wl,
+                        ny,
+                        mask,
+                        rc_shift,
+                        config.soft_mask,
+                        config.max_rep.max(1),
+                        fwd_opts,
+                        rev_opts,
+                        isa,
+                        &mut state,
+                    );
+                }
 
                 state.last_chunk_end = chunk_end;
                 state
@@ -3354,6 +3384,426 @@ fn scan_query_chunk<PS: PsSlice, C: DiagPairOps>(
     }
 }
 
+/// Lossless `[min_x ..= max_x]` diagonal skip cache used exclusively by the opt-in
+/// `--transitions 1` scanner (`min_x = pos_x + wl`, `max_x = xfil_max - (wl - 1)`).
+struct TransDiagCache {
+    slots: Vec<(i64, u64, u64)>,
+}
+
+impl TransDiagCache {
+    const BITS: u32 = 12;
+    const LEN: usize = 1 << Self::BITS;
+
+    fn new() -> Self {
+        Self {
+            slots: vec![(i64::MIN, 0, 0); Self::LEN],
+        }
+    }
+
+    #[inline(always)]
+    fn is_covered(&self, diag: i64, pos_x: u64) -> bool {
+        let idx = ((diag as u64).wrapping_mul(FIB_MULT) >> (64 - Self::BITS)) as usize;
+        let (d, min_x, max_x) = unsafe { *self.slots.get_unchecked(idx) };
+        d == diag && pos_x >= min_x && pos_x <= max_x
+    }
+
+    #[inline(always)]
+    fn record(&mut self, diag: i64, min_x: u64, max_x: u64) {
+        if max_x < min_x {
+            return;
+        }
+        let idx = ((diag as u64).wrapping_mul(FIB_MULT) >> (64 - Self::BITS)) as usize;
+        let slot = unsafe { self.slots.get_unchecked_mut(idx) };
+        if slot.0 == diag {
+            if min_x <= slot.2.saturating_add(1) {
+                slot.1 = slot.1.min(min_x);
+                slot.2 = slot.2.max(max_x);
+            } else if max_x > slot.2 {
+                *slot = (diag, min_x, max_x);
+            }
+        } else {
+            *slot = (diag, min_x, max_x);
+        }
+    }
+}
+
+/// Opt-in 1-transition-tolerant seed scanner (`--transitions 1`, LASTZ/KegAlign `T=1` semantics).
+///
+/// For every valid query position, probes the exact canonical key plus every single-transition
+/// neighbor across all care positions of `seed_mask` (using the exact 2-bit identity
+/// `(b ^ 2) ^ 3 == (b ^ 3) ^ 2`). Never called when `max_transitions == 0`, guaranteeing zero
+/// overhead on the default exact-seed hot path.
+#[allow(clippy::too_many_arguments)]
+fn scan_query_chunk_transitions<PS: PsSlice, C: DiagPairOps>(
+    query: &Genome,
+    reference: &Genome,
+    rev_ref: Option<&Genome>,
+    ref_index: &RefIndex,
+    ps_slice: PS,
+    chunk_start: usize,
+    chunk_end: usize,
+    wl: usize,
+    ny: u64,
+    mask: u64,
+    rc_shift: u32,
+    soft_mask: bool,
+    max_rep: usize,
+    fwd_opts: ExtendOptions,
+    rev_opts: ExtendOptions,
+    isa: IsaTier,
+    state: &mut WorkerState<C>,
+) {
+    let seq_x = &query.seq;
+    let p_start = ref_index.part_start as u32;
+    let p_end = ref_index.part_end as u32;
+    let part_filter = p_start != 0 || p_end != 256;
+    let seed_mask = ref_index.spaced_mask.unwrap_or(mask);
+    let fwd_only = ref_index.forward_only;
+    let ps_ptr = ps_slice.as_ps_ptr();
+    let wl_u64 = wl as u64;
+    let scan_end = (chunk_end + wl - 1).min(seq_x.len);
+    let two_hit_window = state.two_hit_window as u64;
+
+    let mut fwd_trans_cache = TransDiagCache::new();
+    let mut rev_trans_cache = rev_ref.map(|_| TransDiagCache::new());
+
+    let handle_hit = |state: &mut WorkerState<C>,
+                          fwd_tc: &mut TransDiagCache,
+                          rev_tc: &mut Option<TransDiagCache>,
+                          is_rev: bool,
+                          pos_x: u64,
+                          pos_y: u64,
+                          x_seed_lsb: u64,
+                          flip_r: u64,
+                          verify_probe: bool| {
+        let diag = pos_x as i64 - pos_y as i64;
+        let covered = if !is_rev {
+            fwd_tc.is_covered(diag, pos_x)
+        } else {
+            rev_tc.as_ref().unwrap().is_covered(diag, pos_x)
+        };
+        if covered {
+            return;
+        }
+        let (target, opts) = if !is_rev {
+            (reference, fwd_opts)
+        } else {
+            (rev_ref.unwrap(), rev_opts)
+        };
+        let y_word = target.seq.load_32(pos_y as usize);
+        if verify_probe && (((x_seed_lsb ^ flip_r ^ y_word) & seed_mask) != 0) {
+            return;
+        }
+        if two_hit_window > 0 {
+            let th_ok = if !is_rev {
+                state
+                    .fwd_two_hit
+                    .as_mut()
+                    .unwrap()
+                    .accept(diag, pos_x, wl_u64, two_hit_window)
+            } else {
+                state
+                    .rev_two_hit
+                    .as_mut()
+                    .unwrap()
+                    .accept(diag, pos_x, wl_u64, two_hit_window)
+            };
+            if !th_ok {
+                state.two_hit_dropped += 1;
+                return;
+            }
+        }
+        let (seed_ident, seed_score) =
+            seed_init_stats_from_diff(x_seed_lsb ^ y_word, wl_u64, opts.scoring, true);
+        state.hits_used += 1;
+        let cx_x = state.sp_x_cursor_for(&query.seq.special_runs, pos_x);
+        let cov_opt = state.coverage.as_mut();
+        let hit = Hit { diag, pos_x };
+        let outcome = match isa {
+            #[cfg(target_arch = "x86_64")]
+            IsaTier::Avx2Bmi2Popcnt => unsafe {
+                extend_single_hit_with_seed_avx2_bmi2(
+                    hit, query, target, opts, seed_ident, seed_score, cx_x, cov_opt,
+                )
+            },
+            #[cfg(target_arch = "x86_64")]
+            IsaTier::Avx2Popcnt => unsafe {
+                extend_single_hit_with_seed_avx2_swar(
+                    hit, query, target, opts, seed_ident, seed_score, cx_x, cov_opt,
+                )
+            },
+            IsaTier::Portable => extend_single_hit_with_seed_portable(
+                hit, query, target, opts, seed_ident, seed_score, cov_opt,
+            ),
+        };
+        if let Some(frag) = outcome.fragment {
+            if seed_score >= 0 {
+                let min_x = pos_x + wl_u64;
+                let max_x = outcome.xfil_max.saturating_sub(wl_u64 - 1);
+                if !is_rev {
+                    fwd_tc.record(diag, min_x, max_x);
+                } else {
+                    rev_tc.as_mut().unwrap().record(diag, min_x, max_x);
+                }
+            }
+            state.fragments.push(frag);
+        } else if !outcome.exceeded_min_len && seed_score >= 0 {
+            let min_x = pos_x + wl_u64;
+            let max_x = outcome.xfil_max.saturating_sub(wl_u64 - 1);
+            if !is_rev {
+                fwd_tc.record(diag, min_x, max_x);
+            } else {
+                rev_tc.as_mut().unwrap().record(diag, min_x, max_x);
+            }
+        }
+    };
+
+    seq_x.for_each_valid_run(chunk_start, scan_end, soft_mask, |rs, re| {
+        if re - rs < wl {
+            return;
+        }
+        let mut kf = 0u64;
+        let mut kr = 0u64;
+        let mut idx = rs;
+        let prime_end = rs + wl - 1;
+        while idx < prime_end {
+            let w_idx = idx >> 5;
+            let lane = idx & 31;
+            let avail = (32 - lane).min(prime_end - idx);
+            let mut word = unsafe { *seq_x.bits.get_unchecked(w_idx) } >> (lane << 1);
+            for _ in 0..avail {
+                let b = word & 3;
+                word >>= 2;
+                kf = if wl == 32 {
+                    (kf << 2) | b
+                } else {
+                    ((kf << 2) | b) & mask
+                };
+                if !fwd_only {
+                    kr = (kr >> 2) | ((b ^ 3) << rc_shift);
+                }
+            }
+            idx += avail;
+        }
+
+        while idx < re {
+            let w_idx = idx >> 5;
+            let lane = idx & 31;
+            let avail = (32 - lane).min(re - idx);
+            let mut word = unsafe { *seq_x.bits.get_unchecked(w_idx) } >> (lane << 1);
+            let start_pos = (idx + 1 - wl) as u64;
+            for pos_x in start_pos..start_pos + avail as u64 {
+                let b = word & 3;
+                word >>= 2;
+                kf = if wl == 32 {
+                    (kf << 2) | b
+                } else {
+                    ((kf << 2) | b) & mask
+                };
+                if !fwd_only {
+                    kr = (kr >> 2) | ((b ^ 3) << rc_shift);
+                }
+
+                let sf_base = kf & seed_mask;
+                let sr_base = kr & seed_mask;
+                let x_seed_lsb = seq_x.load_32(pos_x as usize);
+
+                let mut rem_mask = seed_mask & 0x5555_5555_5555_5555;
+                let mut first = true;
+                loop {
+                    let (flip_f, flip_r) = if first {
+                        first = false;
+                        (0u64, 0u64)
+                    } else {
+                        if rem_mask == 0 {
+                            break;
+                        }
+                        let bit2 = rem_mask.trailing_zeros();
+                        rem_mask &= rem_mask - 1;
+                        (2u64 << bit2, 2u64 << (rc_shift - bit2))
+                    };
+
+                    let sf = sf_base ^ flip_f;
+                    let sr = sr_base ^ flip_r;
+                    let (canon, q_kind) = if fwd_only || sf < sr {
+                        (sf, 0u8)
+                    } else if sr < sf {
+                        (sr, 1u8)
+                    } else {
+                        (sf, 2u8)
+                    };
+
+                    let (lo, hi, verify_probe) = match &ref_index.kind {
+                        RefIndexKind::HashCsr {
+                            sub_bits,
+                            hash_shift,
+                            offsets,
+                            tags,
+                            bloom,
+                            ..
+                        } => {
+                            let h = fmix64(canon);
+                            if part_filter {
+                                let p = (h >> 56) as u32;
+                                if p < p_start || p >= p_end {
+                                    continue;
+                                }
+                            }
+                            if let Some(bm) = bloom.as_ref() {
+                                let bloom_base = p_start << bm.sub_bits;
+                                let blk = if part_filter {
+                                    ((h >> bm.block_shift) as u32) - bloom_base
+                                } else {
+                                    (h >> bm.block_shift) as u32
+                                };
+                                if !unsafe { bm.contains_unchecked(blk as usize, h as u32) } {
+                                    state.bloom_rejected += 1;
+                                    continue;
+                                }
+                            }
+                            let part_bucket_base = p_start << (56 - *hash_shift);
+                            let b_global = (h >> *hash_shift) as u32;
+                            let b_bucket = if part_filter {
+                                b_global - part_bucket_base
+                            } else {
+                                b_global
+                            };
+                            let b_idx = (b_bucket + (b_bucket >> *sub_bits)) as usize;
+                            let s = unsafe { *offsets.get_unchecked(b_idx) } as usize;
+                            let e = unsafe { *offsets.get_unchecked(b_idx + 1) } as usize;
+                            if s == e {
+                                continue;
+                            }
+                            let (lo, hi) = probe_sorted_tags_scalar(tags, s, e, h as u32);
+                            (lo, hi, true)
+                        }
+                        RefIndexKind::DirectCsr {
+                            sub_bits, offsets, ..
+                        } => {
+                            let b_global = canon as u32;
+                            if part_filter {
+                                let p = b_global >> *sub_bits;
+                                if p < p_start || p >= p_end {
+                                    continue;
+                                }
+                            }
+                            let part_bucket_base = p_start << *sub_bits;
+                            let b_bucket = if part_filter {
+                                b_global - part_bucket_base
+                            } else {
+                                b_global
+                            };
+                            let b_idx = (b_bucket + (b_bucket >> *sub_bits)) as usize;
+                            let s = unsafe { *offsets.get_unchecked(b_idx) } as usize;
+                            let e = unsafe { *offsets.get_unchecked(b_idx + 1) } as usize;
+                            (s, e, false)
+                        }
+                    };
+
+                    if lo == hi {
+                        continue;
+                    }
+                    let total = hi - lo;
+                    let step = if total > max_rep {
+                        (total / max_rep).max(1)
+                    } else {
+                        1
+                    };
+                    let mut p_idx = lo;
+                    if fwd_only {
+                        state.word_matches += 1;
+                        state.raw_hits += ((total - 1) / step + 1) as u64;
+                        while p_idx < hi {
+                            let (pos_y, _) = unsafe { ps_ptr.unpack_at(p_idx) };
+                            p_idx += step;
+                            handle_hit(
+                                state,
+                                &mut fwd_trans_cache,
+                                &mut rev_trans_cache,
+                                false,
+                                pos_x,
+                                pos_y,
+                                x_seed_lsb,
+                                flip_r,
+                                verify_probe,
+                            );
+                        }
+                    } else {
+                        let mut matched_any = false;
+                        while p_idx < hi {
+                            let (pos_y, r_strand) = unsafe { ps_ptr.unpack_at(p_idx) };
+                            p_idx += step;
+                            if q_kind == 2 {
+                                matched_any = true;
+                                state.raw_hits += 1;
+                                handle_hit(
+                                    state,
+                                    &mut fwd_trans_cache,
+                                    &mut rev_trans_cache,
+                                    false,
+                                    pos_x,
+                                    pos_y,
+                                    x_seed_lsb,
+                                    flip_r,
+                                    verify_probe,
+                                );
+                                if rev_ref.is_some() {
+                                    state.raw_hits += 1;
+                                    let rev_pos_y = ny - pos_y - wl_u64;
+                                    handle_hit(
+                                        state,
+                                        &mut fwd_trans_cache,
+                                        &mut rev_trans_cache,
+                                        true,
+                                        pos_x,
+                                        rev_pos_y,
+                                        x_seed_lsb,
+                                        flip_r,
+                                        verify_probe,
+                                    );
+                                }
+                            } else if r_strand == q_kind {
+                                matched_any = true;
+                                state.raw_hits += 1;
+                                handle_hit(
+                                    state,
+                                    &mut fwd_trans_cache,
+                                    &mut rev_trans_cache,
+                                    false,
+                                    pos_x,
+                                    pos_y,
+                                    x_seed_lsb,
+                                    flip_r,
+                                    verify_probe,
+                                );
+                            } else if rev_ref.is_some() {
+                                matched_any = true;
+                                state.raw_hits += 1;
+                                let rev_pos_y = ny - pos_y - wl_u64;
+                                handle_hit(
+                                    state,
+                                    &mut fwd_trans_cache,
+                                    &mut rev_trans_cache,
+                                    true,
+                                    pos_x,
+                                    rev_pos_y,
+                                    x_seed_lsb,
+                                    flip_r,
+                                    verify_probe,
+                                );
+                            }
+                        }
+                        if matched_any {
+                            state.word_matches += 1;
+                        }
+                    }
+                }
+            }
+            idx += avail;
+        }
+    });
+}
+
 /// Sort merged fragments and remove any fragment fully contained within a preceding fragment
 /// on the same `(strand, diag, seq_x, seq_y)`.
 pub fn dedup_fragments(fragments: &mut Vec<Fragment>) {
@@ -4245,6 +4695,157 @@ mod tests {
         assert_eq!(
             d0_noflush, d0_with_flush,
             "DirectCsr --two-hit must be independent of MISS_BUF_CAP flush schedule"
+        );
+    }
+
+    #[test]
+    fn transition_weighted_scoring_and_one_transition_seeds_discover_divergent_homologs() {
+        use crate::pipeline::{CompareConfig, compare_genomes, compare_genomes_slab_streaming};
+        use crate::spaced::SpacedSeed;
+
+        let ts_mutate = |b: u8| match b {
+            b'A' => b'G',
+            b'G' => b'A',
+            b'C' => b'T',
+            b'T' => b'C',
+            other => other,
+        };
+        let tv_mutate = |b: u8| match b {
+            b'A' => b'C',
+            b'C' => b'A',
+            b'G' => b'T',
+            b'T' => b'G',
+            other => other,
+        };
+
+        let bases = *b"ACGT";
+        let mut rng = 0x517C_C1B7_2722_0A95u64;
+        let mut gen_dna = |n: usize| -> Vec<u8> {
+            (0..n)
+                .map(|_| {
+                    rng = rng
+                        .wrapping_mul(6364136223846793005)
+                        .wrapping_add(1442695040888963407);
+                    bases[((rng >> 32) & 3) as usize]
+                })
+                .collect()
+        };
+
+        // Construct a 140 bp homolog with 1 transition every 7 bp (20 transitions, 0 exact 12-mers
+        // and 0 exact w12s18 seeds, since every 18-bp window contains >= 2 transitions at care sites?
+        // Wait: 1 transition every 10 bp guarantees 0 exact 12-mers while every 12-mer has <= 1 ts,
+        // and for w12s18 (span 18), 1 transition every 12 bp guarantees 0 exact w12s18 hits while
+        // every window has at most 1 transition on care positions!).
+        let fwd_hom = gen_dna(144);
+        let mut fwd_mut = fwd_hom.clone();
+        for i in (5..144).step_by(12) {
+            fwd_mut[i] = ts_mutate(fwd_mut[i]);
+        }
+
+        // Reverse-strand homolog with 1 transition every 12 bp
+        let rev_hom = gen_dna(144);
+        let mut rev_mut = rev_hom.clone();
+        for i in (6..144).step_by(12) {
+            rev_mut[i] = ts_mutate(rev_mut[i]);
+        }
+        let rev_mut_rc: Vec<u8> = rev_mut
+            .iter()
+            .rev()
+            .map(|&b| crate::seq::complement_base(b))
+            .collect();
+
+        // Transversion-mutated decoy (1 transversion every 6 bp -> should NOT be seeded by T=1!)
+        let tv_hom = gen_dna(144);
+        let mut tv_mut = tv_hom.clone();
+        for i in (3..144).step_by(6) {
+            tv_mut[i] = tv_mutate(tv_mut[i]);
+        }
+
+        let mut sx = gen_dna(200);
+        sx.extend_from_slice(&fwd_hom);
+        sx.extend_from_slice(&gen_dna(200));
+        sx.extend_from_slice(&rev_hom);
+        sx.extend_from_slice(&gen_dna(200));
+        sx.extend_from_slice(&tv_hom);
+        sx.extend_from_slice(&gen_dna(200));
+
+        let mut sy = gen_dna(180);
+        sy.extend_from_slice(&fwd_mut);
+        sy.extend_from_slice(&gen_dna(220));
+        sy.extend_from_slice(&rev_mut_rc);
+        sy.extend_from_slice(&gen_dna(190));
+        sy.extend_from_slice(&tv_mut);
+        sy.extend_from_slice(&gen_dna(200));
+
+        let gx = Genome::from_records("q", [("q0", sx.as_slice())]);
+        let gy = Genome::from_records("r", [("r0", sy.as_slice())]);
+
+        // 1) DirectCsr contiguous k=12: exact (transitions=0) misses both transition-mutated blocks;
+        //    transitions=1 + transition_penalty=1 recovers BOTH forward & reverse blocks with exact score!
+        let cfg_exact_k12 = CompareConfig {
+            word_length: 12,
+            min_length: 100,
+            min_similarity: 70.0,
+            freq_limit: 100,
+            compare_reverse: true,
+            soft_mask: false,
+            scoring: crate::extend::Scoring {
+                match_score: 4,
+                mismatch_penalty: 5,
+                transition_penalty: 1,
+                n_penalty: 1,
+            },
+            max_transitions: 0,
+            ..Default::default()
+        };
+        let res_exact_k12 = compare_genomes(&gx, &gy, &cfg_exact_k12, None).unwrap();
+        assert_eq!(
+            res_exact_k12.fragments.len(),
+            0,
+            "exact k=12 must miss blocks with 1 transition every 12 bp"
+        );
+
+        let cfg_ts1_k12 = CompareConfig {
+            max_transitions: 1,
+            ..cfg_exact_k12.clone()
+        };
+        let res_ts1_k12 = compare_genomes(&gx, &gy, &cfg_ts1_k12, None).unwrap();
+        assert_eq!(res_ts1_k12.stats.forward_fragments, 1);
+        assert_eq!(res_ts1_k12.stats.reverse_fragments, 1);
+        // 144 bp with 12 transitions -> 132 matches * 4 - 12 * 1 = 516 score (or >= if flanking matches)
+        for f in &res_ts1_k12.fragments {
+            assert!(f.length >= 144);
+            assert!(f.score >= 132 * 4 - 12);
+        }
+
+        // 2) HashCsr spaced seed w12s18 with transitions=1 + transition_penalty=1:
+        //    also recovers both strands AND matches multi-slab streaming 100% bit-for-bit!
+        let sp = SpacedSeed::parse("w12s18").unwrap();
+        let cfg_ts1_sp = CompareConfig {
+            word_length: sp.span,
+            spaced_seed: Some(sp),
+            min_length: 100,
+            min_similarity: 70.0,
+            freq_limit: 100,
+            compare_reverse: true,
+            soft_mask: false,
+            scoring: crate::extend::Scoring {
+                match_score: 4,
+                mismatch_penalty: 5,
+                transition_penalty: 1,
+                n_penalty: 1,
+            },
+            max_transitions: 1,
+            ..Default::default()
+        };
+        let res_sp_single = compare_genomes(&gx, &gy, &cfg_ts1_sp, None).unwrap();
+        assert_eq!(res_sp_single.stats.forward_fragments, 1);
+        assert_eq!(res_sp_single.stats.reverse_fragments, 1);
+
+        let res_sp_multi = compare_genomes_slab_streaming(&gx, &gy, &cfg_ts1_sp, 300).unwrap();
+        assert_eq!(
+            res_sp_single.fragments, res_sp_multi.fragments,
+            "multi-slab --transitions 1 must be 100% bit-identical to single-slab"
         );
     }
 }

@@ -886,7 +886,8 @@ extern "C" GeckoCudaRefHandle *gecko_cuda_prepare_ref(
      * when eligible; cleanly fall back to exact/multi-slab if VRAM or GECKO_CUDA_MAX_SLAB_KMERS rejects it. */
     uint64_t total_valid = 0ULL;
     bool want_min = gecko_cuda_should_use_minimizer(
-                        cfg->seeding_mode, wl, h->is_spaced, cfg->two_hit_window, freq_limit)
+                        cfg->seeding_mode, wl, h->is_spaced, cfg->two_hit_window, freq_limit,
+                        cfg->max_transitions)
                     && ref_seq->len >= (uint64_t)wl;
     if (want_min) {
         if (gpu_build_min_index(
@@ -1058,10 +1059,12 @@ static int run_query_and_extend_impl(
     float sim_th = cfg->sim_th;
     int match_score = cfg->match_score;
     int mismatch_penalty = cfg->mismatch_penalty;
+    int transition_penalty = cfg->transition_penalty;
     int n_penalty = cfg->n_penalty;
     uint32_t two_hit_window = cfg->two_hit_window;
+    uint8_t max_transitions = cfg->max_transitions;
 
-    if (h->is_minimizer && two_hit_window > 0U) {
+    if (h->is_minimizer && (two_hit_window > 0U || max_transitions > 0U)) {
         return -1;
     }
 
@@ -1180,6 +1183,10 @@ static int run_query_and_extend_impl(
         } else if (h->wl <= 19) {
             init_tile_bp = 4ULL * 1024ULL * 1024ULL;
         }
+        if (max_transitions > 0U) {
+            uint64_t ts_cap = (h->wl <= 14) ? (512ULL * 1024ULL) : (1ULL * 1024ULL * 1024ULL);
+            if (init_tile_bp > ts_cap) init_tile_bp = ts_cap;
+        }
         if (!h->soft_mask && init_tile_bp > 1ULL * 1024ULL * 1024ULL) {
             init_tile_bp >>= 1;
         }
@@ -1263,7 +1270,7 @@ static int run_query_and_extend_impl(
             bool frag_overflow = false;
             uint32_t n_frags = gpu_extend_tile_two_tier(
                 tile_sorted_hits, n_hits, key_layout, viewX, viewY, viewY_rc,
-                h->wl, false, min_len, sim_th, match_score, mismatch_penalty, n_penalty,
+                h->wl, false, min_len, sim_th, match_score, mismatch_penalty, transition_penalty, n_penalty,
                 tile_long_seeds, d_long_count, d_out_frags, d_frag_count,
                 frags_cap, frag_overflow, use_wide_coords, &prof, stream);
             if (frag_overflow && (tile_end - tile_start) > 1ULL) {
@@ -1336,7 +1343,7 @@ static int run_query_and_extend_impl(
             }
 
             /* F16 + W3-F13b: Regime-optimal adaptive query mode per slab */
-            int slab_query_mode = env_query_mode;
+            int slab_query_mode = (max_transitions > 0U) ? GECKO_QMODE_MONOLITHIC : env_query_mode;
             if (slab_query_mode == GECKO_QMODE_AUTO) {
                 if (active_idx->is_direct_csr || !active_idx->d_tags) {
                     slab_query_mode = GECKO_QMODE_MONOLITHIC;
@@ -1363,15 +1370,16 @@ static int run_query_and_extend_impl(
                 uint64_t tile_bypassed_q = 0ULL;
                 bool probe_auto_sample = (slab_query_mode == GECKO_QMODE_AUTO);
                 int run_mode = probe_auto_sample ? GECKO_QMODE_HYBRID : slab_query_mode;
-                bool want_stats = probe_auto_sample ||
-                                  (prof.enabled && !recorded_tile0_stats && active_idx->d_ref_non_unique_bm != nullptr);
+                bool want_stats = (max_transitions == 0U) &&
+                                  (probe_auto_sample ||
+                                   (prof.enabled && !recorded_tile0_stats && active_idx->d_ref_non_unique_bm != nullptr));
 
                 uint64_t *tile_sorted_hits = d_hits;
                 uint64_t *tile_long_seeds = d_hits_sorted;
 
                 uint32_t n_hits = gpu_query_tile_left_maximal(
                     viewX, viewY, viewY_rc, *active_idx,
-                    h->wl, h->seed_mask, h->compare_reverse, two_hit_window,
+                    h->wl, h->seed_mask, h->compare_reverse, two_hit_window, max_transitions,
                     tile_start, tile_end, key_layout,
                     l2_cache_budget, run_mode,
                     want_stats ? d_stats_buf : nullptr,
@@ -1416,9 +1424,10 @@ static int run_query_and_extend_impl(
                 }
 
                 bool frag_overflow = false;
+                bool inexact_seed = h->is_spaced || (max_transitions > 0U);
                 uint32_t n_frags = gpu_extend_tile_two_tier(
                     tile_sorted_hits, n_hits, key_layout, viewX, viewY, viewY_rc,
-                    h->wl, h->is_spaced, min_len, sim_th, match_score, mismatch_penalty, n_penalty,
+                    h->wl, inexact_seed, min_len, sim_th, match_score, mismatch_penalty, transition_penalty, n_penalty,
                     tile_long_seeds, d_long_count, d_out_frags, d_frag_count,
                     frags_cap, frag_overflow, use_wide_coords, &prof, stream);
                 if (frag_overflow && (tile_end - tile_start) > 1ULL) {

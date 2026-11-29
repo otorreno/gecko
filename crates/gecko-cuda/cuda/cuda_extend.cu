@@ -25,7 +25,14 @@
 #include <climits>
 #include "cuda_common.cuh"
 
-template <typename PosT>
+static __device__ __forceinline__ bool is_transition_ascii(uint8_t a, uint8_t b) {
+    return (a == (uint8_t)'A' && b == (uint8_t)'G') ||
+           (a == (uint8_t)'G' && b == (uint8_t)'A') ||
+           (a == (uint8_t)'C' && b == (uint8_t)'T') ||
+           (a == (uint8_t)'T' && b == (uint8_t)'C');
+}
+
+template <typename PosT, bool HAS_TS_PEN>
 static __device__ __forceinline__ int score_special_pair(
     const uint64_t * __restrict__ sx_bits,
     const uint64_t * __restrict__ sx_sep,
@@ -45,6 +52,7 @@ static __device__ __forceinline__ int score_special_pair(
     bool sp_y,
     int match_score,
     int mismatch_penalty,
+    int transition_penalty,
     int n_penalty,
     bool &is_sep,
     int &is_match
@@ -69,6 +77,9 @@ static __device__ __forceinline__ int score_special_pair(
         return match_score;
     }
     is_match = 0;
+    if constexpr (HAS_TS_PEN) {
+        if (is_transition_ascii(cx, cy)) return -transition_penalty;
+    }
     return -mismatch_penalty;
 }
 
@@ -102,7 +113,7 @@ static __device__ __forceinline__ uint64_t pack_long_seg(uint32_t seg_start, uin
     return ((uint64_t)seg_start << 32) | (uint64_t)seg_len;
 }
 
-template <typename PosT, typename SPosT>
+template <typename PosT, typename SPosT, bool HAS_TS_PEN>
 static __device__ __forceinline__ void extend_short_impl(
     const uint64_t * __restrict__ hits,
     uint32_t n_hits,
@@ -116,6 +127,7 @@ static __device__ __forceinline__ void extend_short_impl(
     float sim_th,
     int match_score,
     int mismatch_penalty,
+    int transition_penalty,
     int n_penalty,
     uint64_t * __restrict__ long_seeds,
     uint32_t * __restrict__ long_count,
@@ -174,9 +186,16 @@ static __device__ __forceinline__ void extend_short_impl(
         if (is_spaced) {
             uint64_t span_mask = (wl == 32) ? ~0ULL : ((1ULL << (2 * wl)) - 1ULL);
             uint64_t diff = (load_32_2bit(sx_bits, posX) ^ load_32_2bit(dy_bits, posY)) & span_mask;
-            int mm = __popcll((diff | (diff >> 1)) & 0x5555555555555555ULL);
-            nIdent = wl - mm;
-            fscore = nIdent * match_score - mm * mismatch_penalty;
+            if constexpr (HAS_TS_PEN) {
+                int ts = __popcll(((diff >> 1) & ~diff) & 0x5555555555555555ULL);
+                int tv = __popcll(diff & 0x5555555555555555ULL);
+                nIdent = wl - ts - tv;
+                fscore = nIdent * match_score - ts * transition_penalty - tv * mismatch_penalty;
+            } else {
+                int mm = __popcll((diff | (diff >> 1)) & 0x5555555555555555ULL);
+                nIdent = wl - mm;
+                fscore = nIdent * match_score - mm * mismatch_penalty;
+            }
         }
         const int seed_fscore = fscore;
         int fscoreMax = fscore;
@@ -217,19 +236,34 @@ static __device__ __forceinline__ void extend_short_impl(
                 /* F13 Fast-path 2: 32-bp clean popcnt decay shortcut */
                 if (chunk == 32 && sp_any == 0U) {
                     uint64_t diff = wx ^ wy;
-                    int mm = __popcll((diff | (diff >> 1)) & 0x5555555555555555ULL);
-                    int matches = 32 - mm;
-                    if ((int64_t)fscore >= (int64_t)mm * (int64_t)mismatch_penalty &&
-                        (int64_t)fscore <= (int64_t)fscoreMax - (int64_t)matches * (int64_t)match_score) {
-                        fscore += matches * match_score - mm * mismatch_penalty;
-                        nIdent += matches;
-                        continue;
+                    if constexpr (HAS_TS_PEN) {
+                        int ts = __popcll(((diff >> 1) & ~diff) & 0x5555555555555555ULL);
+                        int tv = __popcll(diff & 0x5555555555555555ULL);
+                        int matches = 32 - ts - tv;
+                        int64_t max_drop = (int64_t)ts * (int64_t)transition_penalty
+                                         + (int64_t)tv * (int64_t)mismatch_penalty;
+                        if ((int64_t)fscore >= max_drop &&
+                            (int64_t)fscore <= (int64_t)fscoreMax - (int64_t)matches * (int64_t)match_score) {
+                            fscore += matches * match_score - (int)max_drop;
+                            nIdent += matches;
+                            continue;
+                        }
+                    } else {
+                        int mm = __popcll((diff | (diff >> 1)) & 0x5555555555555555ULL);
+                        int matches = 32 - mm;
+                        if ((int64_t)fscore >= (int64_t)mm * (int64_t)mismatch_penalty &&
+                            (int64_t)fscore <= (int64_t)fscoreMax - (int64_t)matches * (int64_t)match_score) {
+                            fscore += matches * match_score - mm * mismatch_penalty;
+                            nIdent += matches;
+                            continue;
+                        }
                     }
                 }
 
                 if (sp_any == 0U) {
                     for (int s = 0; s < chunk; s++) {
-                        if ((wx & 3ULL) == (wy & 3ULL)) {
+                        uint32_t d = (uint32_t)((wx ^ wy) & 3ULL);
+                        if (d == 0U) {
                             fscore += match_score;
                             nIdent++;
                             if (fscoreMax < fscore) {
@@ -237,6 +271,8 @@ static __device__ __forceinline__ void extend_short_impl(
                                 xfilmax = xfil + (SPosT)(off + s);
                                 maxIdent = nIdent;
                             }
+                        } else if constexpr (HAS_TS_PEN) {
+                            fscore -= (d == 2U) ? transition_penalty : mismatch_penalty;
                         } else {
                             fscore -= mismatch_penalty;
                         }
@@ -250,7 +286,8 @@ static __device__ __forceinline__ void extend_short_impl(
                 } else {
                     for (int s = 0; s < chunk; s++) {
                         if (((sp_any >> s) & 1U) == 0U) {
-                            if ((wx & 3ULL) == (wy & 3ULL)) {
+                            uint32_t d = (uint32_t)((wx ^ wy) & 3ULL);
+                            if (d == 0U) {
                                 fscore += match_score;
                                 nIdent++;
                                 if (fscoreMax < fscore) {
@@ -258,13 +295,15 @@ static __device__ __forceinline__ void extend_short_impl(
                                     xfilmax = xfil + (SPosT)(off + s);
                                     maxIdent = nIdent;
                                 }
+                            } else if constexpr (HAS_TS_PEN) {
+                                fscore -= (d == 2U) ? transition_penalty : mismatch_penalty;
                             } else {
                                 fscore -= mismatch_penalty;
                             }
                         } else {
                             bool is_sep = false;
                             int is_match = 0;
-                            int delta = score_special_pair<PosT>(
+                            int delta = score_special_pair<PosT, HAS_TS_PEN>(
                                 sx_bits, seqX.sep_pos, seqX.n_seps, seqX.iupac_pos, seqX.iupac_byte, seqX.n_iupac,
                                 px0 + (PosT)s, ((spx >> s) & 1U) != 0U,
                                 dy_bits,
@@ -274,7 +313,7 @@ static __device__ __forceinline__ void extend_short_impl(
                                 is_rev0 ? seqY_rc.iupac_byte : seqY.iupac_byte,
                                 is_rev0 ? seqY_rc.n_iupac    : seqY.n_iupac,
                                 py0 + (PosT)s, ((spy >> s) & 1U) != 0U,
-                                match_score, mismatch_penalty, n_penalty, is_sep, is_match);
+                                match_score, mismatch_penalty, transition_penalty, n_penalty, is_sep, is_match);
                             if (is_sep) {
                                 fwd_terminated = true;
                                 break;
@@ -342,45 +381,53 @@ static __device__ __forceinline__ void extend_short_impl(
 
                     if (sp_any_raw == 0U) {
                         uint64_t diff_raw = wx_raw ^ wy_raw;
-                        uint64_t mm_raw = (diff_raw | (diff_raw >> 1)) & 0x5555555555555555ULL;
-                        int mm = __popcll(mm_raw);
-                        int matches = 32 - mm;
-                        /* Order-independent Fast-path 2 popcnt decay (zero reversals!) */
-                        if ((int64_t)fscore >= (int64_t)mm * (int64_t)mismatch_penalty &&
-                            (int64_t)fscore <= (int64_t)fscoreMax - (int64_t)matches * (int64_t)match_score) {
-                            fscore += matches * match_score - mm * mismatch_penalty;
-                            nIdent += matches;
-                            continue;
-                        }
-                        /* Single reversal for clean slow path */
-                        uint64_t mm_rev = reverse_32_2bit_dev(mm_raw);
-                        for (int s = 0; s < 32; s++) {
-                            if ((mm_rev & 1ULL) == 0ULL) {
-                                fscore += match_score;
-                                nIdent++;
-                                if (fscoreMax < fscore) {
-                                    fscoreMax = fscore;
-                                    xfilmax2 = xfil2 - (SPosT)(off + s);
-                                    maxIdent = nIdent;
+                        if constexpr (HAS_TS_PEN) {
+                            int ts = __popcll(((diff_raw >> 1) & ~diff_raw) & 0x5555555555555555ULL);
+                            int tv = __popcll(diff_raw & 0x5555555555555555ULL);
+                            int matches = 32 - ts - tv;
+                            int64_t max_drop = (int64_t)ts * (int64_t)transition_penalty
+                                             + (int64_t)tv * (int64_t)mismatch_penalty;
+                            if ((int64_t)fscore >= max_drop &&
+                                (int64_t)fscore <= (int64_t)fscoreMax - (int64_t)matches * (int64_t)match_score) {
+                                fscore += matches * match_score - (int)max_drop;
+                                nIdent += matches;
+                                continue;
+                            }
+                            uint64_t diff_rev = reverse_32_2bit_dev(diff_raw);
+                            for (int s = 0; s < 32; s++) {
+                                uint32_t d = (uint32_t)(diff_rev & 3ULL);
+                                if (d == 0U) {
+                                    fscore += match_score;
+                                    nIdent++;
+                                    if (fscoreMax < fscore) {
+                                        fscoreMax = fscore;
+                                        xfilmax2 = xfil2 - (SPosT)(off + s);
+                                        maxIdent = nIdent;
+                                    }
+                                } else {
+                                    fscore -= (d == 2U) ? transition_penalty : mismatch_penalty;
                                 }
-                            } else {
-                                fscore -= mismatch_penalty;
+                                if (fscore < 0) {
+                                    bwd_terminated = true;
+                                    break;
+                                }
+                                diff_rev >>= 2;
                             }
-                            if (fscore < 0) {
-                                bwd_terminated = true;
-                                break;
+                        } else {
+                            uint64_t mm_raw = (diff_raw | (diff_raw >> 1)) & 0x5555555555555555ULL;
+                            int mm = __popcll(mm_raw);
+                            int matches = 32 - mm;
+                            /* Order-independent Fast-path 2 popcnt decay (zero reversals!) */
+                            if ((int64_t)fscore >= (int64_t)mm * (int64_t)mismatch_penalty &&
+                                (int64_t)fscore <= (int64_t)fscoreMax - (int64_t)matches * (int64_t)match_score) {
+                                fscore += matches * match_score - mm * mismatch_penalty;
+                                nIdent += matches;
+                                continue;
                             }
-                            mm_rev >>= 2;
-                        }
-                    } else {
-                        uint64_t wx = reverse_32_2bit_dev(wx_raw);
-                        uint64_t wy = reverse_32_2bit_dev(wy_raw);
-                        uint32_t spx = __brev(spx_raw);
-                        uint32_t spy = __brev(spy_raw);
-                        uint32_t sp_any = spx | spy;
-                        for (int s = 0; s < 32; s++) {
-                            if (((sp_any >> s) & 1U) == 0U) {
-                                if ((wx & 3ULL) == (wy & 3ULL)) {
+                            /* Single reversal for clean slow path */
+                            uint64_t mm_rev = reverse_32_2bit_dev(mm_raw);
+                            for (int s = 0; s < 32; s++) {
+                                if ((mm_rev & 1ULL) == 0ULL) {
                                     fscore += match_score;
                                     nIdent++;
                                     if (fscoreMax < fscore) {
@@ -391,10 +438,39 @@ static __device__ __forceinline__ void extend_short_impl(
                                 } else {
                                     fscore -= mismatch_penalty;
                                 }
+                                if (fscore < 0) {
+                                    bwd_terminated = true;
+                                    break;
+                                }
+                                mm_rev >>= 2;
+                            }
+                        }
+                    } else {
+                        uint64_t wx = reverse_32_2bit_dev(wx_raw);
+                        uint64_t wy = reverse_32_2bit_dev(wy_raw);
+                        uint32_t spx = __brev(spx_raw);
+                        uint32_t spy = __brev(spy_raw);
+                        uint32_t sp_any = spx | spy;
+                        for (int s = 0; s < 32; s++) {
+                            if (((sp_any >> s) & 1U) == 0U) {
+                                uint32_t d = (uint32_t)((wx ^ wy) & 3ULL);
+                                if (d == 0U) {
+                                    fscore += match_score;
+                                    nIdent++;
+                                    if (fscoreMax < fscore) {
+                                        fscoreMax = fscore;
+                                        xfilmax2 = xfil2 - (SPosT)(off + s);
+                                        maxIdent = nIdent;
+                                    }
+                                } else if constexpr (HAS_TS_PEN) {
+                                    fscore -= (d == 2U) ? transition_penalty : mismatch_penalty;
+                                } else {
+                                    fscore -= mismatch_penalty;
+                                }
                             } else {
                                 bool is_sep = false;
                                 int is_match = 0;
-                                int delta = score_special_pair<PosT>(
+                                int delta = score_special_pair<PosT, HAS_TS_PEN>(
                                     sx_bits, seqX.sep_pos, seqX.n_seps, seqX.iupac_pos, seqX.iupac_byte, seqX.n_iupac,
                                     (PosT)(xfil2 - (SPosT)(off + s)), ((spx >> s) & 1U) != 0U,
                                     dy_bits,
@@ -404,7 +480,7 @@ static __device__ __forceinline__ void extend_short_impl(
                                     is_rev0 ? seqY_rc.iupac_byte : seqY.iupac_byte,
                                     is_rev0 ? seqY_rc.n_iupac    : seqY.n_iupac,
                                     (PosT)(ycol2 - (SPosT)(off + s)), ((spy >> s) & 1U) != 0U,
-                                    match_score, mismatch_penalty, n_penalty, is_sep, is_match);
+                                    match_score, mismatch_penalty, transition_penalty, n_penalty, is_sep, is_match);
                                 if (is_sep) {
                                     bwd_terminated = true;
                                     break;
@@ -435,7 +511,8 @@ static __device__ __forceinline__ void extend_short_impl(
                         bool sp_x = is_bit_set(sx_sp, px);
                         bool sp_y = is_bit_set(dy_sp, py);
                         if (!sp_x && !sp_y) {
-                            if (base_2bit_dev(sx_bits, px) == base_2bit_dev(dy_bits, py)) {
+                            uint32_t d = base_2bit_dev(sx_bits, px) ^ base_2bit_dev(dy_bits, py);
+                            if (d == 0U) {
                                 fscore += match_score;
                                 nIdent++;
                                 if (fscoreMax < fscore) {
@@ -443,13 +520,15 @@ static __device__ __forceinline__ void extend_short_impl(
                                     xfilmax2 = (SPosT)px;
                                     maxIdent = nIdent;
                                 }
+                            } else if constexpr (HAS_TS_PEN) {
+                                fscore -= (d == 2U) ? transition_penalty : mismatch_penalty;
                             } else {
                                 fscore -= mismatch_penalty;
                             }
                         } else {
                             bool is_sep = false;
                             int is_match = 0;
-                            int delta = score_special_pair<PosT>(
+                            int delta = score_special_pair<PosT, HAS_TS_PEN>(
                                 sx_bits, seqX.sep_pos, seqX.n_seps, seqX.iupac_pos, seqX.iupac_byte, seqX.n_iupac,
                                 px, sp_x,
                                 dy_bits,
@@ -459,7 +538,7 @@ static __device__ __forceinline__ void extend_short_impl(
                                 is_rev0 ? seqY_rc.iupac_byte : seqY.iupac_byte,
                                 is_rev0 ? seqY_rc.n_iupac    : seqY.n_iupac,
                                 py, sp_y,
-                                match_score, mismatch_penalty, n_penalty, is_sep, is_match);
+                                match_score, mismatch_penalty, transition_penalty, n_penalty, is_sep, is_match);
                             if (is_sep) {
                                 bwd_terminated = true;
                                 break;
@@ -527,7 +606,7 @@ static __device__ __forceinline__ void extend_short_impl(
     }
 }
 
-template <typename PosT, typename SPosT>
+template <typename PosT, typename SPosT, bool HAS_TS_PEN>
 static __device__ __forceinline__ void extend_long_warp_impl(
     const uint64_t * __restrict__ hits,
     const uint64_t * __restrict__ long_segs,
@@ -542,6 +621,7 @@ static __device__ __forceinline__ void extend_long_warp_impl(
     float sim_th,
     int match_score,
     int mismatch_penalty,
+    int transition_penalty,
     int n_penalty,
     GpuFrag * __restrict__ out_frags,
     uint32_t * __restrict__ frag_count,
@@ -587,9 +667,16 @@ static __device__ __forceinline__ void extend_long_warp_impl(
         if (is_spaced) {
             uint64_t span_mask = (wl == 32) ? ~0ULL : ((1ULL << (2 * wl)) - 1ULL);
             uint64_t diff = (load_32_2bit(sx_bits, posX) ^ load_32_2bit(dy_bits, posY)) & span_mask;
-            int mm = __popcll((diff | (diff >> 1)) & 0x5555555555555555ULL);
-            nIdent = wl - mm;
-            fscore = nIdent * match_score - mm * mismatch_penalty;
+            if constexpr (HAS_TS_PEN) {
+                int ts = __popcll(((diff >> 1) & ~diff) & 0x5555555555555555ULL);
+                int tv = __popcll(diff & 0x5555555555555555ULL);
+                nIdent = wl - ts - tv;
+                fscore = nIdent * match_score - ts * transition_penalty - tv * mismatch_penalty;
+            } else {
+                int mm = __popcll((diff | (diff >> 1)) & 0x5555555555555555ULL);
+                nIdent = wl - mm;
+                fscore = nIdent * match_score - mm * mismatch_penalty;
+            }
         }
         const int seed_fscore = fscore;
         int fscoreMax = fscore;
@@ -634,15 +721,30 @@ static __device__ __forceinline__ void extend_long_warp_impl(
 
                     /* Fast-path B: 1,024-bp clean coalesced decay tail */
                     uint32_t sp_mask = __ballot_sync(0xFFFFFFFFU, l_sp_any != 0U);
+                    int max_pen = HAS_TS_PEN
+                        ? ((transition_penalty > mismatch_penalty) ? transition_penalty : mismatch_penalty)
+                        : mismatch_penalty;
                     if (sp_mask == 0U &&
-                        (int64_t)fscore >= 1024LL * (int64_t)mismatch_penalty &&
+                        (int64_t)fscore >= 1024LL * (int64_t)max_pen &&
                         (int64_t)fscore <= (int64_t)fscoreMax - 1024LL * (int64_t)match_score) {
                         uint64_t l_diff = l_wx ^ l_wy;
-                        int l_mm = __popcll((l_diff | (l_diff >> 1)) & 0x5555555555555555ULL);
-                        int total_mm = warp_sum(l_mm);
-                        int total_matches = 1024 - total_mm;
-                        fscore += total_matches * match_score - total_mm * mismatch_penalty;
-                        nIdent += total_matches;
+                        if constexpr (HAS_TS_PEN) {
+                            int l_ts = __popcll(((l_diff >> 1) & ~l_diff) & 0x5555555555555555ULL);
+                            int l_tv = __popcll(l_diff & 0x5555555555555555ULL);
+                            int total_ts = warp_sum(l_ts);
+                            int total_tv = warp_sum(l_tv);
+                            int total_matches = 1024 - total_ts - total_tv;
+                            fscore += total_matches * match_score
+                                    - total_ts * transition_penalty
+                                    - total_tv * mismatch_penalty;
+                            nIdent += total_matches;
+                        } else {
+                            int l_mm = __popcll((l_diff | (l_diff >> 1)) & 0x5555555555555555ULL);
+                            int total_mm = warp_sum(l_mm);
+                            int total_matches = 1024 - total_mm;
+                            fscore += total_matches * match_score - total_mm * mismatch_penalty;
+                            nIdent += total_matches;
+                        }
                         off += (SPosT)1024;
                         continue;
                     }
@@ -696,14 +798,29 @@ static __device__ __forceinline__ void extend_long_warp_impl(
                 }
                 if (rem_chunk >= (SPosT)32 && sp_any == 0U) {
                     uint64_t diff = wx ^ wy;
-                    int mm = __popcll((diff | (diff >> 1)) & 0x5555555555555555ULL);
-                    int matches = 32 - mm;
-                    if ((int64_t)fscore >= (int64_t)mm * (int64_t)mismatch_penalty &&
-                        (int64_t)fscore <= (int64_t)fscoreMax - (int64_t)matches * (int64_t)match_score) {
-                        fscore += matches * match_score - mm * mismatch_penalty;
-                        nIdent += matches;
-                        off += (SPosT)32;
-                        continue;
+                    if constexpr (HAS_TS_PEN) {
+                        int ts = __popcll(((diff >> 1) & ~diff) & 0x5555555555555555ULL);
+                        int tv = __popcll(diff & 0x5555555555555555ULL);
+                        int matches = 32 - ts - tv;
+                        int64_t max_drop = (int64_t)ts * (int64_t)transition_penalty
+                                         + (int64_t)tv * (int64_t)mismatch_penalty;
+                        if ((int64_t)fscore >= max_drop &&
+                            (int64_t)fscore <= (int64_t)fscoreMax - (int64_t)matches * (int64_t)match_score) {
+                            fscore += matches * match_score - (int)max_drop;
+                            nIdent += matches;
+                            off += (SPosT)32;
+                            continue;
+                        }
+                    } else {
+                        int mm = __popcll((diff | (diff >> 1)) & 0x5555555555555555ULL);
+                        int matches = 32 - mm;
+                        if ((int64_t)fscore >= (int64_t)mm * (int64_t)mismatch_penalty &&
+                            (int64_t)fscore <= (int64_t)fscoreMax - (int64_t)matches * (int64_t)match_score) {
+                            fscore += matches * match_score - mm * mismatch_penalty;
+                            nIdent += matches;
+                            off += (SPosT)32;
+                            continue;
+                        }
                     }
                 }
 
@@ -713,12 +830,12 @@ static __device__ __forceinline__ void extend_long_warp_impl(
 
                 if (in_bounds) {
                     if (((sp_any >> lane) & 1U) == 0U) {
-                        uint32_t bx = (uint32_t)((wx >> (lane << 1)) & 3ULL);
-                        uint32_t by = (uint32_t)((wy >> (lane << 1)) & 3ULL);
-                        if (bx == by) { delta = match_score; is_match = 1; }
+                        uint32_t d = (uint32_t)(((wx ^ wy) >> (lane << 1)) & 3ULL);
+                        if (d == 0U) { delta = match_score; is_match = 1; }
+                        else if constexpr (HAS_TS_PEN) { delta = (d == 2U) ? -transition_penalty : -mismatch_penalty; }
                         else { delta = -mismatch_penalty; }
                     } else {
-                        delta = score_special_pair<PosT>(
+                        delta = score_special_pair<PosT, HAS_TS_PEN>(
                             sx_bits, seqX.sep_pos, seqX.n_seps, seqX.iupac_pos, seqX.iupac_byte, seqX.n_iupac,
                             (PosT)(xfil + off + (SPosT)lane), ((spx >> lane) & 1U) != 0U,
                             dy_bits,
@@ -728,7 +845,7 @@ static __device__ __forceinline__ void extend_long_warp_impl(
                             is_rev0 ? seqY_rc.iupac_byte : seqY.iupac_byte,
                             is_rev0 ? seqY_rc.n_iupac    : seqY.n_iupac,
                             (PosT)(ycol + off + (SPosT)lane), ((spy >> lane) & 1U) != 0U,
-                            match_score, mismatch_penalty, n_penalty, is_sep, is_match);
+                            match_score, mismatch_penalty, transition_penalty, n_penalty, is_sep, is_match);
                     }
                 }
 
@@ -808,15 +925,30 @@ static __device__ __forceinline__ void extend_long_warp_impl(
 
                         /* Fast-path B: 1,024-bp clean coalesced decay tail */
                         uint32_t sp_mask = __ballot_sync(0xFFFFFFFFU, l_sp_any != 0U);
+                        int max_pen = HAS_TS_PEN
+                            ? ((transition_penalty > mismatch_penalty) ? transition_penalty : mismatch_penalty)
+                            : mismatch_penalty;
                         if (sp_mask == 0U &&
-                            (int64_t)fscore >= 1024LL * (int64_t)mismatch_penalty &&
+                            (int64_t)fscore >= 1024LL * (int64_t)max_pen &&
                             (int64_t)fscore <= (int64_t)fscoreMax - 1024LL * (int64_t)match_score) {
                             uint64_t l_diff = l_wx ^ l_wy;
-                            int l_mm = __popcll((l_diff | (l_diff >> 1)) & 0x5555555555555555ULL);
-                            int total_mm = warp_sum(l_mm);
-                            int total_matches = 1024 - total_mm;
-                            fscore += total_matches * match_score - total_mm * mismatch_penalty;
-                            nIdent += total_matches;
+                            if constexpr (HAS_TS_PEN) {
+                                int l_ts = __popcll(((l_diff >> 1) & ~l_diff) & 0x5555555555555555ULL);
+                                int l_tv = __popcll(l_diff & 0x5555555555555555ULL);
+                                int total_ts = warp_sum(l_ts);
+                                int total_tv = warp_sum(l_tv);
+                                int total_matches = 1024 - total_ts - total_tv;
+                                fscore += total_matches * match_score
+                                        - total_ts * transition_penalty
+                                        - total_tv * mismatch_penalty;
+                                nIdent += total_matches;
+                            } else {
+                                int l_mm = __popcll((l_diff | (l_diff >> 1)) & 0x5555555555555555ULL);
+                                int total_mm = warp_sum(l_mm);
+                                int total_matches = 1024 - total_mm;
+                                fscore += total_matches * match_score - total_mm * mismatch_penalty;
+                                nIdent += total_matches;
+                            }
                             off += (SPosT)1024;
                             continue;
                         }
@@ -868,25 +1000,40 @@ static __device__ __forceinline__ void extend_long_warp_impl(
                     }
                     if (sp_any == 0U) {
                         uint64_t diff = wx ^ wy;
-                        int mm = __popcll((diff | (diff >> 1)) & 0x5555555555555555ULL);
-                        int matches = 32 - mm;
-                        if ((int64_t)fscore >= (int64_t)mm * (int64_t)mismatch_penalty &&
-                            (int64_t)fscore <= (int64_t)fscoreMax - (int64_t)matches * (int64_t)match_score) {
-                            fscore += matches * match_score - mm * mismatch_penalty;
-                            nIdent += matches;
-                            off += (SPosT)32;
-                            continue;
+                        if constexpr (HAS_TS_PEN) {
+                            int ts = __popcll(((diff >> 1) & ~diff) & 0x5555555555555555ULL);
+                            int tv = __popcll(diff & 0x5555555555555555ULL);
+                            int matches = 32 - ts - tv;
+                            int64_t max_drop = (int64_t)ts * (int64_t)transition_penalty
+                                             + (int64_t)tv * (int64_t)mismatch_penalty;
+                            if ((int64_t)fscore >= max_drop &&
+                                (int64_t)fscore <= (int64_t)fscoreMax - (int64_t)matches * (int64_t)match_score) {
+                                fscore += matches * match_score - (int)max_drop;
+                                nIdent += matches;
+                                off += (SPosT)32;
+                                continue;
+                            }
+                        } else {
+                            int mm = __popcll((diff | (diff >> 1)) & 0x5555555555555555ULL);
+                            int matches = 32 - mm;
+                            if ((int64_t)fscore >= (int64_t)mm * (int64_t)mismatch_penalty &&
+                                (int64_t)fscore <= (int64_t)fscoreMax - (int64_t)matches * (int64_t)match_score) {
+                                fscore += matches * match_score - mm * mismatch_penalty;
+                                nIdent += matches;
+                                off += (SPosT)32;
+                                continue;
+                            }
                         }
                     }
 
                     /* Zero bit-reversal trick: forward-order words indexed via rlane = 31 - lane */
                     if (((sp_any >> rlane) & 1U) == 0U) {
-                        uint32_t bx = (uint32_t)((wx >> (rlane << 1)) & 3ULL);
-                        uint32_t by = (uint32_t)((wy >> (rlane << 1)) & 3ULL);
-                        if (bx == by) { delta = match_score; is_match = 1; }
+                        uint32_t d = (uint32_t)(((wx ^ wy) >> (rlane << 1)) & 3ULL);
+                        if (d == 0U) { delta = match_score; is_match = 1; }
+                        else if constexpr (HAS_TS_PEN) { delta = (d == 2U) ? -transition_penalty : -mismatch_penalty; }
                         else { delta = -mismatch_penalty; }
                     } else {
-                        delta = score_special_pair<PosT>(
+                        delta = score_special_pair<PosT, HAS_TS_PEN>(
                             sx_bits, seqX.sep_pos, seqX.n_seps, seqX.iupac_pos, seqX.iupac_byte, seqX.n_iupac,
                             (PosT)(xfil2 - off - (SPosT)lane), ((spx >> rlane) & 1U) != 0U,
                             dy_bits,
@@ -896,7 +1043,7 @@ static __device__ __forceinline__ void extend_long_warp_impl(
                             is_rev0 ? seqY_rc.iupac_byte : seqY.iupac_byte,
                             is_rev0 ? seqY_rc.n_iupac    : seqY.n_iupac,
                             (PosT)(ycol2 - off - (SPosT)lane), ((spy >> rlane) & 1U) != 0U,
-                            match_score, mismatch_penalty, n_penalty, is_sep, is_match);
+                            match_score, mismatch_penalty, transition_penalty, n_penalty, is_sep, is_match);
                     }
                 } else {
                     bool in_bounds = ((SPosT)lane < rem_chunk);
@@ -907,14 +1054,17 @@ static __device__ __forceinline__ void extend_long_warp_impl(
                         bool sp_x = is_bit_set(sx_sp, px);
                         bool sp_y = is_bit_set(dy_sp, py);
                         if (!sp_x && !sp_y) {
-                            if (base_2bit_dev(sx_bits, px) == base_2bit_dev(dy_bits, py)) {
+                            uint32_t d = base_2bit_dev(sx_bits, px) ^ base_2bit_dev(dy_bits, py);
+                            if (d == 0U) {
                                 delta = match_score;
                                 is_match = 1;
+                            } else if constexpr (HAS_TS_PEN) {
+                                delta = (d == 2U) ? -transition_penalty : -mismatch_penalty;
                             } else {
                                 delta = -mismatch_penalty;
                             }
                         } else {
-                            delta = score_special_pair<PosT>(
+                            delta = score_special_pair<PosT, HAS_TS_PEN>(
                                 sx_bits, seqX.sep_pos, seqX.n_seps, seqX.iupac_pos, seqX.iupac_byte, seqX.n_iupac,
                                 px, sp_x,
                                 dy_bits,
@@ -924,7 +1074,7 @@ static __device__ __forceinline__ void extend_long_warp_impl(
                                 is_rev0 ? seqY_rc.iupac_byte : seqY.iupac_byte,
                                 is_rev0 ? seqY_rc.n_iupac    : seqY.n_iupac,
                                 py, sp_y,
-                                match_score, mismatch_penalty, n_penalty, is_sep, is_match);
+                                match_score, mismatch_penalty, transition_penalty, n_penalty, is_sep, is_match);
                         }
                     }
                 }
@@ -1009,9 +1159,23 @@ static __global__ __launch_bounds__(256, 4) void extend_short_kernel(
     uint64_t * __restrict__ long_seeds, uint32_t * __restrict__ long_count,
     GpuFrag * __restrict__ out_frags, uint32_t * __restrict__ frag_count, uint32_t max_frags
 ) {
-    extend_short_impl<uint32_t, int32_t>(
+    extend_short_impl<uint32_t, int32_t, false>(
         hits, n_hits, key_layout, seqX, seqY, seqY_rc,
-        wl, is_spaced, min_len, sim_th, match_score, mismatch_penalty, n_penalty,
+        wl, is_spaced, min_len, sim_th, match_score, mismatch_penalty, mismatch_penalty, n_penalty,
+        long_seeds, long_count, out_frags, frag_count, max_frags);
+}
+
+static __global__ __launch_bounds__(256, 4) void extend_short_kernel_ts(
+    const uint64_t * __restrict__ hits, uint32_t n_hits, HitKeyLayout key_layout,
+    GpuSeqView seqX, GpuSeqView seqY, GpuSeqView seqY_rc,
+    int wl, bool is_spaced, uint32_t min_len, float sim_th,
+    int match_score, int mismatch_penalty, int transition_penalty, int n_penalty,
+    uint64_t * __restrict__ long_seeds, uint32_t * __restrict__ long_count,
+    GpuFrag * __restrict__ out_frags, uint32_t * __restrict__ frag_count, uint32_t max_frags
+) {
+    extend_short_impl<uint32_t, int32_t, true>(
+        hits, n_hits, key_layout, seqX, seqY, seqY_rc,
+        wl, is_spaced, min_len, sim_th, match_score, mismatch_penalty, transition_penalty, n_penalty,
         long_seeds, long_count, out_frags, frag_count, max_frags);
 }
 
@@ -1022,9 +1186,22 @@ static __global__ __launch_bounds__(256, 4) void extend_long_warp_kernel(
     int match_score, int mismatch_penalty, int n_penalty,
     GpuFrag * __restrict__ out_frags, uint32_t * __restrict__ frag_count, uint32_t max_frags
 ) {
-    extend_long_warp_impl<uint32_t, int32_t>(
+    extend_long_warp_impl<uint32_t, int32_t, false>(
         hits, long_segs, n_long, key_layout, seqX, seqY, seqY_rc,
-        wl, is_spaced, min_len, sim_th, match_score, mismatch_penalty, n_penalty,
+        wl, is_spaced, min_len, sim_th, match_score, mismatch_penalty, mismatch_penalty, n_penalty,
+        out_frags, frag_count, max_frags);
+}
+
+static __global__ __launch_bounds__(256, 4) void extend_long_warp_kernel_ts(
+    const uint64_t * __restrict__ hits, const uint64_t * __restrict__ long_segs, uint32_t n_long,
+    HitKeyLayout key_layout, GpuSeqView seqX, GpuSeqView seqY, GpuSeqView seqY_rc,
+    int wl, bool is_spaced, uint32_t min_len, float sim_th,
+    int match_score, int mismatch_penalty, int transition_penalty, int n_penalty,
+    GpuFrag * __restrict__ out_frags, uint32_t * __restrict__ frag_count, uint32_t max_frags
+) {
+    extend_long_warp_impl<uint32_t, int32_t, true>(
+        hits, long_segs, n_long, key_layout, seqX, seqY, seqY_rc,
+        wl, is_spaced, min_len, sim_th, match_score, mismatch_penalty, transition_penalty, n_penalty,
         out_frags, frag_count, max_frags);
 }
 
@@ -1037,9 +1214,23 @@ static __global__ __launch_bounds__(256, 2) void extend_short_kernel_u64(
     uint64_t * __restrict__ long_seeds, uint32_t * __restrict__ long_count,
     GpuFrag * __restrict__ out_frags, uint32_t * __restrict__ frag_count, uint32_t max_frags
 ) {
-    extend_short_impl<uint64_t, int64_t>(
+    extend_short_impl<uint64_t, int64_t, false>(
         hits, n_hits, key_layout, seqX, seqY, seqY_rc,
-        wl, is_spaced, min_len, sim_th, match_score, mismatch_penalty, n_penalty,
+        wl, is_spaced, min_len, sim_th, match_score, mismatch_penalty, mismatch_penalty, n_penalty,
+        long_seeds, long_count, out_frags, frag_count, max_frags);
+}
+
+static __global__ __launch_bounds__(256, 2) void extend_short_kernel_u64_ts(
+    const uint64_t * __restrict__ hits, uint32_t n_hits, HitKeyLayout key_layout,
+    GpuSeqView seqX, GpuSeqView seqY, GpuSeqView seqY_rc,
+    int wl, bool is_spaced, uint32_t min_len, float sim_th,
+    int match_score, int mismatch_penalty, int transition_penalty, int n_penalty,
+    uint64_t * __restrict__ long_seeds, uint32_t * __restrict__ long_count,
+    GpuFrag * __restrict__ out_frags, uint32_t * __restrict__ frag_count, uint32_t max_frags
+) {
+    extend_short_impl<uint64_t, int64_t, true>(
+        hits, n_hits, key_layout, seqX, seqY, seqY_rc,
+        wl, is_spaced, min_len, sim_th, match_score, mismatch_penalty, transition_penalty, n_penalty,
         long_seeds, long_count, out_frags, frag_count, max_frags);
 }
 
@@ -1050,9 +1241,22 @@ static __global__ __launch_bounds__(256, 2) void extend_long_warp_kernel_u64(
     int match_score, int mismatch_penalty, int n_penalty,
     GpuFrag * __restrict__ out_frags, uint32_t * __restrict__ frag_count, uint32_t max_frags
 ) {
-    extend_long_warp_impl<uint64_t, int64_t>(
+    extend_long_warp_impl<uint64_t, int64_t, false>(
         hits, long_segs, n_long, key_layout, seqX, seqY, seqY_rc,
-        wl, is_spaced, min_len, sim_th, match_score, mismatch_penalty, n_penalty,
+        wl, is_spaced, min_len, sim_th, match_score, mismatch_penalty, mismatch_penalty, n_penalty,
+        out_frags, frag_count, max_frags);
+}
+
+static __global__ __launch_bounds__(256, 2) void extend_long_warp_kernel_u64_ts(
+    const uint64_t * __restrict__ hits, const uint64_t * __restrict__ long_segs, uint32_t n_long,
+    HitKeyLayout key_layout, GpuSeqView seqX, GpuSeqView seqY, GpuSeqView seqY_rc,
+    int wl, bool is_spaced, uint32_t min_len, float sim_th,
+    int match_score, int mismatch_penalty, int transition_penalty, int n_penalty,
+    GpuFrag * __restrict__ out_frags, uint32_t * __restrict__ frag_count, uint32_t max_frags
+) {
+    extend_long_warp_impl<uint64_t, int64_t, true>(
+        hits, long_segs, n_long, key_layout, seqX, seqY, seqY_rc,
+        wl, is_spaced, min_len, sim_th, match_score, mismatch_penalty, transition_penalty, n_penalty,
         out_frags, frag_count, max_frags);
 }
 
@@ -1069,6 +1273,7 @@ uint32_t gpu_extend_tile_two_tier(
     float sim_th,
     int match_score,
     int mismatch_penalty,
+    int transition_penalty,
     int n_penalty,
     uint64_t *d_long_seeds,
     uint32_t *d_long_count,
@@ -1085,19 +1290,35 @@ uint32_t gpu_extend_tile_two_tier(
     CUDA_CHECK_VOID(cudaMemsetAsync(d_frag_count, 0, sizeof(uint32_t), stream));
     if (n_hits == 0U) return 0U;
 
+    const bool has_ts = (transition_penalty != mismatch_penalty);
+
     {
         CudaEventScope ev(prof, prof ? &prof->extend_short_ms : nullptr, stream);
         uint32_t grid = (n_hits + 255U) / 256U;
         if (!use_wide_coords) {
-            extend_short_kernel<<<grid, 256, 0, stream>>>(
-                d_filtered_hits, n_hits, key_layout, seqX, seqY, seqY_rc,
-                wl, is_spaced, min_len, sim_th, match_score, mismatch_penalty, n_penalty,
-                d_long_seeds, d_long_count, d_out_frags, d_frag_count, max_frags);
+            if (!has_ts) {
+                extend_short_kernel<<<grid, 256, 0, stream>>>(
+                    d_filtered_hits, n_hits, key_layout, seqX, seqY, seqY_rc,
+                    wl, is_spaced, min_len, sim_th, match_score, mismatch_penalty, n_penalty,
+                    d_long_seeds, d_long_count, d_out_frags, d_frag_count, max_frags);
+            } else {
+                extend_short_kernel_ts<<<grid, 256, 0, stream>>>(
+                    d_filtered_hits, n_hits, key_layout, seqX, seqY, seqY_rc,
+                    wl, is_spaced, min_len, sim_th, match_score, mismatch_penalty, transition_penalty, n_penalty,
+                    d_long_seeds, d_long_count, d_out_frags, d_frag_count, max_frags);
+            }
         } else {
-            extend_short_kernel_u64<<<grid, 256, 0, stream>>>(
-                d_filtered_hits, n_hits, key_layout, seqX, seqY, seqY_rc,
-                wl, is_spaced, min_len, sim_th, match_score, mismatch_penalty, n_penalty,
-                d_long_seeds, d_long_count, d_out_frags, d_frag_count, max_frags);
+            if (!has_ts) {
+                extend_short_kernel_u64<<<grid, 256, 0, stream>>>(
+                    d_filtered_hits, n_hits, key_layout, seqX, seqY, seqY_rc,
+                    wl, is_spaced, min_len, sim_th, match_score, mismatch_penalty, n_penalty,
+                    d_long_seeds, d_long_count, d_out_frags, d_frag_count, max_frags);
+            } else {
+                extend_short_kernel_u64_ts<<<grid, 256, 0, stream>>>(
+                    d_filtered_hits, n_hits, key_layout, seqX, seqY, seqY_rc,
+                    wl, is_spaced, min_len, sim_th, match_score, mismatch_penalty, transition_penalty, n_penalty,
+                    d_long_seeds, d_long_count, d_out_frags, d_frag_count, max_frags);
+            }
         }
         CUDA_CHECK_VOID(cudaGetLastError());
     }
@@ -1113,15 +1334,29 @@ uint32_t gpu_extend_tile_two_tier(
         uint32_t grid = (h_nlong + warps_per_block - 1U) / warps_per_block;
         CudaEventScope ev(prof, prof ? &prof->extend_long_ms : nullptr, stream);
         if (!use_wide_coords) {
-            extend_long_warp_kernel<<<grid, warps_per_block * 32U, 0, stream>>>(
-                d_filtered_hits, d_long_seeds, h_nlong, key_layout, seqX, seqY, seqY_rc,
-                wl, is_spaced, min_len, sim_th, match_score, mismatch_penalty, n_penalty,
-                d_out_frags, d_frag_count, max_frags);
+            if (!has_ts) {
+                extend_long_warp_kernel<<<grid, warps_per_block * 32U, 0, stream>>>(
+                    d_filtered_hits, d_long_seeds, h_nlong, key_layout, seqX, seqY, seqY_rc,
+                    wl, is_spaced, min_len, sim_th, match_score, mismatch_penalty, n_penalty,
+                    d_out_frags, d_frag_count, max_frags);
+            } else {
+                extend_long_warp_kernel_ts<<<grid, warps_per_block * 32U, 0, stream>>>(
+                    d_filtered_hits, d_long_seeds, h_nlong, key_layout, seqX, seqY, seqY_rc,
+                    wl, is_spaced, min_len, sim_th, match_score, mismatch_penalty, transition_penalty, n_penalty,
+                    d_out_frags, d_frag_count, max_frags);
+            }
         } else {
-            extend_long_warp_kernel_u64<<<grid, warps_per_block * 32U, 0, stream>>>(
-                d_filtered_hits, d_long_seeds, h_nlong, key_layout, seqX, seqY, seqY_rc,
-                wl, is_spaced, min_len, sim_th, match_score, mismatch_penalty, n_penalty,
-                d_out_frags, d_frag_count, max_frags);
+            if (!has_ts) {
+                extend_long_warp_kernel_u64<<<grid, warps_per_block * 32U, 0, stream>>>(
+                    d_filtered_hits, d_long_seeds, h_nlong, key_layout, seqX, seqY, seqY_rc,
+                    wl, is_spaced, min_len, sim_th, match_score, mismatch_penalty, n_penalty,
+                    d_out_frags, d_frag_count, max_frags);
+            } else {
+                extend_long_warp_kernel_u64_ts<<<grid, warps_per_block * 32U, 0, stream>>>(
+                    d_filtered_hits, d_long_seeds, h_nlong, key_layout, seqX, seqY, seqY_rc,
+                    wl, is_spaced, min_len, sim_th, match_score, mismatch_penalty, transition_penalty, n_penalty,
+                    d_out_frags, d_frag_count, max_frags);
+            }
         }
         CUDA_CHECK_VOID(cudaGetLastError());
     }

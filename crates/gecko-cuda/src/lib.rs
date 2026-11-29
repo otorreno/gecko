@@ -227,8 +227,8 @@ mod ffi {
         pub soft_mask: u8,
         pub compare_reverse: u8,
         pub seeding_mode: u8,
-        pub _pad0: u8,
-        pub _pad1: u32,
+        pub max_transitions: u8,
+        pub transition_penalty: i32,
     }
     const _: () = assert!(std::mem::size_of::<GeckoCudaConfig>() == 48);
 
@@ -247,8 +247,8 @@ mod ffi {
                 soft_mask: u8::from(config.soft_mask),
                 compare_reverse: u8::from(config.compare_reverse),
                 seeding_mode: seeding_mode_to_u8(config.seeding_mode),
-                _pad0: 0,
-                _pad1: 0,
+                max_transitions: config.max_transitions,
+                transition_penalty: config.scoring.transition_penalty as i32,
             }
         }
     }
@@ -816,9 +816,10 @@ mod ffi {
         ) -> Result<RawResultInner> {
             let prof = gecko_core::profile_enabled();
             validate_cuda_config(config)?;
-            if self.is_minimizer && config.two_hit_window.is_some() {
+            if self.is_minimizer && (config.two_hit_window.is_some() || config.max_transitions > 0) {
                 return Err(GeckoError::InvalidParameter(
-                    "cannot query a minimizer CudaPreparedRef with --two-hit".into(),
+                    "cannot query a minimizer CudaPreparedRef with --two-hit or --transitions"
+                        .into(),
                 ));
             }
             if (query.seq.len as u64) >= MAX_CUDA_SEQ_LEN {
@@ -867,9 +868,10 @@ mod ffi {
         ) -> Result<RawResultInner> {
             let prof = gecko_core::profile_enabled();
             validate_cuda_config(config)?;
-            if self.is_minimizer && config.two_hit_window.is_some() {
+            if self.is_minimizer && (config.two_hit_window.is_some() || config.max_transitions > 0) {
                 return Err(GeckoError::InvalidParameter(
-                    "cannot query a minimizer CudaPreparedRef with --two-hit".into(),
+                    "cannot query a minimizer CudaPreparedRef with --two-hit or --transitions"
+                        .into(),
                 ));
             }
             if (query.seq.len as u64) >= MAX_CUDA_SEQ_LEN {
@@ -924,9 +926,10 @@ mod ffi {
         ) -> Result<RawResultInner> {
             let prof = gecko_core::profile_enabled();
             validate_cuda_config(config)?;
-            if self.is_minimizer && config.two_hit_window.is_some() {
+            if self.is_minimizer && (config.two_hit_window.is_some() || config.max_transitions > 0) {
                 return Err(GeckoError::InvalidParameter(
-                    "cannot query a minimizer CudaPreparedRef with --two-hit".into(),
+                    "cannot query a minimizer CudaPreparedRef with --two-hit or --transitions"
+                        .into(),
                 ));
             }
             if (query.seq.len as u64) >= MAX_CUDA_SEQ_LEN {
@@ -2946,6 +2949,7 @@ int main() {
     assert(!gecko_cuda_should_use_minimizer(GECKO_SEEDING_AUTO, 32, true, 0, 20));
     assert(!gecko_cuda_should_use_minimizer(GECKO_SEEDING_AUTO, 32, false, 40, 20));
     assert(!gecko_cuda_should_use_minimizer(GECKO_SEEDING_AUTO, 32, false, 0, 0));
+    assert(!gecko_cuda_should_use_minimizer(GECKO_SEEDING_AUTO, 32, false, 0, 20, 1));
 
     const uint64_t mix_xs[] = {0ULL, 1ULL, 0x3FFFFFFFFFFULL, 0x0000ABCDEF012345ULL, GECKO_MASK48};
     for (uint64_t x : mix_xs) {

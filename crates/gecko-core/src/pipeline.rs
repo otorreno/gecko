@@ -79,6 +79,10 @@ pub struct CompareConfig {
     pub seeding_mode: SeedingMode,
     /// Optional BLAST/LASTZ two-hit diagonal window in bp (`None` = standard single-hit exact mode).
     pub two_hit_window: Option<u32>,
+    /// Maximum purine/pyrimidine transitions (`A<->G`, `C<->T`) tolerated inside a seed match
+    /// (`0` = exact seed [default, zero overhead]; `1` = LASTZ/KegAlign `T=1` 1-transition-tolerant
+    /// seed probing across all care positions).
+    pub max_transitions: u8,
     /// Whether to populate the 1000x100 `.MAT` [`CoverageMatrix`] (default `true` for API callers;
     /// CLI sets `false` when `--format mat` is not requested).
     pub collect_coverage: bool,
@@ -100,6 +104,7 @@ impl Default for CompareConfig {
             scoring: Scoring::default(),
             seeding_mode: SeedingMode::Auto,
             two_hit_window: None,
+            max_transitions: 0,
             collect_coverage: true,
         }
     }
@@ -121,6 +126,7 @@ impl CompareConfig {
         ) && self.word_length >= MINIMIZER_MIN_K
             && self.spaced_mask_2bit().is_none()
             && self.two_hit_window.is_none()
+            && self.max_transitions == 0
             && cache_dir.is_none()
     }
 
@@ -149,6 +155,30 @@ impl CompareConfig {
             return Err(GeckoError::InvalidParameter(
                 "match_score must be positive".into(),
             ));
+        }
+        if self.scoring.mismatch_penalty < 0 {
+            return Err(GeckoError::InvalidParameter(format!(
+                "mismatch_penalty must be non-negative, got {}",
+                self.scoring.mismatch_penalty
+            )));
+        }
+        if self.scoring.transition_penalty < 0 {
+            return Err(GeckoError::InvalidParameter(format!(
+                "transition_penalty must be non-negative, got {}",
+                self.scoring.transition_penalty
+            )));
+        }
+        if self.scoring.n_penalty < 0 {
+            return Err(GeckoError::InvalidParameter(format!(
+                "n_penalty must be non-negative, got {}",
+                self.scoring.n_penalty
+            )));
+        }
+        if self.max_transitions > 1 {
+            return Err(GeckoError::InvalidParameter(format!(
+                "max_transitions must be 0 or 1, got {}",
+                self.max_transitions
+            )));
         }
         if self.two_hit_window == Some(0) {
             return Err(GeckoError::InvalidParameter(
@@ -254,7 +284,8 @@ pub fn compare_genomes_with_coverage(
     }
 
     let spaced_mask = config.spaced_mask_2bit();
-    let streaming_only = spaced_mask.is_some() || config.two_hit_window.is_some();
+    let streaming_only =
+        spaced_mask.is_some() || config.two_hit_window.is_some() || config.max_transitions > 0;
 
     if cache_dir.is_none() || streaming_only {
         if RefIndex::fits_in_budget_with_mask(

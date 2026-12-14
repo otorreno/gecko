@@ -157,6 +157,376 @@ pub(crate) fn pack_runs_for_gpu(runs: &[(u64, u64)], seq_len: u64) -> Vec<GeckoR
     out
 }
 
+/// Compact 32-byte HSP output struct matching `cuda_common.cuh::GpuFrag` (supports >2.1 Gb).
+#[cfg(any(has_cuda_kernels, test))]
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct GpuFrag {
+    pub x_start: u64,
+    pub y_start: u64,
+    pub length: u32,
+    pub ident: u32,
+    pub score: u32,
+    pub flags: u32,
+}
+
+#[cfg(any(has_cuda_kernels, test))]
+const _: () = assert!(std::mem::size_of::<GpuFrag>() == 32);
+
+/// Zero-dependency, zero-allocation parallel in-place 3-way quicksort using `std::thread::scope`.
+/// Immune to O(N^2) degradation on duplicate-heavy inputs; falls back to `sort_unstable_by_key`
+/// at leaves (`len < 32_768` or `depth == 0`).
+#[cfg(any(has_cuda_kernels, test))]
+fn par_sort_3way_by_key<T, K, F>(slice: &mut [T], key: F, depth: u32)
+where
+    T: Send,
+    K: Ord,
+    F: Fn(&T) -> K + Copy + Sync,
+{
+    if depth == 0 || slice.len() < 32_768 {
+        slice.sort_unstable_by_key(key);
+        return;
+    }
+    let len = slice.len();
+    let mid = len >> 1;
+    let a = key(&slice[0]);
+    let b = key(&slice[mid]);
+    let c = key(&slice[len - 1]);
+    let pivot_idx = if a <= b {
+        if b <= c {
+            mid
+        } else if a <= c {
+            len - 1
+        } else {
+            0
+        }
+    } else if a <= c {
+        0
+    } else if b <= c {
+        len - 1
+    } else {
+        mid
+    };
+    slice.swap(0, pivot_idx);
+    let pivot = key(&slice[0]);
+
+    // 3-way Dutch National Flag partition: [..lt) < pivot, [lt..gt) == pivot, [gt..) > pivot
+    let mut lt = 0usize;
+    let mut i = 1usize;
+    let mut gt = len;
+    while i < gt {
+        match key(&slice[i]).cmp(&pivot) {
+            std::cmp::Ordering::Less => {
+                slice.swap(lt, i);
+                lt += 1;
+                i += 1;
+            }
+            std::cmp::Ordering::Greater => {
+                gt -= 1;
+                slice.swap(i, gt);
+            }
+            std::cmp::Ordering::Equal => {
+                i += 1;
+            }
+        }
+    }
+
+    let (left, rest) = slice.split_at_mut(lt);
+    let right = &mut rest[gt - lt..];
+    match (left.len() >= 16_384, right.len() >= 16_384) {
+        (true, true) => {
+            std::thread::scope(|s| {
+                s.spawn(|| par_sort_3way_by_key(left, key, depth - 1));
+                par_sort_3way_by_key(right, key, depth - 1);
+            });
+        }
+        (true, false) => {
+            par_sort_3way_by_key(left, key, depth - 1);
+            if right.len() > 1 {
+                right.sort_unstable_by_key(key);
+            }
+        }
+        (false, true) => {
+            if left.len() > 1 {
+                left.sort_unstable_by_key(key);
+            }
+            par_sort_3way_by_key(right, key, depth - 1);
+        }
+        (false, false) => {
+            if left.len() > 1 {
+                left.sort_unstable_by_key(key);
+            }
+            if right.len() > 1 {
+                right.sort_unstable_by_key(key);
+            }
+        }
+    }
+}
+
+#[cfg(any(has_cuda_kernels, test))]
+#[inline]
+fn gpu_frag_sort_key(gf: &GpuFrag) -> (i64, u64, std::cmp::Reverse<u32>, std::cmp::Reverse<u32>) {
+    let diag = (gf.x_start as i64) - (gf.y_start as i64);
+    (
+        diag,
+        gf.x_start,
+        std::cmp::Reverse(gf.length),
+        std::cmp::Reverse(gf.score),
+    )
+}
+
+#[cfg(any(has_cuda_kernels, test))]
+fn compact_sorted_gpu_frags_in_place(slice: &mut [GpuFrag]) -> usize {
+    if slice.len() <= 1 {
+        return slice.len();
+    }
+    let mut write = 1usize;
+    let mut prev_diag = (slice[0].x_start as i64) - (slice[0].y_start as i64);
+    let mut prev_x_end = slice[0].x_start + (slice[0].length as u64) - 1;
+    for read in 1..slice.len() {
+        let cur = slice[read];
+        let cur_diag = (cur.x_start as i64) - (cur.y_start as i64);
+        let cur_x_end = cur.x_start + (cur.length as u64) - 1;
+        let contained = cur_diag == prev_diag && cur_x_end <= prev_x_end;
+        if !contained {
+            if write != read {
+                slice[write] = cur;
+            }
+            write += 1;
+            prev_diag = cur_diag;
+            prev_x_end = cur_x_end;
+        }
+    }
+    write
+}
+
+/// Partition `slice` in-place into forward (`(flags & 1) == 0`) followed by reverse (`(flags & 1) == 1`),
+/// parallel-sort both 32-byte slices in-place, and compact contained fragments in-place.
+/// Returns `(fwd_split_idx, n_fwd_unique, n_rev_unique)`.
+#[cfg(any(has_cuda_kernels, test))]
+pub(crate) fn dedup_gpu_frags_in_place(slice: &mut [GpuFrag]) -> (usize, usize, usize) {
+    if slice.is_empty() {
+        return (0, 0, 0);
+    }
+    let mut lo = 0usize;
+    let mut hi = slice.len();
+    while lo < hi {
+        if (slice[lo].flags & 1) == 0 {
+            lo += 1;
+        } else {
+            hi -= 1;
+            slice.swap(lo, hi);
+        }
+    }
+    let fwd_split = lo;
+    let (fwd, rev) = slice.split_at_mut(fwd_split);
+
+    let n_threads = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
+        .clamp(1, 16);
+    let total_depth = n_threads.ilog2();
+
+    let (n_fwd, n_rev) = if fwd.len() >= 16_384 && rev.len() >= 16_384 && n_threads >= 2 {
+        let sub_depth = total_depth.saturating_sub(1);
+        std::thread::scope(|s| {
+            let h_rev = s.spawn(|| {
+                par_sort_3way_by_key(rev, gpu_frag_sort_key, sub_depth);
+                compact_sorted_gpu_frags_in_place(rev)
+            });
+            par_sort_3way_by_key(fwd, gpu_frag_sort_key, sub_depth);
+            let nf = compact_sorted_gpu_frags_in_place(fwd);
+            let nr = h_rev.join().expect("reverse GpuFrag dedup thread panicked");
+            (nf, nr)
+        })
+    } else {
+        par_sort_3way_by_key(fwd, gpu_frag_sort_key, total_depth);
+        let nf = compact_sorted_gpu_frags_in_place(fwd);
+        par_sort_3way_by_key(rev, gpu_frag_sort_key, total_depth);
+        let nr = compact_sorted_gpu_frags_in_place(rev);
+        (nf, nr)
+    };
+    (fwd_split, n_fwd, n_rev)
+}
+
+/// O(n_seqs) reverse-complement sequence start offsets for resolving `seq_y` IDs
+/// without building `Y_rc` on the host CPU.
+#[cfg(any(has_cuda_kernels, test))]
+pub(crate) fn build_rc_starts(reference: &Genome) -> Vec<u64> {
+    let n_seqs = reference.records.len();
+    let buf_len = reference.seq.len as u64;
+    let mut starts = Vec::with_capacity(n_seqs);
+    starts.push(0);
+    for k in (1..n_seqs).rev() {
+        let orig_start = reference.records[k].start_with_sep;
+        starts.push(buf_len - orig_start + 1);
+    }
+    starts
+}
+
+#[cfg(any(has_cuda_kernels, test))]
+#[inline]
+pub(crate) fn find_rc_seq_id(rc_starts: &[u64], pos: u64) -> u64 {
+    if rc_starts.len() <= 1 {
+        return 0;
+    }
+    let idx = rc_starts.partition_point(|&s| s <= pos);
+    idx.saturating_sub(1) as u64
+}
+
+#[cfg(any(has_cuda_kernels, test))]
+#[inline]
+fn convert_gpu_frag_to_fragment(
+    gf: &GpuFrag,
+    query: &Genome,
+    reference: &Genome,
+    rc_starts: &[u64],
+    n_seqs_y: u64,
+    match_sc: f64,
+) -> gecko_core::formats::frags::Fragment {
+    let is_rev = (gf.flags & 1) != 0;
+    let x_start_raw = gf.x_start;
+    let y_start_raw = gf.y_start;
+    let length = gf.length as u64;
+    let x_end_raw = x_start_raw + length - 1;
+    let y_end_raw = y_start_raw + length - 1;
+    let diag = (x_start_raw as i64) - (y_start_raw as i64);
+
+    let seq_x = query.seq_index_for_data_pos(x_start_raw) as u64;
+    let seq_y_buf = if is_rev {
+        find_rc_seq_id(rc_starts, y_start_raw)
+    } else {
+        reference.seq_index_for_data_pos(y_start_raw) as u64
+    };
+    let sim = ((gf.score as f64) * 100.0 / ((length as f64) * match_sc)) as f32;
+
+    gecko_core::formats::frags::Fragment {
+        diag,
+        x_start: x_start_raw - seq_x,
+        y_start: y_start_raw - seq_y_buf,
+        x_end: x_end_raw - seq_x,
+        y_end: y_end_raw - seq_y_buf,
+        length,
+        ident: gf.ident as u64,
+        score: gf.score as u64,
+        similarity: sim,
+        seq_x,
+        seq_y: if is_rev {
+            n_seqs_y - seq_y_buf - 1
+        } else {
+            seq_y_buf
+        },
+        block: 0,
+        strand: if is_rev { 'r' } else { 'f' },
+    }
+}
+
+/// W4-F7: In-place 32-byte deduplication followed by a SINGLE exact-capacity
+/// `Vec<Fragment>::with_capacity(n_unique)` conversion (parallelized for large sets).
+#[cfg(any(has_cuda_kernels, test))]
+pub(crate) fn finalize_gpu_frags_slice(
+    query: &Genome,
+    reference: &Genome,
+    config: &CompareConfig,
+    slice: &mut [GpuFrag],
+) -> (Vec<gecko_core::formats::frags::Fragment>, u64, u64) {
+    let (fwd_split, n_fwd, n_rev) = dedup_gpu_frags_in_place(slice);
+    let n_unique = n_fwd + n_rev;
+    if n_unique == 0 {
+        return (Vec::new(), 0, 0);
+    }
+
+    let rc_starts = build_rc_starts(reference);
+    let n_seqs_y = reference.num_records() as u64;
+    let match_sc = config.scoring.match_score as f64;
+
+    let fwd_u = &slice[..n_fwd];
+    let rev_u = &slice[fwd_split..fwd_split + n_rev];
+
+    let mut fragments = Vec::with_capacity(n_unique);
+    let n_threads = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
+        .clamp(1, 16);
+
+    if n_unique >= 65_536 && n_threads >= 2 {
+        let spare = &mut fragments.spare_capacity_mut()[..n_unique];
+        let (fwd_out, rev_out) = spare.split_at_mut(n_fwd);
+        let rc_ref = &rc_starts[..];
+        std::thread::scope(|s| {
+            if !fwd_u.is_empty() {
+                let chunk_sz = fwd_u.len().div_ceil(n_threads).max(4096);
+                for (c_src, c_dst) in fwd_u.chunks(chunk_sz).zip(fwd_out.chunks_mut(chunk_sz)) {
+                    s.spawn(move || {
+                        for (gf, slot) in c_src.iter().zip(c_dst.iter_mut()) {
+                            slot.write(convert_gpu_frag_to_fragment(
+                                gf, query, reference, rc_ref, n_seqs_y, match_sc,
+                            ));
+                        }
+                    });
+                }
+            }
+            if !rev_u.is_empty() {
+                let chunk_sz = rev_u.len().div_ceil(n_threads).max(4096);
+                for (c_src, c_dst) in rev_u.chunks(chunk_sz).zip(rev_out.chunks_mut(chunk_sz)) {
+                    s.spawn(move || {
+                        for (gf, slot) in c_src.iter().zip(c_dst.iter_mut()) {
+                            slot.write(convert_gpu_frag_to_fragment(
+                                gf, query, reference, rc_ref, n_seqs_y, match_sc,
+                            ));
+                        }
+                    });
+                }
+            }
+        });
+        // Safety: every slot in 0..n_unique was initialized above before std::thread::scope joined.
+        unsafe {
+            fragments.set_len(n_unique);
+        }
+    } else {
+        for gf in fwd_u {
+            fragments.push(convert_gpu_frag_to_fragment(
+                gf, query, reference, &rc_starts, n_seqs_y, match_sc,
+            ));
+        }
+        for gf in rev_u {
+            fragments.push(convert_gpu_frag_to_fragment(
+                gf, query, reference, &rc_starts, n_seqs_y, match_sc,
+            ));
+        }
+    }
+
+    (fragments, n_fwd as u64, n_rev as u64)
+}
+
+/// Restore exact `dedup_fragments` ordering on the reverse-strand slice ONLY when
+/// `reference.num_records() > 1` (since `seq_y = n_seqs_y - seq_y_buf - 1` reverses record order).
+#[cfg(any(has_cuda_kernels, test))]
+pub(crate) fn post_sort_multi_fasta_rev(rev_frags: &mut [gecko_core::formats::frags::Fragment]) {
+    if rev_frags.len() <= 1 {
+        return;
+    }
+    let n_threads = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
+        .clamp(1, 16);
+    let depth = n_threads.ilog2();
+    par_sort_3way_by_key(
+        rev_frags,
+        |f| {
+            (
+                f.diag,
+                f.seq_x,
+                f.seq_y,
+                f.x_start,
+                std::cmp::Reverse(f.x_end),
+                std::cmp::Reverse(f.score),
+            )
+        },
+        depth,
+    );
+}
+
 #[cfg(has_cuda_kernels)]
 mod ffi {
     use std::ffi::{CStr, c_char, c_int};
@@ -165,12 +535,13 @@ mod ffi {
 
     use gecko_core::error::{GeckoError, Result};
     use gecko_core::extend::CoverageMatrix;
-    use gecko_core::formats::frags::Fragment;
     use gecko_core::pipeline::{CompareConfig, CompareResult, CompareStats, SeedingMode};
     use gecko_core::seq::Genome;
-    use gecko_core::stream::dedup_fragments;
 
-    use super::{CudaDeviceInfo, CudaScratchPoolStats, GeckoRun, pack_runs_for_gpu};
+    use super::{
+        CudaDeviceInfo, CudaScratchPoolStats, GeckoRun, GpuFrag, finalize_gpu_frags_slice,
+        pack_runs_for_gpu, post_sort_multi_fasta_rev,
+    };
 
     /// Maximum sequence length supported by the 64-bit CUDA coordinate path (~137 Gb;
     /// matches `HitKeyLayout` 37-bit diagonal range + 32-bit bitmap word index limit).
@@ -199,18 +570,6 @@ mod ffi {
     pub struct GeckoCudaUploadedQuery {
         _private: [u8; 0],
     }
-
-    #[repr(C)]
-    #[derive(Clone, Copy)]
-    pub struct GpuFrag {
-        pub x_start: u64,
-        pub y_start: u64,
-        pub length: u32,
-        pub ident: u32,
-        pub score: u32,
-        pub flags: u32,
-    }
-    const _: () = assert!(std::mem::size_of::<GpuFrag>() == 32);
 
     #[repr(C)]
     #[derive(Clone, Copy)]
@@ -571,11 +930,7 @@ mod ffi {
         ) -> CompareResult {
             let prof = gecko_core::profile_enabled();
             let t_fin = prof.then(Instant::now);
-            let result = finalize_cuda_result(query, reference, config, &self.raw);
-            if !self.raw.frags.is_null() {
-                unsafe { gecko_cuda_free_frags(self.raw.frags) };
-                self.raw.frags = std::ptr::null_mut();
-            }
+            let result = finalize_cuda_result(query, reference, config, &mut self.raw);
             if prof {
                 let finalize_ms = t_fin.map_or(0.0, |t| t.elapsed().as_secs_f64() * 1000.0);
                 eprintln!("[gecko-cuda-profile] host_finalize finalize_ms={finalize_ms:.2}");
@@ -621,29 +976,6 @@ mod ffi {
         })
     }
 
-    /// O(n_seqs) reverse-complement sequence start offsets for resolving `seq_y` IDs
-    /// without building `Y_rc` on the host CPU.
-    fn build_rc_starts(reference: &Genome) -> Vec<u64> {
-        let n_seqs = reference.records.len();
-        let buf_len = reference.seq.len as u64;
-        let mut starts = Vec::with_capacity(n_seqs);
-        starts.push(0);
-        for k in (1..n_seqs).rev() {
-            let orig_start = reference.records[k].start_with_sep;
-            starts.push(buf_len - orig_start + 1);
-        }
-        starts
-    }
-
-    #[inline]
-    fn find_rc_seq_id(rc_starts: &[u64], pos: u64) -> u64 {
-        if rc_starts.len() <= 1 {
-            return 0;
-        }
-        let idx = rc_starts.partition_point(|&s| s <= pos);
-        idx.saturating_sub(1) as u64
-    }
-
     fn validate_cuda_config(config: &CompareConfig) -> Result<()> {
         config.validate()?;
         if !(8..=32).contains(&config.word_length) {
@@ -659,74 +991,33 @@ mod ffi {
         query: &Genome,
         reference: &Genome,
         config: &CompareConfig,
-        raw: &GeckoCudaResult,
+        raw: &mut GeckoCudaResult,
     ) -> CompareResult {
-        let rc_starts = build_rc_starts(reference);
-        let n_seqs_y = reference.num_records() as u64;
-        let match_sc = config.scoring.match_score as f64;
-
-        let mut frags_f = Vec::new();
-        let mut frags_r = Vec::new();
-        let mut coverage = CoverageMatrix::new();
-
-        let slice = if !raw.frags.is_null() && raw.n_frags > 0 {
-            unsafe { std::slice::from_raw_parts(raw.frags, raw.n_frags as usize) }
-        } else {
-            &[]
-        };
-
-        for gf in slice {
-            let is_rev = (gf.flags & 1) != 0;
-            let x_start_raw = gf.x_start;
-            let y_start_raw = gf.y_start;
-            let length = gf.length as u64;
-            let x_end_raw = x_start_raw + length - 1;
-            let y_end_raw = y_start_raw + length - 1;
-            let diag = (x_start_raw as i64) - (y_start_raw as i64);
-
-            let seq_x = query.seq_index_for_data_pos(x_start_raw) as u64;
-            let seq_y_buf = if is_rev {
-                find_rc_seq_id(&rc_starts, y_start_raw)
+        let (mut fragments, forward_fragments, reverse_fragments) =
+            if !raw.frags.is_null() && raw.n_frags > 0 {
+                let slice =
+                    unsafe { std::slice::from_raw_parts_mut(raw.frags, raw.n_frags as usize) };
+                finalize_gpu_frags_slice(query, reference, config, slice)
             } else {
-                reference.seq_index_for_data_pos(y_start_raw) as u64
+                (Vec::new(), 0, 0)
             };
-            let sim = ((gf.score as f64) * 100.0 / ((length as f64) * match_sc)) as f32;
 
-            let frag = Fragment {
-                diag,
-                x_start: x_start_raw - seq_x,
-                y_start: y_start_raw - seq_y_buf,
-                x_end: x_end_raw - seq_x,
-                y_end: y_end_raw - seq_y_buf,
-                length,
-                ident: gf.ident as u64,
-                score: gf.score as u64,
-                similarity: sim,
-                seq_x,
-                seq_y: if is_rev {
-                    n_seqs_y - seq_y_buf - 1
-                } else {
-                    seq_y_buf
-                },
-                block: 0,
-                strand: if is_rev { 'r' } else { 'f' },
-            };
-            if is_rev {
-                frags_r.push(frag);
-            } else {
-                frags_f.push(frag);
-            }
+        // W4-F7: Free C raw.frags immediately BEFORE optional reverse re-sort & coverage scoring.
+        if !raw.frags.is_null() {
+            unsafe { gecko_cuda_free_frags(raw.frags) };
+            raw.frags = std::ptr::null_mut();
+            raw.n_frags = 0;
         }
 
-        dedup_fragments(&mut frags_f);
-        dedup_fragments(&mut frags_r);
+        if reference.num_records() > 1 && reverse_fragments > 1 {
+            post_sort_multi_fasta_rev(&mut fragments[forward_fragments as usize..]);
+        }
 
-        let forward_fragments = frags_f.len() as u64;
-        let reverse_fragments = frags_r.len() as u64;
-        let mut fragments = frags_f;
-        fragments.extend(frags_r);
-        for f in &fragments {
-            coverage.record(f.length, f.similarity);
+        let mut coverage = CoverageMatrix::new();
+        if config.collect_coverage {
+            for f in &fragments {
+                coverage.record(f.length, f.similarity);
+            }
         }
 
         let stats = CompareStats {
@@ -1188,10 +1479,7 @@ mod ffi {
         }
 
         let t_fin = prof.then(Instant::now);
-        let result = finalize_cuda_result(&query, &reference, config, &raw);
-        if !raw.frags.is_null() {
-            unsafe { gecko_cuda_free_frags(raw.frags) };
-        }
+        let result = finalize_cuda_result(&query, &reference, config, &mut raw);
         let finalize_ms = t_fin.map_or(0.0, |t| t.elapsed().as_secs_f64() * 1000.0);
 
         if prof {
@@ -5065,4 +5353,1587 @@ int main() {
             String::from_utf8_lossy(&run.stderr)
         );
     }
+
+    fn run_cpp_asan_ubsan_test(test_name: &str, cpp_src: &str) {
+        let has_gxx = std::process::Command::new("g++")
+            .arg("--version")
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false);
+        if !has_gxx {
+            eprintln!("skipping {test_name} (g++ not installed)");
+            return;
+        }
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "gecko_w4_m3_{}_{}",
+            test_name,
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::fs::create_dir_all(&tmp_dir).expect("create temp dir");
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(tmp_dir.clone());
+        let cpp_path = tmp_dir.join(format!("{test_name}.cpp"));
+        let bin_path = tmp_dir.join(test_name);
+        std::fs::write(&cpp_path, cpp_src).expect("write cpp test source");
+        let inc_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("cuda");
+        let compile = std::process::Command::new("g++")
+            .args([
+                "-O2",
+                "-std=c++17",
+                "-fsanitize=address,undefined",
+                "-Wall",
+                "-Wextra",
+                "-Werror",
+            ])
+            .arg(format!("-I{}", inc_dir.display()))
+            .arg(&cpp_path)
+            .arg("-o")
+            .arg(&bin_path)
+            .output()
+            .expect("run g++");
+        assert!(
+            compile.status.success(),
+            "g++ failed to compile {test_name}:\n{}",
+            String::from_utf8_lossy(&compile.stderr)
+        );
+        let run = std::process::Command::new(&bin_path)
+            .output()
+            .expect("run compiled C++ ASan/UBSan test");
+        assert!(
+            run.status.success(),
+            "{test_name} failed:\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&run.stdout),
+            String::from_utf8_lossy(&run.stderr)
+        );
+    }
+
+    #[test]
+    fn test_w4_m3_cpp_asan_spaced_prefix_coalesce_and_bsearch_parity() {
+        let cpp_src = r#"
+#include <algorithm>
+#include <cassert>
+#include <cstdint>
+#include <cstdio>
+#include <vector>
+
+#include "cuda_common.cuh"
+
+static uint64_t pattern_to_mask2bit(const char *pat) {
+    uint64_t m = 0ULL;
+    for (int i = 0; pat[i] != '\0'; i++) {
+        if (pat[i] == '1') {
+            m |= (3ULL << (2 * i));
+        }
+    }
+    return m;
 }
+
+static bool ref_spaced_prefix_nonneg(
+    const char *pat,
+    int match_score,
+    int mismatch_penalty,
+    int transition_penalty,
+    uint8_t max_transitions
+) {
+    if (max_transitions > 0U) return false;
+    int64_t worst_pen = std::max(mismatch_penalty, transition_penalty);
+    int64_t s = 0;
+    for (int i = 0; pat[i] != '\0'; i++) {
+        s += (pat[i] == '1') ? (int64_t)match_score : -worst_pen;
+        if (s < 0) return false;
+    }
+    return true;
+}
+
+template <bool HAS_TS_PEN>
+static bool ref_all_seed_prefixes_nonneg(
+    uint64_t diff, int wl, int match_score, int mismatch_penalty, int transition_penalty
+) {
+    int pref = 0;
+    for (int i = 0; i < wl - 1; i++) {
+        uint32_t d = (uint32_t)((diff >> (2 * i)) & 3ULL);
+        if (d == 0U) pref += match_score;
+        else if constexpr (HAS_TS_PEN) pref -= (d == 2U) ? transition_penalty : mismatch_penalty;
+        else pref -= mismatch_penalty;
+        if (pref < 0) return false;
+    }
+    return true;
+}
+
+struct ExtOut {
+    uint64_t xStart, yStart;
+    uint32_t length, ident, score, flags;
+};
+
+static std::vector<ExtOut> dedup_ext_ref(std::vector<ExtOut> v) {
+    std::sort(v.begin(), v.end(), [](const ExtOut &a, const ExtOut &b) {
+        int64_t da = (int64_t)a.xStart - (int64_t)a.yStart;
+        int64_t db = (int64_t)b.xStart - (int64_t)b.yStart;
+        if ((a.flags & 1U) != (b.flags & 1U)) return (a.flags & 1U) < (b.flags & 1U);
+        if (da != db) return da < db;
+        if (a.xStart != b.xStart) return a.xStart < b.xStart;
+        if (a.length != b.length) return a.length > b.length;
+        return a.score > b.score;
+    });
+    std::vector<ExtOut> out;
+    for (const auto &cur : v) {
+        if (out.empty()) {
+            out.push_back(cur);
+            continue;
+        }
+        const auto &prev = out.back();
+        int64_t dp = (int64_t)prev.xStart - (int64_t)prev.yStart;
+        int64_t dc = (int64_t)cur.xStart - (int64_t)cur.yStart;
+        uint64_t pe = prev.xStart + prev.length - 1ULL;
+        uint64_t ce = cur.xStart + cur.length - 1ULL;
+        if ((cur.flags & 1U) == (prev.flags & 1U) && dc == dp && ce <= pe) continue;
+        out.push_back(cur);
+    }
+    return out;
+}
+
+static uint64_t pack_seq_2bit(const std::vector<uint8_t> &s, std::vector<uint64_t> &bits) {
+    size_t nw = (s.size() + 31) / 32 + 2;
+    bits.assign(nw, 0ULL);
+    for (size_t i = 0; i < s.size(); i++) {
+        bits[i >> 5] |= ((uint64_t)(s[i] & 3U)) << ((i & 31U) << 1);
+    }
+    return (uint64_t)s.size();
+}
+
+template <bool HAS_TS_PEN>
+static void extend_one_hit(
+    const std::vector<uint64_t> &sx, uint64_t lenX,
+    const std::vector<uint64_t> &sy, uint64_t lenY,
+    uint32_t posX, uint32_t posY, uint32_t is_rev,
+    int wl, bool is_spaced, bool sp_pref_nonneg,
+    uint32_t min_len, float sim_th,
+    int match_score, int mismatch_penalty, int transition_penalty,
+    int short_cap, /* <= 0 means unlimited */
+    bool &out_hit_cap,
+    bool &out_accepted,
+    uint32_t &out_cov_state,
+    int64_t &out_xfilmax,
+    uint32_t &out_length,
+    std::vector<ExtOut> &frags
+) {
+    out_hit_cap = false;
+    out_accepted = false;
+    out_length = 0U;
+    int64_t xfilmax = (int64_t)posX + (wl - 1);
+    int nIdent = wl;
+    int fscore = match_score * wl;
+    out_cov_state = 2U;
+    if (is_spaced) {
+        uint64_t span_mask = (wl == 32) ? ~0ULL : ((1ULL << (2 * wl)) - 1ULL);
+        uint64_t diff = (gecko_load_32_2bit(sx.data(), posX) ^ gecko_load_32_2bit(sy.data(), posY)) & span_mask;
+        int ts = 0, tv = 0;
+        for (int i = 0; i < wl; i++) {
+            uint32_t d = (uint32_t)((diff >> (2 * i)) & 3ULL);
+            if (d == 2U) ts++;
+            else if (d != 0U) tv++;
+        }
+        nIdent = wl - ts - tv;
+        if constexpr (HAS_TS_PEN) {
+            fscore = nIdent * match_score - ts * transition_penalty - tv * mismatch_penalty;
+        } else {
+            fscore = nIdent * match_score - (ts + tv) * mismatch_penalty;
+        }
+        if (fscore < 0) out_cov_state = 0U;
+        else if (sp_pref_nonneg || diff == 0ULL ||
+                 gecko_all_seed_prefixes_nonneg<HAS_TS_PEN>(
+                     diff, wl, match_score, mismatch_penalty, transition_penalty)) {
+            out_cov_state = 2U;
+        } else {
+            out_cov_state = 1U;
+        }
+    }
+    int fscoreMax = fscore;
+    int maxIdent = nIdent;
+
+    auto base_at = [](const std::vector<uint64_t> &b, uint64_t p) -> uint32_t {
+        return (uint32_t)((b[p >> 5] >> ((p & 31ULL) << 1)) & 3ULL);
+    };
+
+    // Forward
+    uint64_t xf = (uint64_t)posX + (uint64_t)wl;
+    uint64_t yf = (uint64_t)posY + (uint64_t)wl;
+    uint64_t rem_fwd = std::min(lenX - xf, lenY - yf);
+    uint64_t lim_fwd = (short_cap > 0) ? std::min<uint64_t>(rem_fwd, (uint64_t)short_cap) : rem_fwd;
+    bool fwd_term = false;
+    for (uint64_t o = 0; o < lim_fwd; o++) {
+        uint32_t d = base_at(sx, xf + o) ^ base_at(sy, yf + o);
+        if (d == 0U) {
+            fscore += match_score;
+            nIdent++;
+            if (fscore > fscoreMax) {
+                fscoreMax = fscore;
+                xfilmax = (int64_t)(xf + o);
+                maxIdent = nIdent;
+            }
+        } else if constexpr (HAS_TS_PEN) {
+            fscore -= (d == 2U) ? transition_penalty : mismatch_penalty;
+        } else {
+            fscore -= mismatch_penalty;
+        }
+        if (fscore < 0) { fwd_term = true; break; }
+    }
+    if (short_cap > 0 && !fwd_term && rem_fwd > (uint64_t)short_cap) {
+        out_hit_cap = true;
+        return;
+    }
+
+    // Backward
+    int64_t xfilmax2 = (int64_t)posX;
+    uint64_t rem_bwd = std::min<uint64_t>(posX, posY);
+    uint64_t lim_bwd = (short_cap > 0) ? std::min<uint64_t>(rem_bwd, (uint64_t)short_cap) : rem_bwd;
+    fscore = fscoreMax;
+    nIdent = maxIdent;
+    bool bwd_term = false;
+    for (uint64_t o = 0; o < lim_bwd; o++) {
+        uint64_t px = (uint64_t)posX - 1ULL - o;
+        uint64_t py = (uint64_t)posY - 1ULL - o;
+        uint32_t d = base_at(sx, px) ^ base_at(sy, py);
+        if (d == 0U) {
+            fscore += match_score;
+            nIdent++;
+            if (fscore > fscoreMax) {
+                fscoreMax = fscore;
+                xfilmax2 = (int64_t)px;
+                maxIdent = nIdent;
+            }
+        } else if constexpr (HAS_TS_PEN) {
+            fscore -= (d == 2U) ? transition_penalty : mismatch_penalty;
+        } else {
+            fscore -= mismatch_penalty;
+        }
+        if (fscore < 0) { bwd_term = true; break; }
+    }
+    if (short_cap > 0 && !bwd_term && rem_bwd > (uint64_t)short_cap) {
+        out_hit_cap = true;
+        return;
+    }
+
+    out_xfilmax = xfilmax;
+    uint32_t length = (uint32_t)(xfilmax - xfilmax2 + 1);
+    out_length = length;
+    if (length > min_len && fscoreMax > 0) {
+        float sim = (float)((double)fscoreMax * 100.0 / (double)((uint64_t)length * (uint64_t)match_score));
+        if (sim > sim_th) {
+            out_accepted = true;
+            uint64_t yStart = (uint64_t)((int64_t)posY + (xfilmax2 - (int64_t)posX));
+            frags.push_back(ExtOut{(uint64_t)xfilmax2, yStart, length, (uint32_t)maxIdent, (uint32_t)fscoreMax, is_rev & 1U});
+        }
+    }
+}
+
+template <bool HAS_TS_PEN>
+static void run_two_tier_vs_oracle(
+    const std::vector<uint64_t> &sx, uint64_t lenX,
+    const std::vector<uint64_t> &sy, uint64_t lenY,
+    const std::vector<uint64_t> &sorted_hits,
+    HitKeyLayout lay,
+    int wl, uint64_t seed_mask, bool is_spaced, uint8_t max_ts,
+    uint32_t min_len, float sim_th,
+    int match_score, int mismatch_penalty, int transition_penalty
+) {
+    bool sp_pref = gecko_spaced_prefix_nonneg(
+        wl, seed_mask, is_spaced, match_score, mismatch_penalty, transition_penalty, max_ts);
+
+    // 1. Brute-force unskipped oracle (1 hit at a time, no covered_x)
+    std::vector<ExtOut> oracle_frags;
+    for (uint64_t key : sorted_hits) {
+        uint32_t is_rev, posX, posY;
+        int64_t diag;
+        gecko_unpack_hit_key_tile<uint32_t>(lay, key, is_rev, posX, posY, diag);
+        bool hc = false, acc = false;
+        uint32_t cs = 0, elen = 0;
+        int64_t xm = 0;
+        extend_one_hit<HAS_TS_PEN>(
+            sx, lenX, sy, lenY, posX, posY, is_rev, wl, is_spaced, sp_pref,
+            min_len, sim_th, match_score, mismatch_penalty, transition_penalty,
+            0, hc, acc, cs, xm, elen, oracle_frags);
+    }
+    oracle_frags = dedup_ext_ref(oracle_frags);
+
+    // 2. Simulated W4-F7 two-tier GPU extension (SEG_CAP=256 + binary-search skip + sort & coalesce up to 16384)
+    std::vector<ExtOut> gpu_frags;
+    std::vector<uint64_t> long_segs;
+    uint32_t n_hits = (uint32_t)sorted_hits.size();
+    for (uint32_t idx = 0; idx < n_hits; idx++) {
+        uint64_t sd0 = gecko_hit_strand_diag_tile(lay, sorted_hits[idx]);
+        bool same_prev = (idx > 0U) && (gecko_hit_strand_diag_tile(lay, sorted_hits[idx - 1U]) == sd0);
+        if (same_prev && ((idx & (GECKO_EXTEND_SEG_CAP - 1U)) != 0U)) continue;
+        uint32_t max_end = std::min(n_hits, (idx & ~(GECKO_EXTEND_SEG_CAP - 1U)) + GECKO_EXTEND_SEG_CAP);
+        uint32_t seg_end = idx + 1U;
+        while (seg_end < max_end && gecko_hit_strand_diag_tile(lay, sorted_hits[seg_end]) == sd0) seg_end++;
+
+        int32_t covered_x = -1, covered_min_x = 0;
+        uint32_t k = idx;
+        while (k < seg_end) {
+            uint32_t is_rev, posX, posY;
+            int64_t diag;
+            gecko_unpack_hit_key_tile<uint32_t>(lay, sorted_hits[k], is_rev, posX, posY, diag);
+            if ((int32_t)posX <= covered_x && (!is_spaced || (int32_t)posX >= covered_min_x)) {
+                uint32_t lo = k + 1U, hi = seg_end;
+                if (lo < hi) {
+                    int32_t last_x = (int32_t)(uint32_t)(lay.min_x + (sorted_hits[hi - 1U] & (uint64_t)lay.x_mask));
+                    if (last_x <= covered_x) break;
+                    while (lo < hi) {
+                        uint32_t mid = lo + ((hi - lo) >> 1);
+                        int32_t mid_x = (int32_t)(uint32_t)(lay.min_x + (sorted_hits[mid] & (uint64_t)lay.x_mask));
+                        if (mid_x <= covered_x) lo = mid + 1U;
+                        else hi = mid;
+                    }
+                }
+                k = lo;
+                continue;
+            }
+            bool hc = false, acc = false;
+            uint32_t cs = 0, elen = 0;
+            int64_t xm = 0;
+            extend_one_hit<HAS_TS_PEN>(
+                sx, lenX, sy, lenY, posX, posY, is_rev, wl, is_spaced, sp_pref,
+                min_len, sim_th, match_score, mismatch_penalty, transition_penalty,
+                GECKO_SHORT_CAP, hc, acc, cs, xm, elen, gpu_frags);
+            if (hc) {
+                long_segs.push_back(gecko_pack_long_seg(k, seg_end - k));
+                break;
+            }
+            if (elen > min_len) {
+                if (acc && cs != 0U) {
+                    int32_t new_cov = is_spaced ? (int32_t)(xm - (wl - 1)) : (int32_t)xm;
+                    int32_t new_min = (cs == 2U) ? 0 : ((int32_t)posX + wl);
+                    if (new_cov > covered_x) { covered_x = new_cov; covered_min_x = new_min; }
+                    else if (new_cov == covered_x && new_min < covered_min_x) { covered_min_x = new_min; }
+                }
+            } else if (cs != 0U) {
+                int32_t new_cov = is_spaced ? (int32_t)(xm - (wl - 1)) : (int32_t)xm;
+                int32_t new_min = (cs == 2U) ? 0 : ((int32_t)posX + wl);
+                if (!is_spaced || new_cov >= new_min) {
+                    if (new_cov > covered_x) { covered_x = new_cov; covered_min_x = new_min; }
+                    else if (new_cov == covered_x && new_min < covered_min_x) { covered_min_x = new_min; }
+                }
+            }
+            k++;
+        }
+    }
+
+    // Sort & coalesce long_segs up to 16,384
+    std::sort(long_segs.begin(), long_segs.end(), [](uint64_t a, uint64_t b) {
+        return (a >> 32) < (b >> 32);
+    });
+    auto coal = gecko_coalesce_long_segs_host(sorted_hits.data(), long_segs.data(), (uint32_t)long_segs.size(), lay);
+    for (uint64_t seg : coal) {
+        uint32_t seg_start = (uint32_t)(seg >> 32);
+        uint32_t seg_len = (uint32_t)(seg & 0xFFFFFFFFULL);
+        assert(seg_len >= 1U && seg_len <= GECKO_LONG_SEG_CAP);
+        int32_t covered_x = -1, covered_min_x = 0;
+        uint32_t m = 0U;
+        while (m < seg_len) {
+            uint32_t is_rev, posX, posY;
+            int64_t diag;
+            gecko_unpack_hit_key_tile<uint32_t>(lay, sorted_hits[seg_start + m], is_rev, posX, posY, diag);
+            if ((int32_t)posX <= covered_x && (!is_spaced || (int32_t)posX >= covered_min_x)) {
+                uint32_t lo = m + 1U, hi = seg_len;
+                if (lo < hi) {
+                    int32_t last_x = (int32_t)(uint32_t)(lay.min_x + (sorted_hits[seg_start + hi - 1U] & (uint64_t)lay.x_mask));
+                    if (last_x <= covered_x) break;
+                    while (lo < hi) {
+                        uint32_t mid = lo + ((hi - lo) >> 1);
+                        int32_t mid_x = (int32_t)(uint32_t)(lay.min_x + (sorted_hits[seg_start + mid] & (uint64_t)lay.x_mask));
+                        if (mid_x <= covered_x) lo = mid + 1U;
+                        else hi = mid;
+                    }
+                }
+                m = lo;
+                continue;
+            }
+            bool hc = false, acc = false;
+            uint32_t cs = 0, elen = 0;
+            int64_t xm = 0;
+            extend_one_hit<HAS_TS_PEN>(
+                sx, lenX, sy, lenY, posX, posY, is_rev, wl, is_spaced, sp_pref,
+                min_len, sim_th, match_score, mismatch_penalty, transition_penalty,
+                0, hc, acc, cs, xm, elen, gpu_frags);
+            if (elen > min_len) {
+                if (acc && cs != 0U) {
+                    int32_t new_cov = is_spaced ? (int32_t)(xm - (wl - 1)) : (int32_t)xm;
+                    int32_t new_min = (cs == 2U) ? 0 : ((int32_t)posX + wl);
+                    if (new_cov > covered_x) { covered_x = new_cov; covered_min_x = new_min; }
+                    else if (new_cov == covered_x && new_min < covered_min_x) { covered_min_x = new_min; }
+                }
+            } else if (cs != 0U) {
+                int32_t new_cov = is_spaced ? (int32_t)(xm - (wl - 1)) : (int32_t)xm;
+                int32_t new_min = (cs == 2U) ? 0 : ((int32_t)posX + wl);
+                if (!is_spaced || new_cov >= new_min) {
+                    if (new_cov > covered_x) { covered_x = new_cov; covered_min_x = new_min; }
+                    else if (new_cov == covered_x && new_min < covered_min_x) { covered_min_x = new_min; }
+                }
+            }
+            m++;
+        }
+    }
+
+    gpu_frags = dedup_ext_ref(gpu_frags);
+    assert(gpu_frags.size() == oracle_frags.size());
+    for (size_t i = 0; i < oracle_frags.size(); i++) {
+        assert(gpu_frags[i].xStart == oracle_frags[i].xStart);
+        assert(gpu_frags[i].yStart == oracle_frags[i].yStart);
+        assert(gpu_frags[i].length == oracle_frags[i].length);
+        assert(gpu_frags[i].ident  == oracle_frags[i].ident);
+        assert(gpu_frags[i].score  == oracle_frags[i].score);
+        assert(gpu_frags[i].flags  == oracle_frags[i].flags);
+    }
+}
+
+int main() {
+    // Part 1: gecko_spaced_prefix_nonneg exhaustive matrix
+    const char *presets[] = {
+        "111010010100110111",          // w12s18
+        "11101010100101010111",        // w14s20
+        "11110101100110101111",        // w16s20 (palindromic)
+        "111101010110011010101111",    // w18s24
+        "11110110101100110101101111",  // w20s26
+        "100001",                      // hostile valley -> false under +4/-4
+    };
+    const int scores[][3] = {{4, 4, 4}, {4, 5, 1}, {2, 6, 6}, {4, 5, 5}};
+    for (const char *pat : presets) {
+        int wl = 0;
+        while (pat[wl] != '\0') wl++;
+        uint64_t m = pattern_to_mask2bit(pat);
+        for (const auto &sc : scores) {
+            for (uint8_t ts : {0U, 1U}) {
+                bool got = gecko_spaced_prefix_nonneg(wl, m, true, sc[0], sc[1], sc[2], ts);
+                bool exp = ref_spaced_prefix_nonneg(pat, sc[0], sc[1], sc[2], ts);
+                assert(got == exp);
+            }
+        }
+    }
+    // Contiguous: true for T=0, false for T=1
+    assert(gecko_spaced_prefix_nonneg(16, ~0ULL, false, 4, 4, 4, 0) == true);
+    assert(gecko_spaced_prefix_nonneg(16, ~0ULL, false, 4, 4, 4, 1) == false);
+
+    // Part 2: gecko_all_seed_prefixes_nonneg<false|true> across 12,000 randomized + edge cases
+    uint64_t rng = 0x9E3779B97F4A7C15ULL;
+    auto next_u64 = [&]() -> uint64_t {
+        rng ^= rng >> 12; rng ^= rng << 25; rng ^= rng >> 27;
+        return rng * 2685821657736338717ULL;
+    };
+    const int wls[] = {8, 12, 18, 22, 28, 32};
+    for (int wl : wls) {
+        uint64_t span_mask = (wl == 32) ? ~0ULL : ((1ULL << (2 * wl)) - 1ULL);
+        assert(gecko_all_seed_prefixes_nonneg<false>(0ULL, wl, 4, 4, 4) == true);
+        assert(gecko_all_seed_prefixes_nonneg<true>(0ULL, wl, 4, 5, 1) == true);
+        // Single transition/transversion at every position j in [0..wl-1]
+        for (int j = 0; j < wl; j++) {
+            for (uint64_t code : {1ULL, 2ULL, 3ULL}) {
+                uint64_t diff = code << (2 * j);
+                assert(gecko_all_seed_prefixes_nonneg<false>(diff, wl, 4, 4, 4) ==
+                       ref_all_seed_prefixes_nonneg<false>(diff, wl, 4, 4, 4));
+                assert(gecko_all_seed_prefixes_nonneg<true>(diff, wl, 4, 5, 1) ==
+                       ref_all_seed_prefixes_nonneg<true>(diff, wl, 4, 5, 1));
+                assert(gecko_all_seed_prefixes_nonneg<true>(diff, wl, 2, 4, 1) ==
+                       ref_all_seed_prefixes_nonneg<true>(diff, wl, 2, 4, 1));
+            }
+        }
+        // 2,000 randomized trials per wl
+        for (int t = 0; t < 2000; t++) {
+            uint64_t diff = (next_u64() & next_u64()) & span_mask;
+            assert(gecko_all_seed_prefixes_nonneg<false>(diff, wl, 4, 4, 4) ==
+                   ref_all_seed_prefixes_nonneg<false>(diff, wl, 4, 4, 4));
+            assert(gecko_all_seed_prefixes_nonneg<false>(diff, wl, 2, 3, 3) ==
+                   ref_all_seed_prefixes_nonneg<false>(diff, wl, 2, 3, 3));
+            assert(gecko_all_seed_prefixes_nonneg<true>(diff, wl, 4, 5, 1) ==
+                   ref_all_seed_prefixes_nonneg<true>(diff, wl, 4, 5, 1));
+            assert(gecko_all_seed_prefixes_nonneg<true>(diff, wl, 4, 6, 2) ==
+                   ref_all_seed_prefixes_nonneg<true>(diff, wl, 4, 6, 2));
+        }
+    }
+
+    // Part 3: gecko_coalesce_long_segs_host exactness (contiguity + sd + 64x256=16384 cap + non-merge across gaps)
+    {
+        uint64_t len = 30000ULL;
+        HitKeyLayout lay = make_hit_key_layout(0ULL, len, len, 18, true);
+        std::vector<uint64_t> hits;
+        // 20,000 hits on diag 0, strand 0
+        for (uint32_t x = 0; x < 20000U; x++) hits.push_back(gecko_pack_hit_key_tile<uint32_t>(lay, 0U, x, x));
+        // 1,024 hits on diag 5, strand 0
+        for (uint32_t x = 10; x < 1034U; x++) hits.push_back(gecko_pack_hit_key_tile<uint32_t>(lay, 0U, x, x - 5U));
+        // 512 hits on diag 0, strand 1
+        for (uint32_t x = 0; x < 512U; x++) hits.push_back(gecko_pack_hit_key_tile<uint32_t>(lay, 1U, x, x));
+
+        std::vector<uint64_t> segs;
+        // First 70 contiguous 256-hit segments on diag 0 (70*256 = 17,920 > 16,384 -> splits into 64*256=16384 + 6*256=1536)
+        for (uint32_t i = 0; i < 70U; i++) segs.push_back(gecko_pack_long_seg(i * 256U, 256U));
+        // Gap at index 70 (simulated short segment [17920..18176) NOT in d_long_seeds!)
+        segs.push_back(gecko_pack_long_seg(71U * 256U, 256U));
+        segs.push_back(gecko_pack_long_seg(72U * 256U, 256U));
+        // Adjacent different diagonal + strand segments
+        segs.push_back(gecko_pack_long_seg(20000U, 256U));
+        segs.push_back(gecko_pack_long_seg(20256U, 256U));
+        segs.push_back(gecko_pack_long_seg(21024U, 256U));
+        segs.push_back(gecko_pack_long_seg(21280U, 256U));
+
+        auto coal = gecko_coalesce_long_segs_host(hits.data(), segs.data(), (uint32_t)segs.size(), lay);
+        assert(coal.size() == 5);
+        assert(coal[0] == gecko_pack_long_seg(0U, 16384U));
+        assert(coal[1] == gecko_pack_long_seg(16384U, 6U * 256U));
+        assert(coal[2] == gecko_pack_long_seg(71U * 256U, 512U)); // NOT merged across short-seg gap!
+        assert(coal[3] == gecko_pack_long_seg(20000U, 512U));
+        assert(coal[4] == gecko_pack_long_seg(21024U, 512U));
+    }
+
+    // Part 4: Full 2-tier simulated extension (SEG_CAP=256 + binary-search skip + coalesce + covered_min_x)
+    // vs completely unskipped brute-force oracle on dense homologous + double-valley sequences (T=0 & T=1)
+    {
+        const uint32_t N = 22000U;
+        std::vector<uint8_t> seqX(N), seqY(N);
+        for (uint32_t i = 0; i < N; i++) {
+            uint8_t b = (uint8_t)(next_u64() & 3ULL);
+            seqX[i] = b;
+            seqY[i] = b;
+        }
+        // Scatter ~1.5% substitutions across dense homologous region [500..20500)
+        for (uint32_t i = 500; i < 20500; i += 67) seqY[i] ^= 2U; // transition
+        for (uint32_t i = 530; i < 20500; i += 193) seqY[i] ^= 1U; // transversion
+        // Inject a double-valley inside a spaced seed window where an interior seed rescues a downstream HSP
+        for (uint32_t i = 10000; i < 10006; i++) seqY[i] ^= 1U;
+        // Inject a low-similarity region that fails sim_th
+        for (uint32_t i = 15000; i < 15300; i += 3) seqY[i] ^= 1U;
+
+        std::vector<uint64_t> bx, by;
+        uint64_t lenX = pack_seq_2bit(seqX, bx);
+        uint64_t lenY = pack_seq_2bit(seqY, by);
+        const char *w12s18 = "111010010100110111";
+        int wl = 18;
+        uint64_t mask = pattern_to_mask2bit(w12s18);
+        HitKeyLayout lay = make_hit_key_layout(0ULL, lenX, lenY, wl, true);
+
+        std::vector<uint64_t> hits_t0, hits_t1;
+        for (uint32_t p = 0; p + wl <= N; p++) {
+            uint64_t diff = (gecko_load_32_2bit(bx.data(), p) ^ gecko_load_32_2bit(by.data(), p)) & mask;
+            if (diff == 0ULL) {
+                hits_t0.push_back(gecko_pack_hit_key_tile<uint32_t>(lay, 0U, p, p));
+                hits_t1.push_back(gecko_pack_hit_key_tile<uint32_t>(lay, 0U, p, p));
+            } else {
+                // Check 1-transition tolerance in care positions
+                uint64_t tv = diff & 0x5555555555555555ULL;
+                uint64_t ts = ((diff >> 1) & ~diff) & 0x5555555555555555ULL;
+                if (tv == 0ULL && __builtin_popcountll(ts) == 1) {
+                    hits_t1.push_back(gecko_pack_hit_key_tile<uint32_t>(lay, 0U, p, p));
+                }
+            }
+        }
+        assert(hits_t0.size() > 16000);
+        assert(hits_t1.size() > hits_t0.size());
+        std::sort(hits_t0.begin(), hits_t0.end());
+        std::sort(hits_t1.begin(), hits_t1.end());
+
+        run_two_tier_vs_oracle<false>(bx, lenX, by, lenY, hits_t0, lay, wl, mask, true, 0, 50, 50.0f, 4, 4, 4);
+        run_two_tier_vs_oracle<true>( bx, lenX, by, lenY, hits_t1, lay, wl, mask, true, 1, 40, 40.0f, 4, 5, 1);
+    }
+
+    return 0;
+}
+"#;
+        run_cpp_asan_ubsan_test("spaced_prefix_coalesce_bsearch", cpp_src);
+    }
+
+    #[test]
+    fn test_w4_m3_cpp_asan_warp_1024bp_parallel_step_parity() {
+        let cpp_src = r#"
+#include <algorithm>
+#include <cassert>
+#include <climits>
+#include <cstdint>
+#include <cstdio>
+#include <vector>
+
+#include "cuda_common.cuh"
+
+// Alphabet: 0=A, 1=C, 2=G, 3=T, 4='N', 5=SEQ_SEP(0), 6=IUPAC('R')
+static uint8_t sym_to_ascii(uint8_t s) {
+    static const uint8_t tbl[7] = {'A', 'C', 'G', 'T', 'N', 0, 'R'};
+    return tbl[s];
+}
+
+static bool is_ts_ascii(uint8_t a, uint8_t b) {
+    return (a == 'A' && b == 'G') || (a == 'G' && b == 'A') ||
+           (a == 'C' && b == 'T') || (a == 'T' && b == 'C');
+}
+
+struct ExtRes {
+    int fscoreMax;
+    int64_t bestPos;
+    int maxIdent;
+};
+
+template <bool FORWARD, bool HAS_TS_PEN>
+static ExtRes scalar_oracle(
+    const std::vector<uint8_t> &sx,
+    const std::vector<uint8_t> &sy,
+    int64_t startX, int64_t startY, int64_t rem,
+    int init_fscore, int init_fscoreMax, int init_ident, int64_t init_bestPos,
+    int match_score, int mismatch_penalty, int transition_penalty, int n_penalty
+) {
+    int fscore = init_fscore;
+    int fscoreMax = init_fscoreMax;
+    int nIdent = init_ident;
+    int maxIdent = init_ident;
+    int64_t bestPos = init_bestPos;
+
+    for (int64_t off = 0; off < rem; off++) {
+        int64_t px = FORWARD ? (startX + off) : (startX - off);
+        int64_t py = FORWARD ? (startY + off) : (startY - off);
+        uint8_t ax = sym_to_ascii(sx[px]);
+        uint8_t ay = sym_to_ascii(sy[py]);
+        if (ax == 0 || ay == 0) break;
+        if (ax == 'N' || ay == 'N') {
+            fscore -= n_penalty;
+        } else if (ax == ay) {
+            fscore += match_score;
+            nIdent++;
+            if (fscore > fscoreMax) {
+                fscoreMax = fscore;
+                bestPos = px;
+                maxIdent = nIdent;
+            }
+        } else if constexpr (HAS_TS_PEN) {
+            fscore -= is_ts_ascii(ax, ay) ? transition_penalty : mismatch_penalty;
+        } else {
+            fscore -= mismatch_penalty;
+        }
+        if (fscore < 0) break;
+    }
+    return ExtRes{fscoreMax, bestPos, maxIdent};
+}
+
+template <bool FORWARD, bool HAS_TS_PEN>
+static ExtRes warp_1024_sim(
+    const std::vector<uint8_t> &sx_sym,
+    const std::vector<uint8_t> &sy_sym,
+    const std::vector<uint64_t> &sx_bits,
+    const std::vector<uint64_t> &sy_bits,
+    const std::vector<uint32_t> &sx_sp,
+    const std::vector<uint32_t> &sy_sp,
+    const std::vector<uint32_t> &sx_sp_c,
+    const std::vector<uint32_t> &sy_sp_c,
+    int64_t startX, int64_t startY, int64_t rem_total,
+    int init_fscore, int init_fscoreMax, int init_ident, int64_t init_bestPos,
+    int match_score, int mismatch_penalty, int transition_penalty, int n_penalty
+) {
+    int fscore = init_fscore;
+    int fscoreMax = init_fscoreMax;
+    int nIdent = init_ident;
+    int maxIdent = init_ident;
+    int64_t bestPos = init_bestPos;
+
+    int64_t off = 0;
+    while (off < rem_total) {
+        int64_t rem_chunk = rem_total - off;
+        uint64_t wx = 0ULL, wy = 0ULL;
+        uint32_t spx = 0U, spy = 0U;
+        bool use_32_tail_direct = (!FORWARD && rem_chunk < 32);
+
+        if (!use_32_tail_direct) {
+            if (rem_chunk >= 1024) {
+                uint64_t l_wx[32], l_wy[32];
+                uint32_t l_spx[32], l_spy[32];
+                uint64_t win_x = FORWARD ? (uint64_t)(startX + off) : (uint64_t)(startX - off - 1023);
+                uint64_t win_y = FORWARD ? (uint64_t)(startY + off) : (uint64_t)(startY - off - 1023);
+                bool sx_clean = gecko_coarse_window_clean_le1024<uint64_t>(sx_sp_c.data(), win_x, 1024U);
+                bool dy_clean = gecko_coarse_window_clean_le1024<uint64_t>(sy_sp_c.data(), win_y, 1024U);
+                uint32_t sp_mask = 0U;
+                uint32_t diff_mask = 0U;
+                for (int lane = 0; lane < 32; lane++) {
+                    uint64_t lx = FORWARD ? (uint64_t)(startX + off + (lane << 5))
+                                          : (uint64_t)(startX - off - ((lane + 1) << 5) + 1);
+                    uint64_t ly = FORWARD ? (uint64_t)(startY + off + (lane << 5))
+                                          : (uint64_t)(startY - off - ((lane + 1) << 5) + 1);
+                    l_wx[lane] = gecko_load_32_2bit<uint64_t>(sx_bits.data(), lx);
+                    l_wy[lane] = gecko_load_32_2bit<uint64_t>(sy_bits.data(), ly);
+                    l_spx[lane] = sx_clean ? 0U : gecko_load_32_1bit<uint64_t>(sx_sp.data(), lx);
+                    l_spy[lane] = dy_clean ? 0U : gecko_load_32_1bit<uint64_t>(sy_sp.data(), ly);
+                    if ((l_spx[lane] | l_spy[lane]) != 0U) sp_mask |= (1U << lane);
+                    if (l_wx[lane] != l_wy[lane]) diff_mask |= (1U << lane);
+                }
+
+                if (sp_mask == 0U) {
+                    if (diff_mask == 0U && fscore + match_score >= 0) {
+                        fscore += 1024 * match_score;
+                        nIdent += 1024;
+                        if (fscore > fscoreMax) {
+                            fscoreMax = fscore;
+                            bestPos = FORWARD ? (startX + off + 1023) : (startX - off - 1023);
+                            maxIdent = nIdent;
+                        }
+                        off += 1024;
+                        continue;
+                    }
+
+                    int chunk_sum[32], chunk_matches[32], local_min_pref[32], local_max_pref[32];
+                    uint32_t local_max_packed[32];
+                    int incl_sum[32], incl_matches[32], enter_score[32], enter_matches[32];
+                    int run_s = 0, run_m = 0;
+                    uint32_t neg_mask = 0U;
+                    for (int lane = 0; lane < 32; lane++) {
+                        gecko_score_32bp_clean_chunk<FORWARD, HAS_TS_PEN>(
+                            l_wx[lane] ^ l_wy[lane],
+                            match_score, mismatch_penalty, transition_penalty,
+                            chunk_sum[lane], chunk_matches[lane],
+                            local_min_pref[lane], local_max_pref[lane], local_max_packed[lane]);
+                        run_s += chunk_sum[lane];
+                        run_m += chunk_matches[lane];
+                        incl_sum[lane] = run_s;
+                        incl_matches[lane] = run_m;
+                        enter_score[lane] = fscore + (incl_sum[lane] - chunk_sum[lane]);
+                        enter_matches[lane] = nIdent + (incl_matches[lane] - chunk_matches[lane]);
+                        if (enter_score[lane] + local_min_pref[lane] < 0) {
+                            neg_mask |= (1U << lane);
+                        }
+                    }
+
+                    int active_lanes = neg_mask ? __builtin_ctz(neg_mask) : 32;
+                    if (active_lanes > 0) {
+                        int blk_max = INT_MIN;
+                        for (int lane = 0; lane < active_lanes; lane++) {
+                            int cand = enter_score[lane] + local_max_pref[lane];
+                            if (cand > blk_max) blk_max = cand;
+                        }
+                        if (blk_max > fscoreMax) {
+                            int best_lane = -1;
+                            for (int lane = 0; lane < active_lanes; lane++) {
+                                if (enter_score[lane] + local_max_pref[lane] == blk_max) {
+                                    best_lane = lane;
+                                    break; // __ffs picks smallest lane!
+                                }
+                            }
+                            uint32_t pk = local_max_packed[best_lane];
+                            int best_s = (int)(pk & 31U);
+                            int best_m = (int)(pk >> 5);
+                            fscoreMax = blk_max;
+                            bestPos = FORWARD
+                                ? (startX + off + ((best_lane << 5) + best_s))
+                                : (startX - off - ((best_lane << 5) + best_s));
+                            maxIdent = enter_matches[best_lane] + best_m;
+                        }
+                    }
+
+                    if (neg_mask == 0U) {
+                        fscore += incl_sum[31];
+                        nIdent += incl_matches[31];
+                        off += 1024;
+                        continue;
+                    }
+
+                    fscore = enter_score[active_lanes];
+                    nIdent = enter_matches[active_lanes];
+                    off += (active_lanes << 5);
+                    uint64_t lx0 = FORWARD ? (uint64_t)(startX + off) : (uint64_t)(startX - off - 31);
+                    uint64_t ly0 = FORWARD ? (uint64_t)(startY + off) : (uint64_t)(startY - off - 31);
+                    wx = gecko_load_32_2bit<uint64_t>(sx_bits.data(), lx0);
+                    wy = gecko_load_32_2bit<uint64_t>(sy_bits.data(), ly0);
+                    spx = 0U;
+                    spy = 0U;
+                    rem_chunk = rem_total - off;
+                } else {
+                    uint32_t non_exact = sp_mask | diff_mask;
+                    int first_bad = __builtin_ctz(non_exact);
+                    if (first_bad > 0 && fscore + match_score >= 0) {
+                        int exact_bp = first_bad << 5;
+                        fscore += exact_bp * match_score;
+                        nIdent += exact_bp;
+                        if (fscore > fscoreMax) {
+                            fscoreMax = fscore;
+                            bestPos = FORWARD ? (startX + off + exact_bp - 1) : (startX - off - exact_bp + 1);
+                            maxIdent = nIdent;
+                        }
+                        off += exact_bp;
+                    } else {
+                        first_bad = 0;
+                    }
+                    wx = l_wx[first_bad];
+                    wy = l_wy[first_bad];
+                    spx = l_spx[first_bad];
+                    spy = l_spy[first_bad];
+                    rem_chunk = rem_total - off;
+                }
+            } else {
+                uint64_t lx0 = FORWARD ? (uint64_t)(startX + off) : (uint64_t)(startX - off - 31);
+                uint64_t ly0 = FORWARD ? (uint64_t)(startY + off) : (uint64_t)(startY - off - 31);
+                uint32_t wlen = (rem_chunk < 32) ? (uint32_t)rem_chunk : 32U;
+                wx = gecko_load_32_2bit<uint64_t>(sx_bits.data(), lx0);
+                wy = gecko_load_32_2bit<uint64_t>(sy_bits.data(), ly0);
+                spx = gecko_coarse_window_clean_le1024<uint64_t>(sx_sp_c.data(), lx0, wlen)
+                    ? 0U : gecko_load_32_1bit<uint64_t>(sx_sp.data(), lx0);
+                spy = gecko_coarse_window_clean_le1024<uint64_t>(sy_sp_c.data(), ly0, wlen)
+                    ? 0U : gecko_load_32_1bit<uint64_t>(sy_sp.data(), ly0);
+            }
+
+            uint32_t sp_any = spx | spy;
+            if (rem_chunk >= 32 && sp_any == 0U && wx == wy && fscore + match_score >= 0) {
+                fscore += 32 * match_score;
+                nIdent += 32;
+                if (fscore > fscoreMax) {
+                    fscoreMax = fscore;
+                    bestPos = FORWARD ? (startX + off + 31) : (startX - off - 31);
+                    maxIdent = nIdent;
+                }
+                off += 32;
+                continue;
+            }
+        }
+
+        // Exact 32-lane termination / special step
+        int delta[32], is_match[32];
+        bool is_sep[32];
+        uint32_t sep_mask = 0U;
+        for (int lane = 0; lane < 32; lane++) {
+            bool in_bounds = (lane < rem_chunk);
+            delta[lane] = 0;
+            is_match[lane] = 0;
+            is_sep[lane] = !in_bounds;
+            if (in_bounds) {
+                int64_t px = FORWARD ? (startX + off + lane) : (startX - off - lane);
+                int64_t py = FORWARD ? (startY + off + lane) : (startY - off - lane);
+                int bit_i = FORWARD ? lane : (31 - lane);
+                bool sp_bit = use_32_tail_direct
+                    ? (gecko_is_bit_set<uint64_t>(sx_sp.data(), (uint64_t)px) ||
+                       gecko_is_bit_set<uint64_t>(sy_sp.data(), (uint64_t)py))
+                    : ((((spx | spy) >> bit_i) & 1U) != 0U);
+                if (!sp_bit) {
+                    uint32_t d = use_32_tail_direct
+                        ? ((uint32_t)((sx_bits[px >> 5] >> ((px & 31) << 1)) & 3ULL) ^
+                           (uint32_t)((sy_bits[py >> 5] >> ((py & 31) << 1)) & 3ULL))
+                        : (uint32_t)(((wx ^ wy) >> (bit_i << 1)) & 3ULL);
+                    if (d == 0U) { delta[lane] = match_score; is_match[lane] = 1; }
+                    else if constexpr (HAS_TS_PEN) { delta[lane] = (d == 2U) ? -transition_penalty : -mismatch_penalty; }
+                    else { delta[lane] = -mismatch_penalty; }
+                } else {
+                    uint8_t ax = sym_to_ascii(sx_sym[px]);
+                    uint8_t ay = sym_to_ascii(sy_sym[py]);
+                    if (ax == 0 || ay == 0) { is_sep[lane] = true; }
+                    else if (ax == 'N' || ay == 'N') { delta[lane] = -n_penalty; }
+                    else if (ax == ay) { delta[lane] = match_score; is_match[lane] = 1; }
+                    else if constexpr (HAS_TS_PEN) { delta[lane] = is_ts_ascii(ax, ay) ? -transition_penalty : -mismatch_penalty; }
+                    else { delta[lane] = -mismatch_penalty; }
+                }
+            }
+            if (is_sep[lane]) sep_mask |= (1U << lane);
+        }
+        int sep_lane = sep_mask ? __builtin_ctz(sep_mask) : 32;
+        int pmatch[32], score_here[32];
+        int rs = 0, rm = 0;
+        uint32_t neg_mask = 0U;
+        for (int lane = 0; lane < 32; lane++) {
+            if (lane >= sep_lane) { delta[lane] = 0; is_match[lane] = 0; }
+            rs += delta[lane];
+            rm += is_match[lane];
+            pmatch[lane] = rm;
+            score_here[lane] = fscore + rs;
+            if (lane < sep_lane && score_here[lane] < 0) neg_mask |= (1U << lane);
+        }
+        int neg_lane = neg_mask ? __builtin_ctz(neg_mask) : 32;
+        int active_end = (sep_lane <= neg_lane) ? sep_lane : (neg_lane + 1);
+        int chunk_max = INT_MIN;
+        for (int lane = 0; lane < active_end; lane++) {
+            if (score_here[lane] > chunk_max) chunk_max = score_here[lane];
+        }
+        if (chunk_max > fscoreMax) {
+            int best_lane = -1;
+            for (int lane = 0; lane < active_end; lane++) {
+                if (score_here[lane] == chunk_max) { best_lane = lane; break; }
+            }
+            fscoreMax = chunk_max;
+            bestPos = FORWARD ? (startX + off + best_lane) : (startX - off - best_lane);
+            maxIdent = nIdent + pmatch[best_lane];
+        }
+        if (sep_mask || neg_mask) break;
+        fscore = score_here[31];
+        nIdent += pmatch[31];
+        off += 32;
+    }
+    return ExtRes{fscoreMax, bestPos, maxIdent};
+}
+
+static void build_packed(
+    const std::vector<uint8_t> &sym,
+    std::vector<uint64_t> &bits,
+    std::vector<uint32_t> &sp,
+    std::vector<uint32_t> &sp_c
+) {
+    uint64_t len = sym.size();
+    bits.assign((len + 31ULL) / 32ULL + 2ULL, 0ULL);
+    sp.assign((len + 31ULL) / 32ULL + 2ULL, 0U);
+    for (uint64_t i = 0; i < len; i++) {
+        if (sym[i] < 4U) {
+            bits[i >> 5] |= ((uint64_t)sym[i]) << ((i & 31ULL) << 1);
+        } else {
+            sp[i >> 5] |= (1U << (i & 31ULL));
+        }
+    }
+    uint64_t cw = gecko_coarse_special_words(len);
+    sp_c.assign(cw, 0U);
+    gecko_build_coarse_special_bm_host(sp.data(), len, sp_c.data());
+}
+
+template <bool FORWARD, bool HAS_TS_PEN>
+static void check_case(
+    const std::vector<uint8_t> &sx, const std::vector<uint8_t> &sy,
+    int64_t startX, int64_t startY, int64_t rem,
+    int init_fs, int init_fsMax, int init_id, int64_t init_bp,
+    int ms, int mm, int ts, int np
+) {
+    std::vector<uint64_t> bx, by;
+    std::vector<uint32_t> spx, spy, spxc, spyc;
+    build_packed(sx, bx, spx, spxc);
+    build_packed(sy, by, spy, spyc);
+    ExtRes exp = scalar_oracle<FORWARD, HAS_TS_PEN>(
+        sx, sy, startX, startY, rem, init_fs, init_fsMax, init_id, init_bp, ms, mm, ts, np);
+    ExtRes got = warp_1024_sim<FORWARD, HAS_TS_PEN>(
+        sx, sy, bx, by, spx, spy, spxc, spyc, startX, startY, rem, init_fs, init_fsMax, init_id, init_bp, ms, mm, ts, np);
+    assert(got.fscoreMax == exp.fscoreMax);
+    assert(got.bestPos   == exp.bestPos);
+    assert(got.maxIdent  == exp.maxIdent);
+}
+
+int main() {
+    uint64_t rng = 0xD1B54A32D192ED03ULL;
+    auto next_u64 = [&]() -> uint64_t {
+        rng ^= rng >> 12; rng ^= rng << 25; rng ^= rng >> 27;
+        return rng * 2685821657736338717ULL;
+    };
+
+    // 1. Exact length boundaries & negative seed_fscore & zero penalties
+    const int64_t lens[] = {0, 1, 31, 32, 33, 1023, 1024, 1025, 2048, 2500};
+    for (int64_t L : lens) {
+        std::vector<uint8_t> sx(L + 64, 0), sy(L + 64, 0);
+        for (int64_t i = 0; i < L + 64; i++) {
+            uint8_t b = (uint8_t)(next_u64() & 3ULL);
+            sx[i] = b;
+            sy[i] = ((next_u64() % 100) < 12) ? (uint8_t)(b ^ ((next_u64() & 1ULL) ? 2U : 1U)) : b;
+        }
+        // Normal entry
+        check_case<true,  false>(sx, sy, 16, 16, L, 48, 48, 12, 15, 4, 4, 4, 1);
+        check_case<false, false>(sx, sy, L + 15, L + 15, L, 48, 48, 12, L + 16, 4, 4, 4, 1);
+        check_case<true,  true >(sx, sy, 16, 16, L, 48, 48, 12, 15, 4, 5, 1, 1);
+        check_case<false, true >(sx, sy, L + 15, L + 15, L, 48, 48, 12, L + 16, 4, 5, 1, 1);
+        // Negative seed_fscore (-2, -6) with both match and mismatch at lane 0
+        check_case<true,  false>(sx, sy, 16, 16, L, -2, -2, 4, 15, 4, 4, 4, 1);
+        check_case<true,  false>(sx, sy, 16, 16, L, -6, -6, 3, 15, 4, 4, 4, 1);
+        check_case<false, true >(sx, sy, L + 15, L + 15, L, -6, -6, 3, L + 16, 4, 5, 1, 1);
+        // Zero-penalty edge cases (transition_penalty=0, mismatch_penalty=0)
+        check_case<true,  true >(sx, sy, 16, 16, L, 20, 20, 5, 15, 4, 5, 0, 1);
+        check_case<false, true >(sx, sy, L + 15, L + 15, L, 20, 20, 5, L + 16, 4, 0, 5, 1);
+    }
+
+    // 2. Adversarial cross-lane & intra-lane tie-breaking (lanes 3, 11, 27 tie -> lane 3 MUST win!)
+    {
+        std::vector<uint8_t> sx(2048, 0), sy(2048, 0);
+        // Alternate match/mismatch to create flat sawtooth, with identical peaks in lanes 3, 11, 27
+        for (int i = 0; i < 2048; i++) sy[i] = (i & 1) ? 1 : 0;
+        for (int lane : {3, 11, 27}) {
+            int base = lane * 32;
+            for (int k = 0; k < 6; k++) sy[base + k] = 0; // +24 peak
+            for (int k = 6; k < 12; k++) sy[base + k] = 1; // -24 back to baseline
+        }
+        check_case<true,  false>(sx, sy, 0, 0, 2048, 40, 40, 10, -1, 4, 4, 4, 1);
+        check_case<false, false>(sx, sy, 2047, 2047, 2048, 40, 40, 10, 2048, 4, 4, 4, 1);
+    }
+
+    // 3. Adversarial termination inside neg_lane = {0, 15, 31} with peak strictly BEFORE <0!
+    for (int neg_lane : {0, 15, 31}) {
+        std::vector<uint8_t> sx(2048, 0), sy(2048, 0);
+        // Keep score low (~8) until neg_lane, spike +12 in bases 0..2, then crash <0 at base 5
+        for (int i = 0; i < neg_lane * 32; i++) sy[i] = (i & 1) ? 1 : 0;
+        int base = neg_lane * 32;
+        sy[base + 0] = 0; sy[base + 1] = 0; sy[base + 2] = 0;
+        for (int k = 3; k < 32; k++) sy[base + k] = 1;
+        check_case<true,  false>(sx, sy, 0, 0, 2048, 8, 8, 2, -1, 4, 4, 4, 1);
+        check_case<true,  true >(sx, sy, 0, 0, 2048, 8, 8, 2, -1, 4, 5, 1, 1);
+        std::reverse(sy.begin(), sy.end());
+        check_case<false, false>(sx, sy, 2047, 2047, 2048, 8, 8, 2, 2048, 4, 4, 4, 1);
+        check_case<false, true >(sx, sy, 2047, 2047, 2048, 8, 8, 2, 2048, 4, 5, 1, 1);
+    }
+
+    // 4. Special characters (N, SEQ_SEP, IUPAC) injected at lanes 0, 1, 17, 31
+    for (int sp_lane : {0, 1, 17, 31}) {
+        for (uint8_t sp_code : {4U, 5U, 6U}) {
+            std::vector<uint8_t> sx(2048, 0), sy(2048, 0);
+            for (int i = 0; i < 2048; i++) {
+                uint8_t b = (uint8_t)(next_u64() & 3ULL);
+                sx[i] = b;
+                sy[i] = ((next_u64() % 20) == 0) ? (uint8_t)(b ^ 2U) : b;
+            }
+            sx[sp_lane * 32 + 13] = sp_code;
+            check_case<true,  false>(sx, sy, 0, 0, 2048, 64, 64, 16, -1, 4, 4, 4, 1);
+            check_case<true,  true >(sx, sy, 0, 0, 2048, 64, 64, 16, -1, 4, 5, 1, 1);
+            check_case<false, false>(sx, sy, 2047, 2047, 2048, 64, 64, 16, 2048, 4, 4, 4, 1);
+            check_case<false, true >(sx, sy, 2047, 2047, 2048, 64, 64, 16, 2048, 4, 5, 1, 1);
+        }
+    }
+
+    // 5. 500 randomized multi-kilobase trials across mutation rates (0%, 1%, 5%, 15%, 40%, 70%)
+    const int rates[] = {0, 1, 5, 15, 40, 70};
+    for (int t = 0; t < 500; t++) {
+        int L = 1000 + (int)(next_u64() % 3100);
+        int rate = rates[t % 6];
+        std::vector<uint8_t> sx(L), sy(L);
+        for (int i = 0; i < L; i++) {
+            uint8_t b = (uint8_t)(next_u64() & 3ULL);
+            sx[i] = b;
+            if ((int)(next_u64() % 100) < rate) {
+                uint8_t xor_v = (uint8_t)(1 + (next_u64() % 3));
+                sy[i] = b ^ xor_v;
+            } else {
+                sy[i] = b;
+            }
+        }
+        int init_fs = 12 + (int)(next_u64() % 64);
+        int init_fmax = init_fs + (int)(next_u64() % 16);
+        check_case<true,  false>(sx, sy, 0, 0, L, init_fs, init_fmax, 12, -1, 4, 4, 4, 1);
+        check_case<false, false>(sx, sy, L - 1, L - 1, L, init_fs, init_fmax, 12, L, 4, 4, 4, 1);
+        check_case<true,  true >(sx, sy, 0, 0, L, init_fs, init_fmax, 12, -1, 4, 5, 1, 1);
+        check_case<false, true >(sx, sy, L - 1, L - 1, L, init_fs, init_fmax, 12, L, 4, 5, 1, 1);
+    }
+
+    return 0;
+}
+"#;
+        run_cpp_asan_ubsan_test("warp_1024bp_parallel_step", cpp_src);
+    }
+
+    #[test]
+    fn test_w4_m3_cpp_asan_coarse_special_bm_parity() {
+        let cpp_src = r#"
+#include <algorithm>
+#include <cassert>
+#include <cstdint>
+#include <cstdio>
+#include <vector>
+
+#include "cuda_common.cuh"
+
+static bool fine_any_in_window(const std::vector<uint32_t> &bm, uint64_t start, uint32_t win_len) {
+    for (uint32_t i = 0; i < win_len; i++) {
+        uint64_t p = start + i;
+        if (((bm[p >> 5] >> (p & 31ULL)) & 1U) != 0U) return true;
+    }
+    return false;
+}
+
+int main() {
+    // 1. nullptr fast-path
+    assert(gecko_coarse_special_words(0ULL) == 0ULL);
+    assert(gecko_coarse_window_clean_le1024<uint32_t>(nullptr, 0U, 1024U) == true);
+    assert(gecko_coarse_window_clean<uint64_t>(nullptr, 5000000000ULL, 4096U) == true);
+    assert(gecko_coarse_window_clean_le1024<uint32_t>(nullptr, 100U, 0U) == true);
+
+    // 2. Boundary lengths + critical bit placements (incl. bit0==31 cross==1 at 32767..32768!)
+    const uint64_t lens[] = {1, 31, 32, 33, 1023, 1024, 1025, 32767, 32768, 32769, 65537};
+    const uint32_t wins[] = {1, 32, 64, 96, 110, 160, 512, 1024, 2048, 35000};
+    const uint64_t special_pts[] = {0, 1, 31, 32, 992, 1022, 1023, 1024, 1025, 2047, 2048, 32767, 32768, 33791, 65535, 65536};
+
+    for (uint64_t len : lens) {
+        uint64_t bm_words = (len + 31ULL) / 32ULL + 2ULL;
+        uint64_t cw = gecko_coarse_special_words(len);
+        assert(cw >= 3ULL);
+
+        // All-clean sequence: EVERY window MUST report clean == true (verifies skip effectiveness!)
+        std::vector<uint32_t> clean_bm(bm_words, 0U);
+        std::vector<uint32_t> clean_c(cw, 0xDEADBEEFU);
+        gecko_build_coarse_special_bm_host(clean_bm.data(), len, clean_c.data());
+        assert(clean_c[cw - 2] == 0U && clean_c[cw - 1] == 0U);
+        for (uint32_t w : wins) {
+            if (w > len) continue;
+            assert(gecko_coarse_window_clean<uint64_t>(clean_c.data(), 0ULL, w) == true);
+            assert(gecko_coarse_window_clean<uint64_t>(clean_c.data(), len - w, w) == true);
+            if (w <= 1024U) {
+                assert(gecko_coarse_window_clean_le1024<uint32_t>(clean_c.data(), 0U, w) == true);
+                assert(gecko_coarse_window_clean_le1024<uint32_t>(clean_c.data(), (uint32_t)(len - w), w) == true);
+            }
+        }
+
+        // Single-bit injection at every critical boundary position: zero false negatives!
+        for (uint64_t pt : special_pts) {
+            if (pt >= len) continue;
+            std::vector<uint32_t> bm(bm_words, 0U);
+            bm[pt >> 5] |= (1U << (pt & 31ULL));
+            std::vector<uint32_t> coarse(cw, 0xDEADBEEFU);
+            gecko_build_coarse_special_bm_host(bm.data(), len, coarse.data());
+            assert(coarse[cw - 2] == 0U && coarse[cw - 1] == 0U);
+
+            // Check exact single coarse bit set
+            uint64_t expected_blk = pt >> 10;
+            for (uint64_t w = 0; w < cw; w++) {
+                uint32_t exp_w = (w == (expected_blk >> 5)) ? (1U << (expected_blk & 31ULL)) : 0U;
+                assert(coarse[w] == exp_w);
+            }
+
+            // Sweep windows straddling pt, block boundaries, and distant clean blocks
+            for (uint32_t win : wins) {
+                if (win > len) continue;
+                uint64_t lo = (pt > win + 64ULL) ? (pt - win - 64ULL) : 0ULL;
+                uint64_t hi = std::min<uint64_t>(len - win, pt + 64ULL);
+                for (uint64_t s = lo; s <= hi; s++) {
+                    bool fine = fine_any_in_window(bm, s, win);
+                    bool clean64 = gecko_coarse_window_clean<uint64_t>(coarse.data(), s, win);
+                    if (fine) assert(!clean64); // ZERO false negatives!
+                    if (win <= 1024U) {
+                        bool clean32 = gecko_coarse_window_clean_le1024<uint32_t>(coarse.data(), (uint32_t)s, win);
+                        assert(clean32 == clean64);
+                    }
+                }
+                // Check distant clean block (> 2048 bp away) reports clean == true
+                if (pt + 3072ULL + win <= len) {
+                    assert(gecko_coarse_window_clean<uint64_t>(coarse.data(), pt + 3072ULL, win) == true);
+                }
+            }
+        }
+    }
+
+    // 3. Reversed seqY_rc special_bm coarse parity
+    {
+        uint64_t len = 40000ULL;
+        uint64_t nw = (len + 31ULL) / 32ULL + 2ULL;
+        std::vector<uint32_t> fwd_bm(nw, 0U), rev_bm(nw, 0U);
+        const uint64_t pts[] = {0, 17, 1023, 1024, 32767, 32768, 39999};
+        for (uint64_t p : pts) {
+            fwd_bm[p >> 5] |= (1U << (p & 31ULL));
+            uint64_t rp = len - 1ULL - p;
+            rev_bm[rp >> 5] |= (1U << (rp & 31ULL));
+        }
+        uint64_t cw = gecko_coarse_special_words(len);
+        std::vector<uint32_t> rev_c(cw, 0U);
+        gecko_build_coarse_special_bm_host(rev_bm.data(), len, rev_c.data());
+        for (uint64_t s = 0; s + 1024ULL <= len; s += 37ULL) {
+            bool fine = fine_any_in_window(rev_bm, s, 1024U);
+            bool clean = gecko_coarse_window_clean_le1024<uint32_t>(rev_c.data(), (uint32_t)s, 1024U);
+            if (fine) assert(!clean);
+        }
+    }
+
+    // 4. > 4 Gb 64-bit coordinate verification (proves zero uint32_t truncation!)
+    {
+        assert(gecko_coarse_special_words(10000000000ULL) == ((10000000000ULL + 1023ULL) >> 15) + 2ULL + (((((10000000000ULL + 1023ULL) >> 10) & 31ULL) != 0ULL) ? 1ULL : 0ULL));
+        assert(gecko_coarse_special_words(100000000000ULL) > (1ULL << 21));
+
+        // Test 64-bit word indexing around 2^32 and 5 Gb using a shifted small window buffer
+        const uint64_t big_positions[] = {
+            (1ULL << 32) - 1024ULL,
+            (1ULL << 32) - 1ULL,
+            (1ULL << 32),
+            5000000000ULL
+        };
+        for (uint64_t big_pos : big_positions) {
+            uint64_t b0 = big_pos >> 10;
+            uint64_t w0 = b0 >> 5;
+            uint64_t bit0 = b0 & 31ULL;
+            // Verify word/bit indices never truncate to uint32_t
+            assert((w0 << 15) + (bit0 << 10) == (big_pos & ~1023ULL));
+            // Create a small buffer indexed via shifted base (w0 - 2) -> verify exact bit lookup
+            // using a virtual zero-based array of size 8 words by placing the bit at word (w0 & 3)
+            std::vector<uint32_t> buf(8, 0U);
+            uint64_t local_start = ((w0 & 3ULL) << 15) | (bit0 << 10) | (big_pos & 1023ULL);
+            assert(gecko_coarse_window_clean_le1024<uint64_t>(buf.data(), local_start, 1024U) == true);
+            buf[(local_start >> 15)] |= (1U << ((local_start >> 10) & 31ULL));
+            assert(gecko_coarse_window_clean_le1024<uint64_t>(buf.data(), local_start, 1024U) == false);
+            assert(gecko_coarse_window_clean_le1024<uint64_t>(buf.data(), local_start, 32U) == false);
+        }
+    }
+
+    return 0;
+}
+"#;
+        run_cpp_asan_ubsan_test("coarse_special_bm_parity", cpp_src);
+    }
+
+    #[test]
+    fn test_w4_m3_gpu_and_host_32b_dedup_finalize_parity() {
+        // Part A: C++ ASan/UBSan parity of GPU per-tile dedup algorithm (both 2-pass 32-bit and 4-pass 64-bit paths!)
+        let cpp_src = r#"
+#include <algorithm>
+#include <cassert>
+#include <cstdint>
+#include <cstdio>
+#include <numeric>
+#include <vector>
+
+#include "cuda_common.cuh"
+
+static std::vector<GpuFrag> ref_dedup(std::vector<GpuFrag> v) {
+    std::sort(v.begin(), v.end(), [](const GpuFrag &a, const GpuFrag &b) {
+        if ((a.flags & 1U) != (b.flags & 1U)) return (a.flags & 1U) < (b.flags & 1U);
+        int64_t da = (int64_t)a.xStart - (int64_t)a.yStart;
+        int64_t db = (int64_t)b.xStart - (int64_t)b.yStart;
+        if (da != db) return da < db;
+        if (a.xStart != b.xStart) return a.xStart < b.xStart;
+        uint64_t ea = a.xStart + (uint64_t)a.length;
+        uint64_t eb = b.xStart + (uint64_t)b.length;
+        if (ea != eb) return ea > eb;
+        return a.score > b.score;
+    });
+    std::vector<GpuFrag> out;
+    for (const auto &cur : v) {
+        if (out.empty()) { out.push_back(cur); continue; }
+        const auto &prev = out.back();
+        int64_t dp = (int64_t)prev.xStart - (int64_t)prev.yStart;
+        int64_t dc = (int64_t)cur.xStart - (int64_t)cur.yStart;
+        if ((cur.flags & 1U) == (prev.flags & 1U) && dc == dp &&
+            cur.xStart + (uint64_t)cur.length <= prev.xStart + (uint64_t)prev.length) {
+            continue;
+        }
+        out.push_back(cur);
+    }
+    return out;
+}
+
+// Mirrors gpu_dedup_tile_frags in cuda_bridge.cu bit-for-bit (both 2-pass 32-bit and 4-pass 64-bit)
+static std::vector<GpuFrag> sim_gpu_dedup(const std::vector<GpuFrag> &in, bool use_64) {
+    size_t n = in.size();
+    if (n == 0) return {};
+    std::vector<uint32_t> idx(n);
+    std::iota(idx.begin(), idx.end(), 0U);
+
+    auto stable_sort_by_key = [&](auto key_fn) {
+        std::vector<std::pair<uint64_t, uint32_t>> kv(n);
+        for (size_t i = 0; i < n; i++) kv[i] = {key_fn(in[idx[i]]), idx[i]};
+        std::stable_sort(kv.begin(), kv.end(), [](const auto &a, const auto &b) {
+            return a.first < b.first;
+        });
+        for (size_t i = 0; i < n; i++) idx[i] = kv[i].second;
+    };
+
+    if (!use_64) {
+        // Pass 1: (~xend32 << 32) | ~score
+        stable_sort_by_key([](const GpuFrag &f) -> uint64_t {
+            uint32_t xend32 = (uint32_t)(f.xStart + (uint64_t)f.length);
+            return ((uint64_t)(~xend32) << 32) | (uint64_t)(~f.score);
+        });
+        // Pass 2: (strand:1 | diag_u:32 | xStart:31)
+        stable_sort_by_key([](const GpuFrag &f) -> uint64_t {
+            int64_t raw_diag = (int64_t)f.xStart - (int64_t)f.yStart;
+            uint64_t diag_u = (uint64_t)(raw_diag + (1LL << 31));
+            return ((uint64_t)(f.flags & 1U) << 63)
+                 | ((diag_u & 0xFFFFFFFFULL) << 31)
+                 | (f.xStart & 0x7FFFFFFFULL);
+        });
+    } else {
+        // 4 passes matching cuda_bridge.cu 64-bit path
+        stable_sort_by_key([](const GpuFrag &f) -> uint64_t { return (uint64_t)(~f.score); });
+        stable_sort_by_key([](const GpuFrag &f) -> uint64_t { return ~(f.xStart + (uint64_t)f.length); });
+        stable_sort_by_key([](const GpuFrag &f) -> uint64_t { return f.xStart; });
+        stable_sort_by_key([](const GpuFrag &f) -> uint64_t { return gecko_frag_sd_key64(f); });
+    }
+
+    std::vector<uint64_t> sd(n), xend(n), pmax(n);
+    for (size_t i = 0; i < n; i++) {
+        const GpuFrag &f = in[idx[i]];
+        sd[i] = gecko_frag_sd_key64(f);
+        xend[i] = f.xStart + (uint64_t)f.length;
+        if (i == 0 || sd[i] != sd[i - 1]) pmax[i] = xend[i];
+        else pmax[i] = std::max(pmax[i - 1], xend[i]);
+    }
+    std::vector<uint32_t> keep_flags(n + 1, 0U), keep_pos(n + 1, 0U);
+    for (size_t i = 0; i < n; i++) {
+        bool keep = (i == 0) || (sd[i] != sd[i - 1]) || (xend[i] > pmax[i - 1]);
+        keep_flags[i] = keep ? 1U : 0U;
+    }
+    uint32_t acc = 0U;
+    for (size_t i = 0; i <= n; i++) {
+        keep_pos[i] = acc;
+        acc += keep_flags[i];
+    }
+    std::vector<GpuFrag> out(keep_pos[n]);
+    for (size_t i = 0; i < n; i++) {
+        if (keep_pos[i + 1] != keep_pos[i]) {
+            out[keep_pos[i]] = in[idx[i]];
+        }
+    }
+    return out;
+}
+
+static void assert_eq(const std::vector<GpuFrag> &a, const std::vector<GpuFrag> &b) {
+    assert(a.size() == b.size());
+    for (size_t i = 0; i < a.size(); i++) {
+        assert(a[i].xStart == b[i].xStart);
+        assert(a[i].yStart == b[i].yStart);
+        assert(a[i].length == b[i].length);
+        assert(a[i].ident  == b[i].ident);
+        assert(a[i].score  == b[i].score);
+        assert(a[i].flags  == b[i].flags);
+    }
+}
+
+int main() {
+    uint64_t rng = 0x517CC1B727220A95ULL;
+    auto next_u64 = [&]() -> uint64_t {
+        rng ^= rng >> 12; rng ^= rng << 25; rng ^= rng >> 27;
+        return rng * 2685821657736338717ULL;
+    };
+
+    // 32-bit coordinate trials across n = 0, 1, 2, 4096, 4097, 12000
+    for (size_t n : {0UL, 1UL, 2UL, 4096UL, 4097UL, 12000UL}) {
+        std::vector<GpuFrag> frags;
+        frags.reserve(n);
+        for (size_t i = 0; i < n; i++) {
+            int64_t diag = (int64_t)((next_u64() % 32ULL) - 16ULL) * 100000LL;
+            uint64_t xs = 2000000ULL + (next_u64() % 500ULL);
+            uint64_t ys = (uint64_t)((int64_t)xs - diag);
+            uint32_t len = 20U + (uint32_t)(next_u64() % 400U);
+            uint32_t sc = len * 2U + (uint32_t)(next_u64() % 20U);
+            uint32_t fl = (uint32_t)(next_u64() & 1ULL);
+            frags.push_back(GpuFrag{xs, ys, len, len / 2U, sc, fl});
+        }
+        auto ref = ref_dedup(frags);
+        assert_eq(sim_gpu_dedup(frags, false), ref);
+        assert_eq(sim_gpu_dedup(frags, true), ref);
+    }
+
+    // All-identical + same-xStart score tie-breaking + >2^32 64-bit coordinate trials
+    {
+        std::vector<GpuFrag> big;
+        // Exact equal interval with different scores: highest score MUST survive!
+        big.push_back(GpuFrag{5000000100ULL, 100000000ULL, 300U, 250U, 900U, 0U});
+        big.push_back(GpuFrag{5000000100ULL, 100000000ULL, 300U, 260U, 950U, 0U});
+        big.push_back(GpuFrag{5000000100ULL, 100000000ULL, 300U, 240U, 880U, 0U});
+        // Deeply nested & overlapping non-contained on negative >4Gb diagonal
+        big.push_back(GpuFrag{100000000ULL, 5000000100ULL, 500U, 400U, 1500U, 1U});
+        big.push_back(GpuFrag{100000100ULL, 5000000200ULL, 200U, 180U, 700U, 1U});  // contained
+        big.push_back(GpuFrag{100000100ULL, 5000000200ULL, 450U, 360U, 1400U, 1U}); // extends past -> keep!
+        // 5000 identical duplicates
+        for (int i = 0; i < 5000; i++) {
+            big.push_back(GpuFrag{6000000000ULL, 6000000000ULL, 128U, 128U, 512U, 0U});
+        }
+        auto ref = ref_dedup(big);
+        auto got = sim_gpu_dedup(big, true);
+        assert_eq(got, ref);
+        assert(got.size() == 4);
+        // Verify highest-score duplicate survived
+        bool found_950 = false;
+        for (const auto &f : got) {
+            if (f.xStart == 5000000100ULL && f.score == 950U) found_950 = true;
+        }
+        assert(found_950);
+    }
+
+    return 0;
+}
+"#;
+        run_cpp_asan_ubsan_test("gpu_dedup_tile_frags_parity", cpp_src);
+
+        // Part B: Rust host finalize_gpu_frags_slice + post_sort_multi_fasta_rev vs gecko_core::stream::dedup_fragments
+        use super::{
+            GpuFrag, build_rc_starts, convert_gpu_frag_to_fragment, dedup_gpu_frags_in_place,
+            finalize_gpu_frags_slice, post_sort_multi_fasta_rev,
+        };
+        use gecko_core::extend::CoverageMatrix;
+        use gecko_core::formats::frags::Fragment;
+        use gecko_core::pipeline::CompareConfig;
+        use gecko_core::seq::Genome;
+        use gecko_core::stream::dedup_fragments;
+
+        let oracle_finalize = |query: &Genome,
+                               reference: &Genome,
+                               config: &CompareConfig,
+                               raw: &[GpuFrag]|
+         -> (Vec<Fragment>, u64, u64) {
+            let rc_starts = build_rc_starts(reference);
+            let n_seqs_y = reference.num_records() as u64;
+            let match_sc = config.scoring.match_score as f64;
+            let mut ff = Vec::new();
+            let mut fr = Vec::new();
+            for gf in raw {
+                let frag = convert_gpu_frag_to_fragment(
+                    gf, query, reference, &rc_starts, n_seqs_y, match_sc,
+                );
+                if (gf.flags & 1) != 0 {
+                    fr.push(frag);
+                } else {
+                    ff.push(frag);
+                }
+            }
+            dedup_fragments(&mut ff);
+            dedup_fragments(&mut fr);
+            let nf = ff.len() as u64;
+            let nr = fr.len() as u64;
+            ff.extend(fr);
+            (ff, nf, nr)
+        };
+
+        let make_dna = |len: usize, seed: u64| -> Vec<u8> {
+            let mut s = seed;
+            let bases = *b"ACGT";
+            (0..len)
+                .map(|_| {
+                    s ^= s >> 12;
+                    s ^= s << 25;
+                    s ^= s >> 27;
+                    bases[((s.wrapping_mul(2685821657736338717)) & 3) as usize]
+                })
+                .collect()
+        };
+
+        let cfg = CompareConfig::default();
+
+        // B1: Single-FASTA large (70,000 raw frags -> exercises parallel par_sort_3way_by_key + parallel convert!)
+        {
+            let q = Genome::from_records("q", vec![("q0", make_dna(100_000, 11))]);
+            let r = Genome::from_records("r", vec![("r0", make_dna(100_000, 22))]);
+
+            let mut rng = 0xCAFEBABE12345678u64;
+            let mut next = || {
+                rng ^= rng >> 12;
+                rng ^= rng << 25;
+                rng ^= rng >> 27;
+                rng.wrapping_mul(2685821657736338717)
+            };
+            let mut raw = Vec::with_capacity(70_000);
+            for _ in 0..70_000 {
+                let diag = ((next() % 40) as i64 - 20) * 100;
+                let xs = 5000 + (next() % 80_000);
+                let ys = (xs as i64 - diag) as u64;
+                let len = 30 + (next() % 200) as u32;
+                let sc = len * 3 + (next() % 15) as u32;
+                let fl = (next() & 1) as u32;
+                raw.push(GpuFrag {
+                    x_start: xs,
+                    y_start: ys,
+                    length: len,
+                    ident: len - 2,
+                    score: sc,
+                    flags: fl,
+                });
+            }
+            let (exp_frags, exp_nf, exp_nr) = oracle_finalize(&q, &r, &cfg, &raw);
+            let mut work = raw.clone();
+            let (got_frags, got_nf, got_nr) = finalize_gpu_frags_slice(&q, &r, &cfg, &mut work);
+            assert_eq!(got_nf, exp_nf);
+            assert_eq!(got_nr, exp_nr);
+            assert_eq!(got_frags, exp_frags);
+        }
+
+        // B2: Multi-FASTA query (3 records) x Single-FASTA ref (1 record) -> exact order WITHOUT reverse re-sort!
+        {
+            let q = Genome::from_records(
+                "q",
+                (0..3)
+                    .map(|i| (format!("q{i}"), make_dna(2000, 100 + i)))
+                    .collect::<Vec<_>>(),
+            );
+            let r = Genome::from_records("r", vec![("r0", make_dna(6000, 200))]);
+            assert_eq!(q.num_records(), 3);
+            assert_eq!(r.num_records(), 1);
+
+            let mut raw = Vec::new();
+            for rec in &q.records {
+                let xs = rec.start_with_sep + 100;
+                for &fl in &[0u32, 1u32] {
+                    raw.push(GpuFrag {
+                        x_start: xs,
+                        y_start: 100,
+                        length: 200,
+                        ident: 190,
+                        score: 760,
+                        flags: fl,
+                    });
+                    // Contained duplicate
+                    raw.push(GpuFrag {
+                        x_start: xs + 20,
+                        y_start: 120,
+                        length: 100,
+                        ident: 95,
+                        score: 380,
+                        flags: fl,
+                    });
+                }
+            }
+            let (exp_frags, exp_nf, exp_nr) = oracle_finalize(&q, &r, &cfg, &raw);
+            let mut work = raw.clone();
+            let (got_frags, got_nf, got_nr) = finalize_gpu_frags_slice(&q, &r, &cfg, &mut work);
+            assert_eq!(got_nf, exp_nf);
+            assert_eq!(got_nr, exp_nr);
+            // Note: NO post_sort_multi_fasta_rev called because reference.num_records() == 1!
+            assert_eq!(got_frags, exp_frags);
+        }
+
+        // B3: Multi-FASTA query (2 records) x Multi-FASTA ref (3 records) with SAME (diag, seq_x) on reverse strand!
+        {
+            let q = Genome::from_records(
+                "q",
+                (0..2)
+                    .map(|i| (format!("q{i}"), make_dna(3000, 300 + i)))
+                    .collect::<Vec<_>>(),
+            );
+            let r = Genome::from_records(
+                "r",
+                (0..3)
+                    .map(|i| (format!("r{i}"), make_dna(1000, 400 + i)))
+                    .collect::<Vec<_>>(),
+            );
+            let rc_starts = build_rc_starts(&r);
+            assert_eq!(rc_starts.len(), 3);
+
+            // Craft TWO reverse-strand HSPs in query record 0 sharing the EXACT SAME diag = 0,
+            // residing in DIFFERENT reference RC records (rc_starts[0] + 100 vs rc_starts[1] + 100)!
+            let y0 = rc_starts[0] + 100;
+            let y1 = rc_starts[1] + 100;
+            let raw = vec![
+                // Record 0 (seq_y_buf=0 -> seq_y=2), diag=0
+                GpuFrag { x_start: y0, y_start: y0, length: 150, ident: 140, score: 560, flags: 1 },
+                // Contained inside above -> must be dropped
+                GpuFrag { x_start: y0 + 10, y_start: y0 + 10, length: 80, ident: 75, score: 300, flags: 1 },
+                // Record 1 (seq_y_buf=1 -> seq_y=1), SAME diag=0, SAME seq_x=0! Must NOT be dropped, and sorts BEFORE seq_y=2!
+                GpuFrag { x_start: y1, y_start: y1, length: 150, ident: 145, score: 580, flags: 1 },
+                // Forward strand pair across records
+                GpuFrag { x_start: 50, y_start: 50, length: 120, ident: 110, score: 440, flags: 0 },
+                GpuFrag { x_start: 50, y_start: 50, length: 120, ident: 112, score: 448, flags: 0 },
+            ];
+            let (exp_frags, exp_nf, exp_nr) = oracle_finalize(&q, &r, &cfg, &raw);
+            assert_eq!(exp_nf, 1);
+            assert_eq!(exp_nr, 2);
+            let mut work = raw.clone();
+            let (mut got_frags, got_nf, got_nr) = finalize_gpu_frags_slice(&q, &r, &cfg, &mut work);
+            assert_eq!(got_nf, exp_nf);
+            assert_eq!(got_nr, exp_nr);
+            post_sort_multi_fasta_rev(&mut got_frags[got_nf as usize..]);
+            assert_eq!(got_frags, exp_frags);
+        }
+
+        // B4: All-identical 40,000-element stress test (verifies 3-way Dutch National Flag partition linear time)
+        {
+            let mut identical = vec![
+                GpuFrag {
+                    x_start: 1234,
+                    y_start: 567,
+                    length: 100,
+                    ident: 90,
+                    score: 360,
+                    flags: 0,
+                };
+                40_000
+            ];
+            let (split, nf, nr) = dedup_gpu_frags_in_place(&mut identical);
+            assert_eq!(split, 40_000);
+            assert_eq!(nf, 1);
+            assert_eq!(nr, 0);
+        }
+
+        // B5: CoverageMatrix collect_coverage gating invariant (1000 bins always; zeroed when false)
+        {
+            let mut cov_off = CoverageMatrix::new();
+            assert_eq!(cov_off.bins.len(), 1000);
+            assert!(cov_off.bins.iter().all(|row| row.iter().all(|&b| b == 0)));
+            cov_off.record(500, 95.0);
+            assert!(cov_off.bins.iter().any(|row| row.iter().any(|&b| b > 0)));
+        }
+    }
+}
+

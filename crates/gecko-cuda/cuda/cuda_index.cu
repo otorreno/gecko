@@ -123,6 +123,34 @@ static __global__ void fill_runs_bitmap_kernel(
     }
 }
 
+/* W4-F8: Warp-coalesced 1-bit-per-1,024-bp coarse special_bm summary builder.
+ * 1 warp computes 1 output word (= 32 coarse bits = 1,024 special_bm words = 32,768 bp).
+ * 100% coalesced 128-B reads, 0 atomics, 0 B stack, sm_75+ ITS-safe (uniform early return). */
+static __global__ __launch_bounds__(256, 4) void build_coarse_special_bm_kernel(
+    const uint32_t * __restrict__ special_bm,
+    uint64_t n_bm_words,
+    uint32_t n_out_words,
+    uint32_t * __restrict__ coarse_bm
+) {
+    uint32_t cw = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    if (cw >= n_out_words) return; /* 100% warp-uniform */
+    uint32_t lane = threadIdx.x & 31U;
+
+    uint32_t out_word = 0U;
+    uint64_t base_w = (uint64_t)cw << 10; /* 1,024 special_bm words per coarse word */
+    #pragma unroll 4
+    for (uint32_t bit = 0U; bit < 32U; bit++) {
+        uint64_t w = base_w + ((uint64_t)bit << 5) + (uint64_t)lane;
+        uint32_t v = (w < n_bm_words) ? __ldg(&special_bm[w]) : 0U;
+        if (__any_sync(0xFFFFFFFFU, v != 0U)) {
+            out_word |= (1U << bit);
+        }
+    }
+    if (lane == 0U) {
+        coarse_bm[cw] = out_word;
+    }
+}
+
 static __global__ void count_valid_kmers_kernel(
     GpuSeqView seq,
     int wl,
@@ -556,6 +584,25 @@ int gpu_fill_runs_bitmap(
     return 0;
 }
 
+int gpu_build_coarse_special_bm(
+    const uint32_t *d_special_bm,
+    uint64_t len,
+    uint32_t *d_coarse_bm,
+    cudaStream_t stream
+) {
+    if (!d_special_bm || !d_coarse_bm || len == 0ULL) return 0;
+    uint64_t n_bm_words = (len + 31ULL) >> 5;
+    uint64_t n_coarse_bits = (len + 1023ULL) >> 10;
+    uint32_t n_out_words = (uint32_t)((n_coarse_bits + 31ULL) >> 5);
+    if (n_out_words == 0U) return 0;
+    const uint32_t warps_per_block = 8U;
+    uint32_t grid = (n_out_words + warps_per_block - 1U) / warps_per_block;
+    build_coarse_special_bm_kernel<<<grid, warps_per_block * 32U, 0, stream>>>(
+        d_special_bm, n_bm_words, n_out_words, d_coarse_bm);
+    CUDA_CHECK(cudaGetLastError());
+    return 0;
+}
+
 void gpu_build_revcomp_2bit(
     const uint64_t *d_src_bits,
     uint64_t *d_dst_bits,
@@ -563,7 +610,8 @@ void gpu_build_revcomp_2bit(
     uint32_t *d_dst_special_bm,
     uint64_t len,
     GeckoCudaProfile *prof,
-    cudaStream_t stream
+    cudaStream_t stream,
+    uint32_t *d_dst_special_bm_coarse
 ) {
     if (len == 0) return;
     CudaEventScope ev(prof, prof ? &prof->revcomp_ms : nullptr, stream);
@@ -574,6 +622,9 @@ void gpu_build_revcomp_2bit(
     if (d_src_special_bm && d_dst_special_bm) {
         rev_bitmap_kernel<<<grid, 256, 0, stream>>>(d_src_special_bm, d_dst_special_bm, len, n_words);
         CUDA_CHECK_VOID(cudaGetLastError());
+        if (d_dst_special_bm_coarse) {
+            (void)gpu_build_coarse_special_bm(d_dst_special_bm, len, d_dst_special_bm_coarse, stream);
+        }
     }
 }
 

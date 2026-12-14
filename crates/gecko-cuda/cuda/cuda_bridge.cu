@@ -20,8 +20,293 @@
 #include <cstring>
 #include <utility>
 #include <vector>
+#include <cub/cub.cuh>
 
 #include "cuda_common.cuh"
+
+/* ---- W4-F7: CUB long-segment sort & zero-extra-VRAM per-tile GPU fragment dedup ---- */
+
+struct GeckoMaxU64Op {
+    __host__ __device__ __forceinline__ uint64_t operator()(uint64_t a, uint64_t b) const {
+        return (a > b) ? a : b;
+    }
+};
+
+struct GeckoEqU64Op {
+    __host__ __device__ __forceinline__ bool operator()(uint64_t a, uint64_t b) const {
+        return a == b;
+    }
+};
+
+uint64_t *gpu_sort_long_segs_cub(
+    uint64_t *d_buf_a,
+    uint64_t *d_buf_b,
+    uint32_t n_long,
+    uint32_t n_hits,
+    void *&d_cub_temp,
+    size_t &cub_temp_cap,
+    cudaStream_t stream
+) {
+    int idx_bits = ceil_log2_u64((uint64_t)n_hits);
+    if (idx_bits < 1) idx_bits = 1;
+    if (idx_bits > 32) idx_bits = 32;
+    int begin_bit = 32;
+    int end_bit = 32 + idx_bits; /* in [33..64]; preserves lower 32-bit seg_len verbatim */
+    cub::DoubleBuffer<uint64_t> db(d_buf_a, d_buf_b);
+    size_t sort_bytes = 0;
+    cub::DeviceRadixSort::SortKeys(nullptr, sort_bytes, db, (int)n_long, begin_bit, end_bit, stream);
+    gpu_ensure_cub_temp(d_cub_temp, cub_temp_cap, sort_bytes);
+    CUDA_CHECK_VOID(cub::DeviceRadixSort::SortKeys(
+        d_cub_temp, sort_bytes, db, (int)n_long, begin_bit, end_bit, stream));
+    return db.Current();
+}
+
+static __global__ void frag_dedup_init_keys_32_pass1_kernel(
+    const GpuFrag * __restrict__ d_in_frags,
+    uint32_t n_frags,
+    uint64_t * __restrict__ d_keys,
+    uint32_t * __restrict__ d_idx
+) {
+    uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n_frags) return;
+    GpuFrag f = d_in_frags[i];
+    uint32_t xend32 = (uint32_t)(f.xStart + (uint64_t)f.length);
+    d_keys[i] = ((uint64_t)(~xend32) << 32) | (uint64_t)(~f.score);
+    d_idx[i] = i;
+}
+
+static __global__ void frag_dedup_keys_32_pass2_kernel(
+    const GpuFrag * __restrict__ d_in_frags,
+    const uint32_t * __restrict__ d_idx,
+    uint32_t n_frags,
+    uint64_t * __restrict__ d_keys
+) {
+    uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n_frags) return;
+    GpuFrag f = d_in_frags[d_idx[i]];
+    int64_t raw_diag = (int64_t)f.xStart - (int64_t)f.yStart;
+    uint64_t diag_u = (uint64_t)(raw_diag + (1LL << 31));
+    d_keys[i] = ((uint64_t)(f.flags & 1U) << 63)
+              | ((diag_u & 0xFFFFFFFFULL) << 31)
+              | (f.xStart & 0x7FFFFFFFULL);
+}
+
+static __global__ void frag_dedup_init_keys_64_pass1_kernel(
+    const GpuFrag * __restrict__ d_in_frags,
+    uint32_t n_frags,
+    uint64_t * __restrict__ d_keys,
+    uint32_t * __restrict__ d_idx
+) {
+    uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n_frags) return;
+    d_keys[i] = (uint64_t)(~d_in_frags[i].score);
+    d_idx[i] = i;
+}
+
+static __global__ void frag_dedup_keys_64_pass_kernel(
+    const GpuFrag * __restrict__ d_in_frags,
+    const uint32_t * __restrict__ d_idx,
+    uint32_t n_frags,
+    int pass_kind,
+    uint64_t * __restrict__ d_keys
+) {
+    uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n_frags) return;
+    GpuFrag f = d_in_frags[d_idx[i]];
+    uint64_t k;
+    if (pass_kind == 2) {
+        k = ~(f.xStart + (uint64_t)f.length);
+    } else if (pass_kind == 3) {
+        k = f.xStart;
+    } else {
+        k = gecko_frag_sd_key64(f);
+    }
+    d_keys[i] = k;
+}
+
+static __global__ void frag_dedup_extract_sd_xend_kernel(
+    const GpuFrag * __restrict__ d_in_frags,
+    const uint32_t * __restrict__ d_sorted_idx,
+    uint32_t n_frags,
+    uint64_t * __restrict__ d_sd_keys,
+    uint64_t * __restrict__ d_xend_sorted
+) {
+    uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n_frags) return;
+    GpuFrag f = d_in_frags[d_sorted_idx[i]];
+    d_sd_keys[i] = gecko_frag_sd_key64(f);
+    d_xend_sorted[i] = f.xStart + (uint64_t)f.length;
+}
+
+static __global__ void frag_dedup_mark_keep_kernel(
+    const uint64_t * __restrict__ d_sd_keys,
+    const uint64_t * __restrict__ d_xend_sorted,
+    const uint64_t * __restrict__ d_xend_pmax,
+    uint32_t n_frags,
+    uint32_t * __restrict__ d_keep_flags
+) {
+    uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i == n_frags) {
+        d_keep_flags[i] = 0U;
+        return;
+    }
+    if (i > n_frags) return;
+    bool keep = (i == 0U)
+             || (d_sd_keys[i] != d_sd_keys[i - 1U])
+             || (d_xend_sorted[i] > d_xend_pmax[i - 1U]);
+    d_keep_flags[i] = keep ? 1U : 0U;
+}
+
+static __global__ void frag_dedup_compact_kernel(
+    const GpuFrag * __restrict__ d_in_frags,
+    const uint32_t * __restrict__ d_sorted_idx,
+    const uint32_t * __restrict__ d_keep_pos,
+    uint32_t n_frags,
+    GpuFrag * __restrict__ d_out_compacted
+) {
+    uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n_frags) return;
+    uint32_t pos = d_keep_pos[i];
+    if (d_keep_pos[i + 1U] != pos) {
+        d_out_compacted[pos] = d_in_frags[d_sorted_idx[i]];
+    }
+}
+
+/* W4-F7: Zero-extra-VRAM per-tile GPU containment dedup reusing idle d_hits / d_hits_sorted.
+ * Matches gecko-core/src/stream.rs::dedup_fragments bit-for-bit on both 32-bit (<2^31) and 64-bit coords. */
+static uint32_t gpu_dedup_tile_frags(
+    const GpuFrag *d_in_frags,
+    uint32_t n_frags,
+    bool use_64_dedup,
+    uint64_t *d_hits,
+    uint64_t *d_hits_sorted,
+    uint32_t hits_cap,
+    void *&d_cub_temp,
+    size_t &cub_temp_cap,
+    const GpuFrag *&out_frags_ptr,
+    cudaStream_t stream
+) {
+    out_frags_ptr = d_in_frags;
+    if (n_frags <= 4096U || n_frags > 0x3FFFFFFFU) return n_frags;
+
+    auto align256 = [](size_t x) -> size_t {
+        return (x + 255ULL) & ~255ULL;
+    };
+    const size_t n = (size_t)n_frags;
+    const size_t buf_bytes = (size_t)hits_cap * sizeof(uint64_t);
+
+    /* buf0 (d_hits): keys_a (8n) | idx_a (4n) | xend_sorted (8n) | xend_pmax (8n) | keep_flags (4n+4) | keep_pos (4n+4) */
+    const size_t o0 = 0;
+    const size_t o1 = align256(o0 + n * sizeof(uint64_t));
+    const size_t o2 = align256(o1 + n * sizeof(uint32_t));
+    const size_t o3 = align256(o2 + n * sizeof(uint64_t));
+    const size_t o4 = align256(o3 + n * sizeof(uint64_t));
+    const size_t o5 = align256(o4 + (n + 1) * sizeof(uint32_t));
+    const size_t need_buf0 = align256(o5 + (n + 1) * sizeof(uint32_t));
+
+    /* buf1 (d_hits_sorted): keys_b (8n) | idx_b (4n) | sd_keys (8n, later reused by d_compacted 32n) */
+    const size_t b0 = 0;
+    const size_t b1 = align256(b0 + n * sizeof(uint64_t));
+    const size_t b2 = align256(b1 + n * sizeof(uint32_t));
+    const size_t need_buf1 = align256(b2 + n * sizeof(GpuFrag));
+
+    if (need_buf0 > buf_bytes || need_buf1 > buf_bytes) {
+        return n_frags;
+    }
+
+    uint8_t *buf0 = reinterpret_cast<uint8_t *>(d_hits);
+    uint8_t *buf1 = reinterpret_cast<uint8_t *>(d_hits_sorted);
+
+    uint64_t *d_keys_a      = reinterpret_cast<uint64_t *>(buf0 + o0);
+    uint32_t *d_idx_a       = reinterpret_cast<uint32_t *>(buf0 + o1);
+    uint64_t *d_xend_sorted = reinterpret_cast<uint64_t *>(buf0 + o2);
+    uint64_t *d_xend_pmax   = reinterpret_cast<uint64_t *>(buf0 + o3);
+    uint32_t *d_keep_flags  = reinterpret_cast<uint32_t *>(buf0 + o4);
+    uint32_t *d_keep_pos    = reinterpret_cast<uint32_t *>(buf0 + o5);
+
+    uint64_t *d_keys_b    = reinterpret_cast<uint64_t *>(buf1 + b0);
+    uint32_t *d_idx_b     = reinterpret_cast<uint32_t *>(buf1 + b1);
+    uint64_t *d_sd_keys   = reinterpret_cast<uint64_t *>(buf1 + b2);
+    GpuFrag  *d_compacted = reinterpret_cast<GpuFrag  *>(buf1 + b2);
+
+    uint32_t grid = (n_frags + 255U) / 256U;
+    cub::DoubleBuffer<uint64_t> db_keys(d_keys_a, d_keys_b);
+    cub::DoubleBuffer<uint32_t> db_idx(d_idx_a, d_idx_b);
+
+    size_t sort_bytes = 0;
+    cub::DeviceRadixSort::SortPairs(nullptr, sort_bytes, db_keys, db_idx, (int)n_frags, 0, 64, stream);
+    gpu_ensure_cub_temp(d_cub_temp, cub_temp_cap, sort_bytes);
+
+    if (!use_64_dedup) {
+        /* Fast 2-pass exact 32-bit coordinate sort: (xEnd DESC, score DESC) then (strand, diag, xStart) */
+        frag_dedup_init_keys_32_pass1_kernel<<<grid, 256, 0, stream>>>(d_in_frags, n_frags, d_keys_a, d_idx_a);
+        CUDA_CHECK_VOID(cudaGetLastError());
+        CUDA_CHECK_VOID(cub::DeviceRadixSort::SortPairs(
+            d_cub_temp, sort_bytes, db_keys, db_idx, (int)n_frags, 0, 64, stream));
+
+        frag_dedup_keys_32_pass2_kernel<<<grid, 256, 0, stream>>>(
+            d_in_frags, db_idx.Current(), n_frags, db_keys.Current());
+        CUDA_CHECK_VOID(cudaGetLastError());
+        CUDA_CHECK_VOID(cub::DeviceRadixSort::SortPairs(
+            d_cub_temp, sort_bytes, db_keys, db_idx, (int)n_frags, 0, 64, stream));
+    } else {
+        /* Exact 4-pass 64-bit coordinate sort up to 2^62 bp */
+        frag_dedup_init_keys_64_pass1_kernel<<<grid, 256, 0, stream>>>(d_in_frags, n_frags, d_keys_a, d_idx_a);
+        CUDA_CHECK_VOID(cudaGetLastError());
+        size_t sort32_bytes = 0;
+        cub::DeviceRadixSort::SortPairs(nullptr, sort32_bytes, db_keys, db_idx, (int)n_frags, 0, 32, stream);
+        gpu_ensure_cub_temp(d_cub_temp, cub_temp_cap, sort32_bytes);
+        CUDA_CHECK_VOID(cub::DeviceRadixSort::SortPairs(
+            d_cub_temp, sort32_bytes, db_keys, db_idx, (int)n_frags, 0, 32, stream));
+
+        for (int pass = 2; pass <= 4; pass++) {
+            frag_dedup_keys_64_pass_kernel<<<grid, 256, 0, stream>>>(
+                d_in_frags, db_idx.Current(), n_frags, pass, db_keys.Current());
+            CUDA_CHECK_VOID(cudaGetLastError());
+            CUDA_CHECK_VOID(cub::DeviceRadixSort::SortPairs(
+                d_cub_temp, sort_bytes, db_keys, db_idx, (int)n_frags, 0, 64, stream));
+        }
+    }
+
+    const uint32_t *d_sorted_idx = db_idx.Current();
+    frag_dedup_extract_sd_xend_kernel<<<grid, 256, 0, stream>>>(
+        d_in_frags, d_sorted_idx, n_frags, d_sd_keys, d_xend_sorted);
+    CUDA_CHECK_VOID(cudaGetLastError());
+
+    size_t scan_bytes = 0;
+    cub::DeviceScan::InclusiveScanByKey(
+        nullptr, scan_bytes, d_sd_keys, d_xend_sorted, d_xend_pmax,
+        GeckoMaxU64Op{}, (int)n_frags, GeckoEqU64Op{}, stream);
+    gpu_ensure_cub_temp(d_cub_temp, cub_temp_cap, scan_bytes);
+    CUDA_CHECK_VOID(cub::DeviceScan::InclusiveScanByKey(
+        d_cub_temp, scan_bytes, d_sd_keys, d_xend_sorted, d_xend_pmax,
+        GeckoMaxU64Op{}, (int)n_frags, GeckoEqU64Op{}, stream));
+
+    uint32_t mark_grid = (n_frags + 256U) / 256U;
+    frag_dedup_mark_keep_kernel<<<mark_grid, 256, 0, stream>>>(
+        d_sd_keys, d_xend_sorted, d_xend_pmax, n_frags, d_keep_flags);
+    CUDA_CHECK_VOID(cudaGetLastError());
+
+    /* d_sd_keys is now dead; ExclusiveSum writes strictly non-aliased d_keep_flags -> d_keep_pos */
+    size_t sum_bytes = 0;
+    cub::DeviceScan::ExclusiveSum(
+        nullptr, sum_bytes, d_keep_flags, d_keep_pos, (int)(n_frags + 1U), stream);
+    gpu_ensure_cub_temp(d_cub_temp, cub_temp_cap, sum_bytes);
+    CUDA_CHECK_VOID(cub::DeviceScan::ExclusiveSum(
+        d_cub_temp, sum_bytes, d_keep_flags, d_keep_pos, (int)(n_frags + 1U), stream));
+
+    /* Compact surviving fragments directly into buf1[b2..] (zero D2D copy back!) */
+    frag_dedup_compact_kernel<<<grid, 256, 0, stream>>>(
+        d_in_frags, d_sorted_idx, d_keep_pos, n_frags, d_compacted);
+    CUDA_CHECK_VOID(cudaGetLastError());
+
+    uint32_t h_n_unique = 0U;
+    CUDA_CHECK_VOID(cudaMemcpyAsync(
+        &h_n_unique, d_keep_pos + n_frags, sizeof(uint32_t), cudaMemcpyDeviceToHost, stream));
+    CUDA_CHECK_VOID(cudaStreamSynchronize(stream));
+    out_frags_ptr = d_compacted;
+    return h_n_unique;
+}
 
 static uint8_t comp_iupac_host(uint8_t c) {
     switch (c) {
@@ -330,6 +615,19 @@ static int upload_packed_seq_stream(
                 return -1;
             }
         }
+        if (dst.d_special_bm) {
+            uint64_t cw = gecko_coarse_special_words(src->len);
+            if (cw > 0ULL) {
+                CUDA_CHECK(alloc_dev(&dst.d_special_bm_coarse, (size_t)cw * sizeof(uint32_t)));
+                dst.special_bm_coarse_words = cw;
+                CUDA_CHECK(cudaMemsetAsync(
+                    dst.d_special_bm_coarse + (cw - 2ULL), 0, 2 * sizeof(uint32_t), stream));
+                if (gpu_build_coarse_special_bm(
+                        dst.d_special_bm, src->len, dst.d_special_bm_coarse, stream) != 0) {
+                    return -1;
+                }
+            }
+        }
         if (bm_ev_stop) {
             (void)cudaEventRecord(bm_ev_stop, stream);
             if (bm_recorded) *bm_recorded = true;
@@ -368,6 +666,7 @@ static int upload_packed_seq_stream(
 static void free_gpu_seq(GpuSeqBuf &s) {
     if (s.d_bits) cudaFree(s.d_bits);
     if (s.d_special_bm) cudaFree(s.d_special_bm);
+    if (s.d_special_bm_coarse) cudaFree(s.d_special_bm_coarse);
     if (s.owns_invalid_bm && s.d_invalid_bm) cudaFree(s.d_invalid_bm);
     if (s.d_special_runs) cudaFree(s.d_special_runs);
     if (s.d_soft_runs) cudaFree(s.d_soft_runs);
@@ -380,6 +679,7 @@ static void free_gpu_seq(GpuSeqBuf &s) {
 static void free_gpu_seq_async(GpuSeqBuf &s, cudaStream_t stream) {
     if (s.d_bits) (void)gecko_cuda_free_async(s.d_bits, stream);
     if (s.d_special_bm) (void)gecko_cuda_free_async(s.d_special_bm, stream);
+    if (s.d_special_bm_coarse) (void)gecko_cuda_free_async(s.d_special_bm_coarse, stream);
     if (s.owns_invalid_bm && s.d_invalid_bm) (void)gecko_cuda_free_async(s.d_invalid_bm, stream);
     if (s.d_special_runs) (void)gecko_cuda_free_async(s.d_special_runs, stream);
     if (s.d_soft_runs) (void)gecko_cuda_free_async(s.d_soft_runs, stream);
@@ -826,6 +1126,13 @@ extern "C" GeckoCudaRefHandle *gecko_cuda_prepare_ref(
             size_t bm_words = (size_t)((ref_seq->len + 31ULL) / 32ULL) + 2;
             CUDA_CHECK_VOID(gecko_cuda_malloc_persistent(&h->seqY_rc.d_special_bm, bm_words * sizeof(uint32_t)));
             CUDA_CHECK_VOID(cudaMemsetAsync(h->seqY_rc.d_special_bm + (bm_words - 2), 0, 2 * sizeof(uint32_t), h->stream));
+            uint64_t cw = gecko_coarse_special_words(ref_seq->len);
+            if (cw > 0ULL) {
+                CUDA_CHECK_VOID(gecko_cuda_malloc_persistent(&h->seqY_rc.d_special_bm_coarse, (size_t)cw * sizeof(uint32_t)));
+                h->seqY_rc.special_bm_coarse_words = cw;
+                CUDA_CHECK_VOID(cudaMemsetAsync(
+                    h->seqY_rc.d_special_bm_coarse + (cw - 2ULL), 0, 2 * sizeof(uint32_t), h->stream));
+            }
         }
 
         gpu_build_revcomp_2bit(
@@ -835,7 +1142,8 @@ extern "C" GeckoCudaRefHandle *gecko_cuda_prepare_ref(
             h->seqY_rc.d_special_bm,
             ref_seq->len,
             &h->prof,
-            h->stream);
+            h->stream,
+            h->seqY_rc.d_special_bm_coarse);
 
         if (ref_seq->n_seps > 0 && ref_seq->sep_pos) {
             std::vector<uint64_t> rev_seps(ref_seq->n_seps);
@@ -1107,15 +1415,24 @@ static int run_query_and_extend_impl(
     bool has_transient_idx = false;
     cudaEvent_t seqx_ready_ev = nullptr;
     bool waited_seqx = false;
+    GpuFrag *host_frags_buf = nullptr;
+    size_t host_frags_len = 0;
+    size_t host_frags_cap = 0;
 
-    /* W3-M3 Fix 4: Centralized error teardown freeing transient_idx & local_seqX and poisoning scratch */
-    auto fail_cleanup = [&](const char *ctx_name, cudaError_t err) -> int {
+    /* W3-M3 Fix 4 / W4-F7: Centralized error teardown freeing host_frags_buf, transient_idx & local_seqX */
+    auto fail_cleanup = [&](const char *ctx_name, cudaError_t err, int rc = -1) -> int {
         if (err != cudaSuccess) {
             fprintf(stderr, "CUDA error in %s: %s\n", ctx_name, cudaGetErrorString(err));
         }
         scratch_healthy = false;
         (void)cudaStreamSynchronize(stream);
         if (scratch.h2d_stream) (void)cudaStreamSynchronize(scratch.h2d_stream);
+        if (host_frags_buf) {
+            free(host_frags_buf);
+            host_frags_buf = nullptr;
+            host_frags_len = 0;
+            host_frags_cap = 0;
+        }
         if (has_transient_idx) {
             gpu_free_ref_index(transient_idx);
             has_transient_idx = false;
@@ -1125,7 +1442,7 @@ static int run_query_and_extend_impl(
             (void)cudaStreamSynchronize(stream);
             owns_local_seqX = false;
         }
-        return -1;
+        return rc;
     };
 
     if (owns_local_seqX) {
@@ -1170,7 +1487,41 @@ static int run_query_and_extend_impl(
     GpuSeqView viewY = h->seqY.view();
     GpuSeqView viewY_rc = h->compare_reverse ? h->seqY_rc.view() : viewY;
 
-    std::vector<GpuFrag> all_frags;
+    /* W4-F7: Zero-double-copy realloc-backed fragment accumulation transferred directly to out->frags.
+     * Exact-size allocation on first non-empty tile (0% slack for single-tile workloads) and
+     * 1.5x geometric growth on subsequent tiles, with leak-free OOM fallback. */
+    auto ensure_frags_cap = [&](size_t add_n) -> bool {
+        if (add_n > SIZE_MAX - host_frags_len) return false;
+        size_t need = host_frags_len + add_n;
+        if (need <= host_frags_cap) return true;
+        size_t new_cap = (host_frags_cap == 0)
+            ? need
+            : (host_frags_cap + (host_frags_cap >> 1) + 1024U);
+        if (new_cap < need) new_cap = need;
+        if (new_cap > SIZE_MAX / sizeof(GpuFrag)) {
+            if (need > SIZE_MAX / sizeof(GpuFrag)) return false;
+            new_cap = need;
+        }
+        GpuFrag *new_buf = (GpuFrag *)realloc(host_frags_buf, new_cap * sizeof(GpuFrag));
+        if (!new_buf) {
+            if (new_cap > need && need <= SIZE_MAX / sizeof(GpuFrag)) {
+                new_buf = (GpuFrag *)realloc(host_frags_buf, need * sizeof(GpuFrag));
+                if (new_buf) {
+                    host_frags_buf = new_buf;
+                    host_frags_cap = need;
+                    return true;
+                }
+            }
+            return false;
+        }
+        host_frags_buf = new_buf;
+        host_frags_cap = new_cap;
+        return true;
+    };
+
+    const bool use_64_dedup = (viewX.len >= (1ULL << 31))
+                           || (viewY.len >= (1ULL << 31))
+                           || use_wide_coords;
 
     /* Choose an initial tile size tuned to seeding mode & k-mer density, and adaptively halve
      * any tile that overflows hits_cap or frags_cap so zero hits and zero fragments are dropped. */
@@ -1270,9 +1621,9 @@ static int run_query_and_extend_impl(
             bool frag_overflow = false;
             uint32_t n_frags = gpu_extend_tile_two_tier(
                 tile_sorted_hits, n_hits, key_layout, viewX, viewY, viewY_rc,
-                h->wl, false, min_len, sim_th, match_score, mismatch_penalty, transition_penalty, n_penalty,
-                tile_long_seeds, d_long_count, d_out_frags, d_frag_count,
-                frags_cap, frag_overflow, use_wide_coords, &prof, stream);
+                h->wl, /*seed_flags=*/2U, min_len, sim_th, match_score, mismatch_penalty, transition_penalty, n_penalty,
+                tile_long_seeds, d_long_count, hits_cap, scratch.d_cub_temp, scratch.cub_temp_cap,
+                d_out_frags, d_frag_count, frags_cap, frag_overflow, use_wide_coords, &prof, stream);
             if (frag_overflow && (tile_end - tile_start) > 1ULL) {
                 uint64_t mid = tile_start + (tile_end - tile_start) / 2ULL;
                 tile_stack.push_back({mid, tile_end});
@@ -1285,21 +1636,34 @@ static int run_query_and_extend_impl(
             out->extended_hits += n_hits;
 
             if (n_frags > 0U) {
-                size_t old_n = all_frags.size();
-                all_frags.resize(old_n + n_frags);
-                std::chrono::steady_clock::time_point t_d2h{};
-                if (prof.enabled) t_d2h = std::chrono::steady_clock::now();
-                if (download_d2h_staged(
-                        all_frags.data() + old_n,
-                        d_out_frags,
-                        (size_t)n_frags * sizeof(GpuFrag),
-                        &scratch.stager,
-                        stream) != 0) {
-                    return fail_cleanup("download_d2h_staged", cudaSuccess);
+                const GpuFrag *tile_frags_dev = d_out_frags;
+                if (n_frags > 4096U) {
+                    CudaEventScope ev_dd(&prof, &prof.dedup_frags_ms, stream);
+                    n_frags = gpu_dedup_tile_frags(
+                        d_out_frags, n_frags, use_64_dedup,
+                        d_hits, d_hits_sorted, hits_cap,
+                        scratch.d_cub_temp, scratch.cub_temp_cap,
+                        tile_frags_dev, stream);
                 }
-                if (prof.enabled) {
-                    prof.d2h_frags_ms += std::chrono::duration<double, std::milli>(
-                        std::chrono::steady_clock::now() - t_d2h).count();
+                if (n_frags > 0U) {
+                    if (!ensure_frags_cap((size_t)n_frags)) {
+                        return fail_cleanup("realloc(host_frags_buf)", cudaSuccess, -2);
+                    }
+                    std::chrono::steady_clock::time_point t_d2h{};
+                    if (prof.enabled) t_d2h = std::chrono::steady_clock::now();
+                    if (download_d2h_staged(
+                            host_frags_buf + host_frags_len,
+                            tile_frags_dev,
+                            (size_t)n_frags * sizeof(GpuFrag),
+                            &scratch.stager,
+                            stream) != 0) {
+                        return fail_cleanup("download_d2h_staged", cudaSuccess);
+                    }
+                    host_frags_len += (size_t)n_frags;
+                    if (prof.enabled) {
+                        prof.d2h_frags_ms += std::chrono::duration<double, std::milli>(
+                            std::chrono::steady_clock::now() - t_d2h).count();
+                    }
                 }
             }
         }
@@ -1425,11 +1789,15 @@ static int run_query_and_extend_impl(
 
                 bool frag_overflow = false;
                 bool inexact_seed = h->is_spaced || (max_transitions > 0U);
+                bool sp_pref_nonneg = gecko_spaced_prefix_nonneg(
+                    h->wl, h->seed_mask, h->is_spaced,
+                    match_score, mismatch_penalty, transition_penalty, max_transitions);
+                uint32_t seed_flags = (inexact_seed ? 1U : 0U) | (sp_pref_nonneg ? 2U : 0U);
                 uint32_t n_frags = gpu_extend_tile_two_tier(
                     tile_sorted_hits, n_hits, key_layout, viewX, viewY, viewY_rc,
-                    h->wl, inexact_seed, min_len, sim_th, match_score, mismatch_penalty, transition_penalty, n_penalty,
-                    tile_long_seeds, d_long_count, d_out_frags, d_frag_count,
-                    frags_cap, frag_overflow, use_wide_coords, &prof, stream);
+                    h->wl, seed_flags, min_len, sim_th, match_score, mismatch_penalty, transition_penalty, n_penalty,
+                    tile_long_seeds, d_long_count, hits_cap, scratch.d_cub_temp, scratch.cub_temp_cap,
+                    d_out_frags, d_frag_count, frags_cap, frag_overflow, use_wide_coords, &prof, stream);
                 if (frag_overflow && (tile_end - tile_start) > 1ULL) {
                     uint64_t tlen = tile_end - tile_start;
                     uint64_t mid = tile_start + tlen / 2ULL;
@@ -1447,21 +1815,34 @@ static int run_query_and_extend_impl(
                 prof.two_hit_dropped += tile_th_drop;
 
                 if (n_frags > 0U) {
-                    size_t old_n = all_frags.size();
-                    all_frags.resize(old_n + n_frags);
-                    std::chrono::steady_clock::time_point t_d2h{};
-                    if (prof.enabled) t_d2h = std::chrono::steady_clock::now();
-                    if (download_d2h_staged(
-                            all_frags.data() + old_n,
-                            d_out_frags,
-                            (size_t)n_frags * sizeof(GpuFrag),
-                            &scratch.stager,
-                            stream) != 0) {
-                        return fail_cleanup("download_d2h_staged", cudaSuccess);
+                    const GpuFrag *tile_frags_dev = d_out_frags;
+                    if (n_frags > 4096U) {
+                        CudaEventScope ev_dd(&prof, &prof.dedup_frags_ms, stream);
+                        n_frags = gpu_dedup_tile_frags(
+                            d_out_frags, n_frags, use_64_dedup,
+                            d_hits, d_hits_sorted, hits_cap,
+                            scratch.d_cub_temp, scratch.cub_temp_cap,
+                            tile_frags_dev, stream);
                     }
-                    if (prof.enabled) {
-                        prof.d2h_frags_ms += std::chrono::duration<double, std::milli>(
-                            std::chrono::steady_clock::now() - t_d2h).count();
+                    if (n_frags > 0U) {
+                        if (!ensure_frags_cap((size_t)n_frags)) {
+                            return fail_cleanup("realloc(host_frags_buf)", cudaSuccess, -2);
+                        }
+                        std::chrono::steady_clock::time_point t_d2h{};
+                        if (prof.enabled) t_d2h = std::chrono::steady_clock::now();
+                        if (download_d2h_staged(
+                                host_frags_buf + host_frags_len,
+                                tile_frags_dev,
+                                (size_t)n_frags * sizeof(GpuFrag),
+                                &scratch.stager,
+                                stream) != 0) {
+                            return fail_cleanup("download_d2h_staged", cudaSuccess);
+                        }
+                        host_frags_len += (size_t)n_frags;
+                        if (prof.enabled) {
+                            prof.d2h_frags_ms += std::chrono::duration<double, std::milli>(
+                                std::chrono::steady_clock::now() - t_d2h).count();
+                        }
                     }
                 }
             }
@@ -1510,7 +1891,7 @@ static int run_query_and_extend_impl(
             "[gecko-cuda-profile] query_gpu total_ms=%.2f scratch_ms=%.2f upload_x_ms=%.2f "
             "fill_bm_x_ms=%.2f upload_x_ovl=%d slab_idx_ms=%.2f l2_pre_bypass_ms=%.2f "
             "l2_count_ms=%.2f l2_scatter_ms=%.2f l2_probe_ms=%.2f mono_probe_ms=%.2f "
-            "sort_hits_ms=%.2f extend_short_ms=%.2f extend_long_ms=%.2f d2h_ms=%.2f "
+            "sort_hits_ms=%.2f extend_short_ms=%.2f extend_long_ms=%.2f dedup_ms=%.2f d2h_ms=%.2f "
             "mode=%s P=%u slabs=%u tiles=%u tile0_bypass_pct=%.2f valid_q0=%llu "
             "bypass_q0=%llu raw_hits=%llu ext_hits=%llu long_seeds=%llu frags=%llu "
             "seeding=%s coords=%s two_hit_ms=%.2f two_hit_w=%u two_hit_drop=%llu scratch_pool=%s\n",
@@ -1519,7 +1900,7 @@ static int run_query_and_extend_impl(
             prof.slab_rebuild_ms, prof.l2_pre_bypass_ms,
             prof.l2_count_ms, prof.l2_scatter_ms, prof.l2_probe_ms,
             prof.mono_probe_ms, prof.sort_hits_ms,
-            prof.extend_short_ms, prof.extend_long_ms, prof.d2h_frags_ms,
+            prof.extend_short_ms, prof.extend_long_ms, prof.dedup_frags_ms, prof.d2h_frags_ms,
             query_mode_name(last_mode_for_prof, last_is_direct_for_prof),
             prof.l2_part_P, h->num_slabs, prof.num_tiles, bypass_pct,
             (unsigned long long)prof.tile0_valid_q,
@@ -1527,7 +1908,7 @@ static int run_query_and_extend_impl(
             (unsigned long long)out->leftmax_hits,
             (unsigned long long)out->extended_hits,
             (unsigned long long)prof.long_seeds,
-            (unsigned long long)all_frags.size(),
+            (unsigned long long)host_frags_len,
             prof.is_minimizer ? "minimizer" : "exact",
             use_wide_coords ? "64bit" : "32bit",
             prof.two_hit_ms, prof.two_hit_window,
@@ -1542,11 +1923,16 @@ static int run_query_and_extend_impl(
         free_gpu_seq_async(local_seqX, stream);
     }
 
-    if (!all_frags.empty()) {
-        out->frags = (GpuFrag *)malloc(all_frags.size() * sizeof(GpuFrag));
-        if (!out->frags) return -2;
-        memcpy(out->frags, all_frags.data(), all_frags.size() * sizeof(GpuFrag));
-        out->n_frags = all_frags.size();
+    if (host_frags_len > 0) {
+        out->frags = host_frags_buf;
+        out->n_frags = (uint64_t)host_frags_len;
+        host_frags_buf = nullptr;
+        host_frags_len = 0;
+        host_frags_cap = 0;
+    } else if (host_frags_buf) {
+        free(host_frags_buf);
+        host_frags_buf = nullptr;
+        host_frags_cap = 0;
     }
     return 0;
 }

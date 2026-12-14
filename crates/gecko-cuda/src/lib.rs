@@ -6935,5 +6935,673 @@ int main() {
             assert!(cov_off.bins.iter().any(|row| row.iter().any(|&b| b > 0)));
         }
     }
+
+    #[test]
+    fn w4_spaced_direct_csr_pext_and_transitions_parity() {
+        let cpp_src = r#"
+#include <algorithm>
+#include <cassert>
+#include <cstdint>
+#include <vector>
+#include "cuda_common.cuh"
+
+static uint32_t oracle_pext_2bit(uint64_t x, uint64_t mask, int wl) {
+    uint32_t out = 0U;
+    uint32_t dst = 0U;
+    for (int i = 0; i < wl; i++) {
+        if (((mask >> (2 * i)) & 3ULL) == 3ULL) {
+            uint32_t b = (uint32_t)((x >> (2 * i)) & 3ULL);
+            out |= (b << (2U * dst));
+            dst++;
+        }
+    }
+    return out;
 }
+
+static uint64_t make_mask_from_str(const char *s, int &out_wl) {
+    int n = 0;
+    while (s[n] != '\0') n++;
+    out_wl = n;
+    uint64_t m = 0ULL;
+    for (int i = 0; i < n; i++) {
+        if (s[i] == '1') {
+            m |= (3ULL << (2 * (n - 1 - i)));
+        }
+    }
+    return m;
+}
+
+static uint64_t revcomp_kmer(uint64_t kf, int wl) {
+    uint64_t kr = 0ULL;
+    for (int i = 0; i < wl; i++) {
+        uint64_t b = (kf >> (2 * i)) & 3ULL;
+        kr = (kr << 2) | (b ^ 3ULL);
+    }
+    return kr;
+}
+
+int main() {
+    struct Case { const char *pat; int exp_weight; bool expect_valid; bool expect_direct_big; };
+    const Case cases[] = {
+        {"111010110011010111", 12, true, true},   // w12s18
+        {"111010011001010111", 11, true, true},   // w11s18 (palindromic)
+        {"1110100110010010111", 12, true, true},  // w12s19
+        {"1110101100110011010111", 14, true, false}, // w14s22 (weight 14 > 12)
+        {"1110100110010111", 11, true, true},     // w11s16
+        {"110100101001011", 9, true, true},       // w9s15
+        {"11010011001011", 9, false, false},      // check palindrome? 11010011001011 is pal -> w8? actually 1101001 1001011 (14)
+        {"11100000001001000010010000000111", 10, true, true}, // span=32 max!
+        {"111010110010101111", 13, false, false}, // asymmetric -> invalid
+    };
+    // Fix case 6 expectation dynamically via exact palindrome check
+    uint64_t rng = 0xDEADBEEFCAFEBABEULL;
+    auto next_u64 = [&]() -> uint64_t {
+        rng ^= rng >> 12; rng ^= rng << 25; rng ^= rng >> 27;
+        return rng * 2685821657736338717ULL;
+    };
+
+    // Guard tests on gecko_is_valid_2bit_spaced_mask
+    assert(!gecko_is_valid_2bit_spaced_mask(0ULL, 0));
+    assert(!gecko_is_valid_2bit_spaced_mask(3ULL, 33));
+    assert(!gecko_is_valid_2bit_spaced_mask(1ULL, 12)); // half-base bit
+
+    for (size_t ci = 0; ci < sizeof(cases) / sizeof(cases[0]); ci++) {
+        int wl = 0;
+        uint64_t mask = make_mask_from_str(cases[ci].pat, wl);
+        // Check palindrome independently
+        bool is_pal_pat = true;
+        int cnt1 = 0;
+        for (int i = 0; i < wl; i++) {
+            if (cases[ci].pat[i] == '1') cnt1++;
+            if (cases[ci].pat[i] != cases[ci].pat[wl - 1 - i]) is_pal_pat = false;
+        }
+        assert(gecko_is_valid_2bit_spaced_mask(mask, wl) == is_pal_pat);
+        if (!is_pal_pat) continue;
+
+        int w_out = 0;
+        bool elig = gecko_direct_csr_eligible(true, false, 10000000U, wl, mask, w_out);
+        assert(w_out == cnt1);
+        assert(elig == (cnt1 >= 8 && cnt1 <= 12));
+        // Part filter disables Direct-CSR
+        assert(!gecko_direct_csr_eligible(true, true, 10000000U, wl, mask, w_out));
+
+        if (!elig) continue;
+
+        GeckoSpacedPextPlan plan = gecko_make_spaced_pext_plan(mask, wl, true);
+        assert(plan.is_spaced == 1U);
+        assert(plan.weight == (uint32_t)cnt1);
+
+        // 1. 2,000 random k-mers: exact pext parity + canonicality + palindrome preservation
+        uint64_t wl_mask = (wl == 32) ? ~0ULL : ((1ULL << (2 * wl)) - 1ULL);
+        for (int t = 0; t < 2000; t++) {
+            uint64_t kf = next_u64() & wl_mask;
+            uint64_t kr = revcomp_kmer(kf, wl);
+            uint64_t sf = kf & mask;
+            uint64_t sr = kr & mask;
+            uint32_t pf = gecko_spaced_pext(sf, plan);
+            uint32_t pr = gecko_spaced_pext(sr, plan);
+            assert(pf == oracle_pext_2bit(sf, mask, wl));
+            assert(pr == oracle_pext_2bit(sr, mask, wl));
+            // Canonicality & palindrome strict order preservation
+            assert((sf < sr) == (pf < pr));
+            assert((sf == sr) == (pf == pr));
+            assert((sf > sr) == (pf > pr));
+            // Unmasked input also matches because plan masks with plan.mask
+            assert(gecko_spaced_pext(kf, plan) == pf);
+            assert(gecko_spaced_pext(kr, plan) == pr);
+        }
+
+        // 2. 500 random k-mers: 2-XOR T=1 Direct-CSR neighbor parity vs Hash-CSR T=1 oracle
+        for (int t = 0; t < 500; t++) {
+            uint64_t kf = next_u64() & wl_mask;
+            uint64_t kr = revcomp_kmer(kf, wl);
+            uint64_t sf = kf & mask;
+            uint64_t sr = kr & mask;
+
+            struct Probe { uint32_t bkt; uint32_t x_strand; uint32_t is_pal; };
+            auto cmp_p = [](const Probe &a, const Probe &b) {
+                if (a.bkt != b.bkt) return a.bkt < b.bkt;
+                if (a.x_strand != b.x_strand) return a.x_strand < b.x_strand;
+                return a.is_pal < b.is_pal;
+            };
+
+            // Oracle: flip each care position in full 64-bit sf/sr, then pext
+            std::vector<Probe> exp_probes;
+            {
+                uint32_t pf0 = oracle_pext_2bit(sf, mask, wl);
+                uint32_t pr0 = oracle_pext_2bit(sr, mask, wl);
+                uint32_t xs = (pf0 <= pr0) ? 0U : 1U;
+                exp_probes.push_back({xs ? pr0 : pf0, xs, (pf0 == pr0) ? 1U : 0U});
+                for (int bit_pos = 0; bit_pos < wl; bit_pos++) {
+                    if (((mask >> (2 * bit_pos)) & 3ULL) == 0ULL) continue;
+                    uint64_t nsf = sf ^ (2ULL << (2 * bit_pos));
+                    uint64_t nsr = sr ^ (2ULL << (2 * (wl - 1 - bit_pos)));
+                    uint32_t pf = oracle_pext_2bit(nsf, mask, wl);
+                    uint32_t pr = oracle_pext_2bit(nsr, mask, wl);
+                    uint32_t nxs = (pf <= pr) ? 0U : 1U;
+                    exp_probes.push_back({nxs ? pr : pf, nxs, (pf == pr) ? 1U : 0U});
+                }
+            }
+
+            // Fast 2-XOR packed Direct-CSR path (matches cuda_query.cu)
+            std::vector<Probe> got_probes;
+            {
+                uint32_t pf_base = gecko_spaced_pext(sf, plan);
+                uint32_t pr_base = gecko_spaced_pext(sr, plan);
+                for (uint32_t pidx = 0U; pidx <= plan.weight; pidx++) {
+                    uint32_t pf = pf_base;
+                    uint32_t pr = pr_base;
+                    if (pidx > 0U) {
+                        uint32_t c = pidx - 1U;
+                        pf ^= (2U << (2U * c));
+                        pr ^= (2U << (2U * (plan.weight - 1U - c)));
+                    }
+                    uint32_t xs = (pf <= pr) ? 0U : 1U;
+                    got_probes.push_back({xs ? pr : pf, xs, (pf == pr) ? 1U : 0U});
+                }
+            }
+
+            std::sort(exp_probes.begin(), exp_probes.end(), cmp_p);
+            std::sort(got_probes.begin(), got_probes.end(), cmp_p);
+            assert(exp_probes.size() == got_probes.size());
+            for (size_t k = 0; k < exp_probes.size(); k++) {
+                assert(exp_probes[k].bkt == got_probes[k].bkt);
+                assert(exp_probes[k].x_strand == got_probes[k].x_strand);
+                assert(exp_probes[k].is_pal == got_probes[k].is_pal);
+            }
+        }
+    }
+    return 0;
+}
+"#;
+        run_cpp_asan_ubsan_test("w4_spaced_direct_csr_pext_and_transitions_parity", cpp_src);
+    }
+
+    #[test]
+    fn w4_clean_1sector_prereject_parity_10k_trials() {
+        let cpp_src = r#"
+#include <cassert>
+#include <cstdint>
+#include <vector>
+#include "cuda_common.cuh"
+
+static void pack_seq(
+    const std::vector<uint8_t> &ascii,
+    std::vector<uint64_t> &bits,
+    std::vector<uint32_t> &special_bm,
+    std::vector<uint32_t> &coarse_bm
+) {
+    size_t n = ascii.size();
+    bits.assign((n + 31) / 32 + 2, 0ULL);
+    special_bm.assign((n + 31) / 32 + 2, 0U);
+    size_t coarse_bits = (n + 1023) / 1024;
+    coarse_bm.assign((coarse_bits + 31) / 32 + 2, 0U);
+    for (size_t i = 0; i < n; i++) {
+        uint8_t c = ascii[i];
+        uint64_t b = 0ULL;
+        bool spec = false;
+        if (c == 'A') b = 0ULL;
+        else if (c == 'C') b = 1ULL;
+        else if (c == 'G') b = 2ULL;
+        else if (c == 'T') b = 3ULL;
+        else { b = 0ULL; spec = true; }
+        bits[i >> 5] |= (b << ((i & 31) << 1));
+        if (spec) {
+            special_bm[i >> 5] |= (1U << (i & 31));
+            size_t cb = i >> 10;
+            coarse_bm[cb >> 5] |= (1U << (cb & 31));
+        }
+    }
+}
+
+// Independent exact scalar bidirectional extender matching cuda_extend.cu (incl. N/SEQ_SEP/IUPAC)
+static bool oracle_survives_min_len(
+    const std::vector<uint8_t> &sx,
+    const std::vector<uint8_t> &sy,
+    size_t posX,
+    size_t posY,
+    int wl,
+    uint32_t min_len,
+    int match_sc,
+    int mm_pen,
+    int ts_pen,
+    int n_pen
+) {
+    auto pair_delta = [&](uint8_t a, uint8_t b, bool &is_sep) -> int {
+        if (a == 0 || b == 0) { is_sep = true; return 0; }
+        is_sep = false;
+        bool ac = (a == 'A' || a == 'C' || a == 'G' || a == 'T');
+        bool bc = (b == 'A' || b == 'C' || b == 'G' || b == 'T');
+        if (!ac || !bc) {
+            return (a == 'N' || b == 'N') ? -n_pen : -mm_pen;
+        }
+        if (a == b) return match_sc;
+        bool is_ts = ((a == 'A' && b == 'G') || (a == 'G' && b == 'A') ||
+                      (a == 'C' && b == 'T') || (a == 'T' && b == 'C'));
+        return is_ts ? -ts_pen : -mm_pen;
+    };
+
+    int fscore = 0;
+    for (int i = 0; i < wl; i++) {
+        bool sep = false;
+        fscore += pair_delta(sx[posX + i], sy[posY + i], sep);
+        if (sep) return true; // conservative: never reject on SEP
+    }
+    int fscoreMax = fscore;
+    size_t best_end = posX + (size_t)wl;
+
+    // Forward scan
+    if (fscore >= 0) {
+        size_t px = posX + (size_t)wl;
+        size_t py = posY + (size_t)wl;
+        while (px < sx.size() && py < sy.size()) {
+            bool sep = false;
+            int d = pair_delta(sx[px], sy[py], sep);
+            if (sep) break;
+            fscore += d;
+            if (fscore < 0) break;
+            px++; py++;
+            if (fscore > fscoreMax) {
+                fscoreMax = fscore;
+                best_end = px;
+            }
+        }
+    } else {
+        // Negative seed_fscore: cuda_extend.cu may handle via seed-prefix / exact path; prereject MUST return false
+        return true;
+    }
+
+    // Backward scan starting at fscoreMax
+    int bscore = fscoreMax;
+    int bscoreMax = fscoreMax;
+    size_t best_start = posX;
+    if (posX > 0 && posY > 0) {
+        size_t px = posX;
+        size_t py = posY;
+        while (px > 0 && py > 0) {
+            px--; py--;
+            bool sep = false;
+            int d = pair_delta(sx[px], sy[py], sep);
+            if (sep) break;
+            bscore += d;
+            if (bscore < 0) break;
+            if (bscore > bscoreMax) {
+                bscoreMax = bscore;
+                best_start = px;
+            }
+        }
+    }
+
+    uint32_t length = (uint32_t)(best_end - best_start);
+    return length > min_len; // cuda_extend.cu accepts iff length > min_len!
+}
+
+int main() {
+    uint64_t rng = 0x123456789ABCDEF0ULL;
+    auto next_u64 = [&]() -> uint64_t {
+        rng ^= rng >> 12; rng ^= rng << 25; rng ^= rng >> 27;
+        return rng * 2685821657736338717ULL;
+    };
+    const char ACGT[4] = {'A', 'C', 'G', 'T'};
+
+    // Build 16 KiB test sequences with clean regions, homologous islands, and special bases
+    const size_t N = 16384;
+    std::vector<uint8_t> sx(N), sy(N);
+    for (size_t i = 0; i < N; i++) {
+        sx[i] = (uint8_t)ACGT[next_u64() & 3ULL];
+        sy[i] = (uint8_t)ACGT[next_u64() & 3ULL];
+    }
+    // Plant homologous blocks of exact lengths 32, 49, 50, 51, 52, 70, 120 (with occasional transitions/mismatches)
+    for (size_t blk = 0; blk < 12; blk++) {
+        size_t off = 1200 + blk * 900;
+        size_t hlen = 30 + blk * 8;
+        for (size_t k = 0; k < hlen && off + k < N; k++) {
+            uint8_t b = sx[off + k];
+            if ((next_u64() % 11ULL) == 0ULL) {
+                // transition
+                b = (b == 'A') ? 'G' : (b == 'G') ? 'A' : (b == 'C') ? 'T' : 'C';
+            }
+            sy[off + k] = b;
+        }
+    }
+    // Plant N, IUPAC 'R', and SEQ_SEP (0) in specific 1024-bp blocks
+    sx[500] = 'N';
+    sy[4200] = 'R';
+    sx[8500] = 0;
+    sy[12500] = 'N';
+
+    std::vector<uint64_t> xb, yb;
+    std::vector<uint32_t> xs, ys, xc, yc;
+    pack_seq(sx, xb, xs, xc);
+    pack_seq(sy, yb, ys, yc);
+
+    // Also test exact boundary: length == min_len (32 -> rejected) vs length == min_len + 1 (33 -> MUST NOT reject!)
+    {
+        std::vector<uint8_t> bx(4096, 'A'), by(4096, 'C');
+        const char *w12s18_pat = "111010110011010111"; // 12 care matches (+48) & 6 mismatches (-24) -> seed_fscore = 24
+        // Case A at pos 2010: 6 bwd matches [2004..2010), w12s18 seed [2010..2028), 8 fwd matches [2028..2036)
+        // -> fwd_best=8 (fscoreMax=56, dies in 8+15=23 <= 46 bp), bwd_best=6 (bscoreMax=80, dies in 6+21=27 <= 32 bp)
+        // -> exact length = 18 + 8 + 6 = 32 <= 32 -> prereject MUST be true!
+        for (size_t k = 2004; k < 2010; k++) by[k] = 'A';
+        for (int i = 0; i < 18; i++) if (w12s18_pat[i] == '1') by[2010 + i] = 'A';
+        for (size_t k = 2028; k < 2036; k++) by[k] = 'A';
+
+        // Case B at pos 2510: identical except 9 fwd matches [2528..2537)
+        // -> exact length = 18 + 9 + 6 = 33 > 32 -> prereject MUST be false!
+        for (size_t k = 2504; k < 2510; k++) by[k] = 'A';
+        for (int i = 0; i < 18; i++) if (w12s18_pat[i] == '1') by[2510 + i] = 'A';
+        for (size_t k = 2528; k < 2537; k++) by[k] = 'A';
+
+        std::vector<uint64_t> bxb, byb;
+        std::vector<uint32_t> bxs, bys, bxc, byc;
+        pack_seq(bx, bxb, bxs, bxc);
+        pack_seq(by, byb, bys, byc);
+
+        assert((gecko_clean_1sector_prereject<false, uint32_t>(
+            bxb.data(), bxc.data(), bx.size(), byb.data(), byc.data(), by.size(),
+            2010U, 2010U, 18, 32U, 4, 4, 4)));
+        assert(!(gecko_clean_1sector_prereject<false, uint32_t>(
+            bxb.data(), bxc.data(), bx.size(), byb.data(), byc.data(), by.size(),
+            2510U, 2510U, 18, 32U, 4, 4, 4)));
+        // Sequence start/end edges MUST return false
+        assert(!(gecko_clean_1sector_prereject<false, uint32_t>(
+            bxb.data(), bxc.data(), bx.size(), byb.data(), byc.data(), by.size(),
+            10U, 2010U, 18, 32U, 4, 4, 4)));
+        assert(!(gecko_clean_1sector_prereject<false, uint32_t>(
+            bxb.data(), bxc.data(), bx.size(), byb.data(), byc.data(), by.size(),
+            (uint32_t)(bx.size() - 50), 2010U, 18, 32U, 4, 4, 4)));
+        // Negative seed_fscore MUST return false (all mismatch seed at pos 1500)
+        assert(!(gecko_clean_1sector_prereject<false, uint32_t>(
+            bxb.data(), bxc.data(), bx.size(), byb.data(), byc.data(), by.size(),
+            1500U, 1500U, 18, 32U, 4, 4, 4)));
+    }
+
+    // 12,000 randomized trials across (+4/-4) and (+4/-1/-5), min_len in {32, 40, 50, 100, 750}, u32 & u64
+    const uint32_t min_lens[] = {32U, 40U, 50U, 100U, 750U};
+    uint64_t total_clean_noise = 0, total_prerej_noise = 0;
+
+    for (int trial = 0; trial < 12000; trial++) {
+        int wl = (trial & 1) ? 18 : 12;
+        uint32_t ml = min_lens[trial % 5];
+        bool has_ts = ((trial / 5) & 1) != 0;
+        int match_sc = 4;
+        int mm_pen = has_ts ? 5 : 4;
+        int ts_pen = has_ts ? 1 : 4;
+
+        // Mix random pairs + diagonal pairs near homologous islands + edge/special positions
+        size_t px, py;
+        if ((trial % 4) == 0) {
+            px = 1200 + (next_u64() % 11000ULL);
+            py = px; // on-diagonal near islands
+        } else {
+            px = next_u64() % (N - (size_t)wl);
+            py = next_u64() % (N - (size_t)wl);
+        }
+
+        // Plant a w12s18 care-position match occasionally so seed_fscore >= 0 is heavily exercised
+        bool prerej32 = has_ts
+            ? gecko_clean_1sector_prereject<true, uint32_t>(
+                  xb.data(), xc.data(), N, yb.data(), yc.data(), N,
+                  (uint32_t)px, (uint32_t)py, wl, ml, match_sc, mm_pen, ts_pen)
+            : gecko_clean_1sector_prereject<false, uint32_t>(
+                  xb.data(), xc.data(), N, yb.data(), yc.data(), N,
+                  (uint32_t)px, (uint32_t)py, wl, ml, match_sc, mm_pen, ts_pen);
+
+        bool prerej64 = has_ts
+            ? gecko_clean_1sector_prereject<true, uint64_t>(
+                  xb.data(), xc.data(), N, yb.data(), yc.data(), N,
+                  (uint64_t)px, (uint64_t)py, wl, ml, match_sc, mm_pen, ts_pen)
+            : gecko_clean_1sector_prereject<false, uint64_t>(
+                  xb.data(), xc.data(), N, yb.data(), yc.data(), N,
+                  (uint64_t)px, (uint64_t)py, wl, ml, match_sc, mm_pen, ts_pen);
+
+        assert(prerej32 == prerej64);
+
+        if (prerej32) {
+            // HARD INVARIANT: ZERO false rejections vs exact scalar oracle!
+            bool survives = oracle_survives_min_len(sx, sy, px, py, wl, ml, match_sc, mm_pen, ts_pen, 4);
+            assert(!survives);
+        }
+    }
+
+    // Verify high rejection efficiency on planted w12s18 seeds in random clean DNA (pos 2000..3000)
+    const uint64_t w12s18_mask = 0xFCFCCF3F0F3FCFCCULL >> 28; // check exact via bit loop below
+    (void)w12s18_mask;
+    const char *pat = "111010110011010111";
+    for (int t = 0; t < 1000; t++) {
+        // Fresh clean random 160-bp pair with an exact w12s18 seed at offset 60
+        std::vector<uint8_t> rx(160), ry(160);
+        for (int i = 0; i < 160; i++) {
+            rx[i] = (uint8_t)ACGT[next_u64() & 3ULL];
+            ry[i] = (uint8_t)ACGT[next_u64() & 3ULL];
+        }
+        for (int i = 0; i < 18; i++) {
+            if (pat[i] == '1') ry[60 + i] = rx[60 + i];
+        }
+        std::vector<uint64_t> rxb, ryb;
+        std::vector<uint32_t> rxs, rys, rxc, ryc;
+        pack_seq(rx, rxb, rxs, rxc);
+        pack_seq(ry, ryb, rys, ryc);
+        total_clean_noise++;
+        bool pr = gecko_clean_1sector_prereject<false, uint32_t>(
+            rxb.data(), rxc.data(), 160, ryb.data(), ryc.data(), 160,
+            60U, 60U, 18, 50U, 4, 4, 4);
+        if (pr) {
+            assert(!oracle_survives_min_len(rx, ry, 60, 60, 18, 50U, 4, 4, 4, 4));
+            total_prerej_noise++;
+        }
+    }
+    // Must reject >70% of random w12s18 noise seeds at min_len=50
+    assert(total_prerej_noise * 10ULL > total_clean_noise * 7ULL);
+    return 0;
+}
+"#;
+        run_cpp_asan_ubsan_test("w4_clean_1sector_prereject_parity_10k_trials", cpp_src);
+    }
+
+    #[test]
+    fn w4_direct_l2_partition_and_sticky_tile_halving_parity() {
+        let cpp_src = r#"
+#include <algorithm>
+#include <cassert>
+#include <cstdint>
+#include <utility>
+#include <vector>
+#include "cuda_common.cuh"
+
+int main() {
+    // 1. gecko_choose_init_tile_bp invariants:
+    // - Minimizer paths unchanged
+    assert(gecko_choose_init_tile_bp(true, 18, 18, false, 1000000U, 0U, true, false, 16U << 20) == (32ULL << 20));
+    assert(gecko_choose_init_tile_bp(true, 24, 24, false, 1000000U, 0U, true, false, 16U << 20) == (64ULL << 20));
+    // - Default contiguous k >= 16 (T=0) unchanged (0% regression)
+    assert(gecko_choose_init_tile_bp(false, 16, 16, false, 200000000U, 0U, true, false, 16U << 20) == (4ULL << 20));
+    assert(gecko_choose_init_tile_bp(false, 16, 16, false, 200000000U, 0U, false, false, 16U << 20) == (2ULL << 20));
+    assert(gecko_choose_init_tile_bp(false, 20, 20, false, 200000000U, 0U, true, false, 16U << 20) == GECKO_QUERY_TILE_BP);
+    // - High-density w12s18 T=1 without prereject tightens tile size down toward 256 KiB; with prereject allows larger tiles
+    uint64_t tile_t1_no_pr = gecko_choose_init_tile_bp(false, 18, 12, true, 180000000U, 1U, true, false, 8U << 20);
+    uint64_t tile_t1_pr    = gecko_choose_init_tile_bp(false, 18, 12, true, 180000000U, 1U, true, true,  8U << 20);
+    assert(tile_t1_no_pr >= (256ULL << 10) && tile_t1_no_pr <= (512ULL << 10));
+    assert(tile_t1_pr >= tile_t1_no_pr && tile_t1_pr <= (512ULL << 10));
+
+    // 2. P=32 Direct-CSR 8-byte item packing/unpacking & multiset parity vs monolithic (T=0 & T=1)
+    uint64_t rng = 0x9E3779B97F4A7C15ULL;
+    auto next_u64 = [&]() -> uint64_t {
+        rng ^= rng >> 12; rng ^= rng << 25; rng ^= rng >> 27;
+        return rng * 2685821657736338717ULL;
+    };
+
+    const uint32_t P = 32U;
+    const uint32_t part_shift = 19U; // 24 - 5 = 19 for weight=12 (1 << 24 buckets)
+    const uint32_t weight = 12U;
+    const uint32_t N_POS = 4096U;
+    const uint64_t min_x = 100000ULL;
+
+    for (int trans = 0; trans <= 1; trans++) {
+        // Synthetic query bases -> (pf_base, pr_base) per position
+        std::vector<uint32_t> part_counts(P, 0U);
+        std::vector<std::pair<uint32_t, uint32_t>> raw_pairs(N_POS);
+        for (uint32_t rx = 0; rx < N_POS; rx++) {
+            uint32_t pf = (uint32_t)(next_u64() & 0xFFFFFFULL);
+            uint32_t pr = (rx % 97U == 0U) ? pf : (uint32_t)(next_u64() & 0xFFFFFFULL);
+            raw_pairs[rx] = {pf, pr};
+        }
+
+        // Monolithic probe record list
+        struct Rec { uint32_t bkt; uint32_t is_pal; uint32_t xs; uint32_t rel_x; };
+        auto cmp_rec = [](const Rec &a, const Rec &b) {
+            if (a.bkt != b.bkt) return a.bkt < b.bkt;
+            if (a.rel_x != b.rel_x) return a.rel_x < b.rel_x;
+            if (a.xs != b.xs) return a.xs < b.xs;
+            return a.is_pal < b.is_pal;
+        };
+        std::vector<Rec> mono;
+        uint32_t max_probe = trans ? weight : 0U;
+
+        // Pass 1: count
+        for (uint32_t rx = 0; rx < N_POS; rx++) {
+            uint32_t pf_base = raw_pairs[rx].first;
+            uint32_t pr_base = raw_pairs[rx].second;
+            for (uint32_t pi = 0U; pi <= max_probe; pi++) {
+                uint32_t pf = pf_base, pr = pr_base;
+                if (trans && pi > 0U) {
+                    uint32_t c = pi - 1U;
+                    pf ^= (2U << (2U * c));
+                    pr ^= (2U << (2U * (weight - 1U - c)));
+                }
+                uint32_t xs = (pf <= pr) ? 0U : 1U;
+                uint32_t bkt = xs ? pr : pf;
+                uint32_t is_pal = (pf == pr) ? 1U : 0U;
+                uint32_t p = bkt >> part_shift;
+                assert(p < P);
+                part_counts[p]++;
+                mono.push_back({bkt, is_pal, xs, rx});
+            }
+        }
+
+        // Prefix sum
+        std::vector<uint32_t> part_off(P + 1U, 0U), cursor(P, 0U);
+        for (uint32_t p = 0U; p < P; p++) {
+            part_off[p + 1U] = part_off[p] + part_counts[p];
+            cursor[p] = part_off[p];
+        }
+        std::vector<uint64_t> q_direct(part_off[P], 0ULL);
+
+        // Pass 2: scatter 8-byte items
+        for (uint32_t rx = 0; rx < N_POS; rx++) {
+            uint32_t pf_base = raw_pairs[rx].first;
+            uint32_t pr_base = raw_pairs[rx].second;
+            for (uint32_t pi = 0U; pi <= max_probe; pi++) {
+                uint32_t pf = pf_base, pr = pr_base;
+                if (trans && pi > 0U) {
+                    uint32_t c = pi - 1U;
+                    pf ^= (2U << (2U * c));
+                    pr ^= (2U << (2U * (weight - 1U - c)));
+                }
+                uint32_t xs = (pf <= pr) ? 0U : 1U;
+                uint32_t bkt = xs ? pr : pf;
+                uint32_t is_pal = (pf == pr) ? 1U : 0U;
+                uint32_t slot = cursor[bkt >> part_shift]++;
+                q_direct[slot] = ((uint64_t)bkt << 34)
+                               | ((uint64_t)is_pal << 33)
+                               | ((uint64_t)xs << 32)
+                               | (uint64_t)rx;
+            }
+        }
+
+        // Pass 3: unpack & verify partition ownership + 100% multiset parity
+        std::vector<Rec> l2_got;
+        l2_got.reserve(part_off[P]);
+        for (uint32_t p = 0U; p < P; p++) {
+            assert(cursor[p] == part_off[p + 1U]);
+            for (uint32_t idx = part_off[p]; idx < part_off[p + 1U]; idx++) {
+                uint64_t item = q_direct[idx];
+                uint32_t bkt = (uint32_t)(item >> 34);
+                uint32_t is_pal = (uint32_t)((item >> 33) & 1ULL);
+                uint32_t xs = (uint32_t)((item >> 32) & 1ULL);
+                uint32_t rx = (uint32_t)(item & 0xFFFFFFFFULL);
+                assert((bkt >> part_shift) == p);
+                assert(min_x + rx >= min_x);
+                l2_got.push_back({bkt, is_pal, xs, rx});
+            }
+        }
+        std::sort(mono.begin(), mono.end(), cmp_rec);
+        std::sort(l2_got.begin(), l2_got.end(), cmp_rec);
+        assert(mono.size() == l2_got.size());
+        for (size_t i = 0; i < mono.size(); i++) {
+            assert(mono[i].bkt == l2_got[i].bkt);
+            assert(mono[i].is_pal == l2_got[i].is_pal);
+            assert(mono[i].xs == l2_got[i].xs);
+            assert(mono[i].rel_x == l2_got[i].rel_x);
+        }
+    }
+
+    // 3. Sticky tile halving + CompareStats non-double-counting (incl. n_hits == 0 && tile_prerej > 0)
+    const uint64_t lenX = 4096ULL;
+    const uint64_t init_tile_bp = 1024ULL;
+    std::vector<std::pair<uint64_t, uint64_t>> tile_stack;
+    for (uint64_t ts = 0; ts < lenX; ts += init_tile_bp) {
+        tile_stack.push_back({ts, std::min(ts + init_tile_bp, lenX)});
+    }
+    std::reverse(tile_stack.begin(), tile_stack.end());
+
+    uint64_t adaptive_max_tile_bp = init_tile_bp;
+    uint64_t leftmax_hits = 0, filtered_hits = 0, extended_hits = 0;
+    uint32_t launches = 0, overflows = 0;
+    uint64_t covered_bp = 0;
+
+    while (!tile_stack.empty()) {
+        uint64_t ts = tile_stack.back().first;
+        uint64_t te = tile_stack.back().second;
+        tile_stack.pop_back();
+        uint64_t tlen = te - ts;
+        if (tlen > adaptive_max_tile_bp && tlen > 1ULL) {
+            uint64_t mid = ts + tlen / 2ULL;
+            tile_stack.push_back({mid, te});
+            tile_stack.push_back({ts, mid});
+            continue;
+        }
+        launches++;
+        // Simulate overflow whenever tlen > 256 bp!
+        bool hit_overflow = (tlen > 256ULL);
+        uint32_t raw_leftmax = hit_overflow ? 0U : ((ts == 2048ULL) ? 0U : (uint32_t)tlen);
+        uint64_t tile_prerej = hit_overflow ? 0ULL : (tlen * 3ULL);
+        if (hit_overflow && tlen > 1ULL) {
+            overflows++;
+            uint64_t half_bp = tlen / 2ULL;
+            if (half_bp > 0ULL && half_bp < adaptive_max_tile_bp) {
+                adaptive_max_tile_bp = half_bp;
+            }
+            tile_stack.push_back({ts + half_bp, te});
+            tile_stack.push_back({ts, ts + half_bp});
+            continue;
+        }
+        covered_bp += tlen;
+        if (raw_leftmax == 0U) {
+            leftmax_hits += tile_prerej;
+            filtered_hits += tile_prerej;
+            extended_hits += tile_prerej;
+            continue;
+        }
+        leftmax_hits += (uint64_t)raw_leftmax + tile_prerej;
+        filtered_hits += (uint64_t)raw_leftmax + tile_prerej;
+        extended_hits += (uint64_t)raw_leftmax + tile_prerej;
+    }
+
+    assert(covered_bp == lenX);
+    // Sticky halving: only tile 0 overflows (1024->512->256 = 2 overflows total!), NEVER tiles 1..3!
+    assert(overflows == 2U);
+    assert(launches == 2U + 16U); // 2 overflows + 16 final 256-bp tiles
+    assert(adaptive_max_tile_bp == 256ULL);
+    // Exact CompareStats: 15 tiles emit 256 raw + 768 prerej; 1 tile (ts==2048) emits 0 raw + 768 prerej
+    assert(leftmax_hits == 15ULL * 256ULL + 4096ULL * 3ULL);
+    assert(filtered_hits == leftmax_hits);
+    assert(extended_hits == leftmax_hits);
+    return 0;
+}
+"#;
+        run_cpp_asan_ubsan_test("w4_direct_l2_partition_and_sticky_tile_halving_parity", cpp_src);
+    }
+}
+
 

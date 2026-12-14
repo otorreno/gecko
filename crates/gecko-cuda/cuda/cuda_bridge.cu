@@ -722,7 +722,7 @@ static int ensure_scratch(GeckoCudaScratch &sc, uint64_t lenX) {
     if (!sc.d_hit_count)  CUDA_CHECK(gecko_cuda_malloc_persistent(&sc.d_hit_count, sizeof(uint32_t)));
     if (!sc.d_long_count) CUDA_CHECK(gecko_cuda_malloc_persistent(&sc.d_long_count, sizeof(uint32_t)));
     if (!sc.d_frag_count) CUDA_CHECK(gecko_cuda_malloc_persistent(&sc.d_frag_count, sizeof(uint32_t)));
-    if (!sc.d_stats_buf)  CUDA_CHECK(gecko_cuda_malloc_persistent(&sc.d_stats_buf, 2 * sizeof(uint32_t)));
+    if (!sc.d_stats_buf)  CUDA_CHECK(gecko_cuda_malloc_persistent(&sc.d_stats_buf, 4 * sizeof(uint32_t))); /* [0..1]: bypass stats, [2..3]: u64 prerej_out */
     sc.hits_cap = want_hits;
     sc.frags_cap = want_frags;
     sc.allocated = true;
@@ -1523,25 +1523,19 @@ static int run_query_and_extend_impl(
                            || (viewY.len >= (1ULL << 31))
                            || use_wide_coords;
 
-    /* Choose an initial tile size tuned to seeding mode & k-mer density, and adaptively halve
-     * any tile that overflows hits_cap or frags_cap so zero hits and zero fragments are dropped. */
-    uint64_t init_tile_bp = GECKO_QUERY_TILE_BP;
-    if (h->is_minimizer) {
-        init_tile_bp = (h->wl >= 24) ? (64ULL << 20) : (32ULL << 20);
-    } else {
-        if (h->wl <= 14) {
-            init_tile_bp = 1ULL * 1024ULL * 1024ULL;
-        } else if (h->wl <= 19) {
-            init_tile_bp = 4ULL * 1024ULL * 1024ULL;
-        }
-        if (max_transitions > 0U) {
-            uint64_t ts_cap = (h->wl <= 14) ? (512ULL * 1024ULL) : (1ULL * 1024ULL * 1024ULL);
-            if (init_tile_bp > ts_cap) init_tile_bp = ts_cap;
-        }
-        if (!h->soft_mask && init_tile_bp > 1ULL * 1024ULL * 1024ULL) {
-            init_tile_bp >>= 1;
-        }
-    }
+    /* W4-F10: Density-aware initial tile sizing + sticky adaptive tile halving so zero hits
+     * and zero fragments are dropped while avoiding repeated tile-overflow retries. */
+    uint32_t eff_seed_weight = (h->idx.seed_weight > 0U)
+        ? h->idx.seed_weight
+        : (h->is_spaced ? (gecko_popcount64(h->seed_mask) / 2U) : (uint32_t)h->wl);
+    bool prereject_active = (h->num_slabs == 1U)
+                         && h->idx.is_direct_csr
+                         && (h->is_spaced || max_transitions > 0U)
+                         && (two_hit_window == 0U)
+                         && (min_len >= 32U);
+    uint64_t init_tile_bp = gecko_choose_init_tile_bp(
+        h->is_minimizer, h->wl, eff_seed_weight, h->is_spaced,
+        h->idx.n_kept, max_transitions, h->soft_mask, prereject_active, hits_cap);
 
     /* W3-F15b: Eliminate tile-boundary splits of gapped --two-hit pairs via minimal tile overlap */
     uint64_t th_overlap = 0ULL;
@@ -1581,11 +1575,19 @@ static int run_query_and_extend_impl(
             ? GECKO_QMODE_MONOLITHIC
             : GECKO_QMODE_L2_PART;
 
+        uint64_t adaptive_max_tile_bp = init_tile_bp;
         std::vector<std::pair<uint64_t, uint64_t>> tile_stack = base_tiles;
         while (!tile_stack.empty()) {
             uint64_t tile_start = tile_stack.back().first;
             uint64_t tile_end = tile_stack.back().second;
             tile_stack.pop_back();
+            uint64_t tlen = tile_end - tile_start;
+            if (tlen > adaptive_max_tile_bp && tlen > 1ULL) {
+                uint64_t mid = tile_start + tlen / 2ULL;
+                tile_stack.push_back({mid, tile_end});
+                tile_stack.push_back({tile_start, mid});
+                continue;
+            }
             if (prof.enabled) prof.num_tiles++;
 
             HitKeyLayout key_layout = make_hit_key_layout(
@@ -1607,8 +1609,12 @@ static int run_query_and_extend_impl(
                 tile_sorted_hits, tile_long_seeds,
                 use_wide_coords, &prof, stream);
 
-            if (hit_overflow && (tile_end - tile_start) > 1ULL) {
-                uint64_t mid = tile_start + (tile_end - tile_start) / 2ULL;
+            if (hit_overflow && tlen > 1ULL) {
+                uint64_t half_bp = tlen / 2ULL;
+                if (half_bp > 0ULL && half_bp < adaptive_max_tile_bp) {
+                    adaptive_max_tile_bp = half_bp;
+                }
+                uint64_t mid = tile_start + half_bp;
                 tile_stack.push_back({mid, tile_end});
                 tile_stack.push_back({tile_start, mid});
                 continue;
@@ -1624,8 +1630,12 @@ static int run_query_and_extend_impl(
                 h->wl, /*seed_flags=*/2U, min_len, sim_th, match_score, mismatch_penalty, transition_penalty, n_penalty,
                 tile_long_seeds, d_long_count, hits_cap, scratch.d_cub_temp, scratch.cub_temp_cap,
                 d_out_frags, d_frag_count, frags_cap, frag_overflow, use_wide_coords, &prof, stream);
-            if (frag_overflow && (tile_end - tile_start) > 1ULL) {
-                uint64_t mid = tile_start + (tile_end - tile_start) / 2ULL;
+            if (frag_overflow && tlen > 1ULL) {
+                uint64_t half_bp = tlen / 2ULL;
+                if (half_bp > 0ULL && half_bp < adaptive_max_tile_bp) {
+                    adaptive_max_tile_bp = half_bp;
+                }
+                uint64_t mid = tile_start + half_bp;
                 tile_stack.push_back({mid, tile_end});
                 tile_stack.push_back({tile_start, mid});
                 continue;
@@ -1668,6 +1678,7 @@ static int run_query_and_extend_impl(
             }
         }
     } else {
+        uint64_t adaptive_max_tile_bp = init_tile_bp;
         for (uint32_t slab = 0; slab < h->num_slabs; slab++) {
             const GpuRefIndex *active_idx = &h->idx;
             if (h->num_slabs > 1U) {
@@ -1706,10 +1717,19 @@ static int run_query_and_extend_impl(
                 waited_seqx = true;
             }
 
-            /* F16 + W3-F13b: Regime-optimal adaptive query mode per slab */
-            int slab_query_mode = (max_transitions > 0U) ? GECKO_QMODE_MONOLITHIC : env_query_mode;
-            if (slab_query_mode == GECKO_QMODE_AUTO) {
-                if (active_idx->is_direct_csr || !active_idx->d_tags) {
+            /* F16 + W3-F13b + W4-F10: Regime-optimal adaptive query mode per slab.
+             * Large Packed Direct-CSR (weight 12: 64 MiB d_bucket_off) uses P=32 L2-partitioning
+             * for BOTH T=0 and T=1; small Direct-CSR (weight <= 10) naturally falls back to
+             * monolithic inside gpu_query_tile_left_maximal when choose_l2_part_plan returns P=1. */
+            int slab_query_mode = env_query_mode;
+            if (active_idx->is_direct_csr) {
+                if (slab_query_mode == GECKO_QMODE_AUTO) {
+                    slab_query_mode = GECKO_QMODE_L2_PART;
+                }
+            } else if (max_transitions > 0U) {
+                slab_query_mode = GECKO_QMODE_MONOLITHIC;
+            } else if (slab_query_mode == GECKO_QMODE_AUTO) {
+                if (!active_idx->d_tags) {
                     slab_query_mode = GECKO_QMODE_MONOLITHIC;
                 } else if (!active_idx->d_ref_non_unique_bm) {
                     slab_query_mode = GECKO_QMODE_L2_PART;
@@ -1722,6 +1742,16 @@ static int run_query_and_extend_impl(
                 uint64_t tile_start = tile_stack.back().first;
                 uint64_t tile_end = tile_stack.back().second;
                 tile_stack.pop_back();
+                uint64_t tlen = tile_end - tile_start;
+                if (tlen > adaptive_max_tile_bp && tlen > 1ULL) {
+                    uint64_t mid = tile_start + tlen / 2ULL;
+                    uint64_t right_ts = (two_hit_window > 0U && tlen > 4ULL * th_overlap)
+                        ? (mid - th_overlap)
+                        : mid;
+                    tile_stack.push_back({right_ts, tile_end});
+                    tile_stack.push_back({tile_start, mid});
+                    continue;
+                }
                 if (prof.enabled) prof.num_tiles++;
 
                 HitKeyLayout key_layout = make_hit_key_layout(
@@ -1729,6 +1759,7 @@ static int run_query_and_extend_impl(
 
                 uint32_t raw_leftmax = 0U;
                 uint32_t tile_th_drop = 0U;
+                uint64_t tile_prerej = 0ULL;
                 bool hit_overflow = false;
                 uint64_t tile_valid_q = 0ULL;
                 uint64_t tile_bypassed_q = 0ULL;
@@ -1744,9 +1775,10 @@ static int run_query_and_extend_impl(
                 uint32_t n_hits = gpu_query_tile_left_maximal(
                     viewX, viewY, viewY_rc, *active_idx,
                     h->wl, h->seed_mask, h->compare_reverse, two_hit_window, max_transitions,
+                    min_len, match_score, mismatch_penalty, transition_penalty,
                     tile_start, tile_end, key_layout,
                     l2_cache_budget, run_mode,
-                    want_stats ? d_stats_buf : nullptr,
+                    d_stats_buf,
                     d_hits, d_hits_sorted, d_out_frags, d_hit_count,
                     scratch.d_cub_temp, scratch.cub_temp_cap,
                     hits_cap, raw_leftmax, hit_overflow,
@@ -1754,7 +1786,7 @@ static int run_query_and_extend_impl(
                     use_wide_coords,
                     want_stats ? &tile_valid_q : nullptr,
                     want_stats ? &tile_bypassed_q : nullptr,
-                    &tile_th_drop, &prof, stream);
+                    &tile_th_drop, &tile_prerej, &prof, stream);
 
                 if (want_stats && !recorded_tile0_stats && tile_valid_q > 0ULL) {
                     prof.tile0_valid_q = tile_valid_q;
@@ -1771,9 +1803,12 @@ static int run_query_and_extend_impl(
                 }
                 last_mode_for_prof = (slab_query_mode == GECKO_QMODE_AUTO) ? run_mode : slab_query_mode;
 
-                if (hit_overflow && (tile_end - tile_start) > 1ULL) {
-                    uint64_t tlen = tile_end - tile_start;
-                    uint64_t mid = tile_start + tlen / 2ULL;
+                if (hit_overflow && tlen > 1ULL) {
+                    uint64_t half_bp = tlen / 2ULL;
+                    if (half_bp > 0ULL && half_bp < adaptive_max_tile_bp) {
+                        adaptive_max_tile_bp = half_bp;
+                    }
+                    uint64_t mid = tile_start + half_bp;
                     uint64_t right_ts = (two_hit_window > 0U && tlen > 4ULL * th_overlap)
                         ? (mid - th_overlap)
                         : mid;
@@ -1782,7 +1817,9 @@ static int run_query_and_extend_impl(
                     continue;
                 }
                 if (n_hits == 0U) {
-                    out->leftmax_hits += raw_leftmax;
+                    out->leftmax_hits += (uint64_t)raw_leftmax + tile_prerej;
+                    out->filtered_hits += tile_prerej;
+                    out->extended_hits += tile_prerej;
                     prof.two_hit_dropped += tile_th_drop;
                     continue;
                 }
@@ -1798,9 +1835,12 @@ static int run_query_and_extend_impl(
                     h->wl, seed_flags, min_len, sim_th, match_score, mismatch_penalty, transition_penalty, n_penalty,
                     tile_long_seeds, d_long_count, hits_cap, scratch.d_cub_temp, scratch.cub_temp_cap,
                     d_out_frags, d_frag_count, frags_cap, frag_overflow, use_wide_coords, &prof, stream);
-                if (frag_overflow && (tile_end - tile_start) > 1ULL) {
-                    uint64_t tlen = tile_end - tile_start;
-                    uint64_t mid = tile_start + tlen / 2ULL;
+                if (frag_overflow && tlen > 1ULL) {
+                    uint64_t half_bp = tlen / 2ULL;
+                    if (half_bp > 0ULL && half_bp < adaptive_max_tile_bp) {
+                        adaptive_max_tile_bp = half_bp;
+                    }
+                    uint64_t mid = tile_start + half_bp;
                     uint64_t right_ts = (two_hit_window > 0U && tlen > 4ULL * th_overlap)
                         ? (mid - th_overlap)
                         : mid;
@@ -1809,9 +1849,9 @@ static int run_query_and_extend_impl(
                     continue;
                 }
 
-                out->leftmax_hits += raw_leftmax;
-                out->filtered_hits += n_hits;
-                out->extended_hits += n_hits;
+                out->leftmax_hits += (uint64_t)raw_leftmax + tile_prerej;
+                out->filtered_hits += (uint64_t)n_hits + tile_prerej;
+                out->extended_hits += (uint64_t)n_hits + tile_prerej;
                 prof.two_hit_dropped += tile_th_drop;
 
                 if (n_frags > 0U) {

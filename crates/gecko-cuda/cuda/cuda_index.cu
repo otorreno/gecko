@@ -282,6 +282,7 @@ static __global__ void extract_kmers_coalesced_kernel(
     GpuSeqView seq,
     int wl,
     uint64_t eff_mask,
+    GeckoSpacedPextPlan pext_plan,
     uint32_t part_start,
     uint32_t part_end,
     const uint64_t * __restrict__ chunk_offsets,
@@ -336,7 +337,7 @@ static __global__ void extract_kmers_coalesced_kernel(
                     uint32_t strand = (sf <= sr) ? 0U : 1U;
                     uint64_t canon = strand ? sr : sf;
                     if constexpr (IS_DIRECT) {
-                        lk[r] = (KeyT)canon;
+                        lk[r] = (KeyT)gecko_spaced_pext(canon, pext_plan);
                         lv[r] = (pos << 1) | (ValT)strand;
                         ok_mask |= (1U << r);
                     } else {
@@ -752,7 +753,7 @@ static uint32_t *gpu_build_global_dropped_bitmap_impl(
         CUDA_CHECK_VOID(gecko_cuda_malloc_async(&d_vals_a, (size_t)n_valid * sizeof(ValT), stream));
 
         extract_kmers_coalesced_kernel<uint64_t, ValT, false><<<num_chunks, 256, 0, stream>>>(
-            seqY, wl, eff_mask, part_start, part_end, d_chunk_offsets, d_keys_a, d_vals_a);
+            seqY, wl, eff_mask, GeckoSpacedPextPlan{}, part_start, part_end, d_chunk_offsets, d_keys_a, d_vals_a);
         CUDA_CHECK_VOID(cudaGetLastError());
 
         CUDA_CHECK_VOID(gecko_cuda_malloc_async(&d_keys_b, (size_t)n_valid * sizeof(uint64_t), stream));
@@ -910,16 +911,20 @@ static GpuRefIndex gpu_build_ref_index_impl(
         idx.shift_bits = 64 - bucket_bits;
         idx.tag_shift = idx.shift_bits - 32;
         idx.bucket_base = bucket_base;
+        idx.seed_weight = is_spaced ? (gecko_popcount64(eff_mask) / 2U) : (uint32_t)wl;
+        idx.pext_plan = gecko_make_spaced_pext_plan(eff_mask, wl, is_spaced);
         idx.is_direct_csr = false;
         return idx;
     }
 
     bool no_freq_drops = (freq_limit >= idx.n_valid);
 
-    /* F14: Direct-CSR for contiguous wl in 8..=12 (single-slab, non-empty). */
-    bool is_direct = !is_spaced && !part_filter && idx.n_valid > 0U
-                     && wl >= 8 && wl <= 12
-                     && (wl <= 10 || ((1ULL << (2 * wl)) <= 4ULL * (uint64_t)idx.n_valid));
+    /* F14 + W4-F9: Direct-CSR for contiguous wl in 8..=12 AND palindromic spaced weight in 8..=12 (incl. w12s18). */
+    int seed_weight = wl;
+    bool is_direct = gecko_direct_csr_eligible(is_spaced, part_filter, idx.n_valid, wl, eff_mask, seed_weight);
+    GeckoSpacedPextPlan pext_plan = gecko_make_spaced_pext_plan(eff_mask, wl, is_spaced);
+    idx.seed_weight = (uint32_t)seed_weight;
+    idx.pext_plan = pext_plan;
 
     if (is_direct) {
         size_t n_alloc = (size_t)idx.n_valid;
@@ -931,7 +936,7 @@ static GpuRefIndex gpu_build_ref_index_impl(
         {
             CudaEventScope ev(prof, prof ? &prof->extract_kmers_ms : nullptr, stream);
             extract_kmers_coalesced_kernel<uint32_t, ValT, true><<<num_chunks, 256, 0, stream>>>(
-                seqY, wl, eff_mask, 0U, 256U, d_chunk_offsets_ro, d_keys_a, d_vals_a);
+                seqY, wl, eff_mask, pext_plan, 0U, 256U, d_chunk_offsets_ro, d_keys_a, d_vals_a);
             CUDA_CHECK_VOID(cudaGetLastError());
         }
         if (d_chunk_offsets_owned) {
@@ -946,10 +951,10 @@ static GpuRefIndex gpu_build_ref_index_impl(
 
         if (idx.n_valid > 1U) {
             size_t sort_bytes = 0;
-            cub::DeviceRadixSort::SortPairs(nullptr, sort_bytes, db_keys, db_vals, (int)idx.n_valid, 0, 2 * wl, stream);
+            cub::DeviceRadixSort::SortPairs(nullptr, sort_bytes, db_keys, db_vals, (int)idx.n_valid, 0, 2 * seed_weight, stream);
             gpu_ensure_cub_temp(d_cub_temp, cub_temp_cap, sort_bytes);
             CudaEventScope ev(prof, prof ? &prof->sort_pairs_ms : nullptr, stream);
-            cub::DeviceRadixSort::SortPairs(d_cub_temp, sort_bytes, db_keys, db_vals, (int)idx.n_valid, 0, 2 * wl, stream);
+            cub::DeviceRadixSort::SortPairs(d_cub_temp, sort_bytes, db_keys, db_vals, (int)idx.n_valid, 0, 2 * seed_weight, stream);
         }
 
         uint32_t *d_sorted_keys = db_keys.Current();
@@ -957,7 +962,7 @@ static GpuRefIndex gpu_build_ref_index_impl(
         ValT *d_alt_vals = db_vals.Alternate();
         CUDA_CHECK_VOID(gecko_cuda_free_async(db_keys.Alternate(), stream));
 
-        uint32_t num_buckets = 1U << (2 * wl);
+        uint32_t num_buckets = 1U << (2 * seed_weight);
         uint32_t *d_bucket_off = nullptr;
         CUDA_CHECK_VOID(gecko_cuda_malloc_persistent(&d_bucket_off, (size_t)(num_buckets + 1U) * sizeof(uint32_t)));
         CUDA_CHECK_VOID(cudaMemsetAsync(d_bucket_off, 0, (size_t)(num_buckets + 1U) * sizeof(uint32_t), stream));
@@ -970,7 +975,7 @@ static GpuRefIndex gpu_build_ref_index_impl(
             CUDA_CHECK_VOID(cudaMemsetAsync(d_keep, 0, n_alloc * sizeof(uint8_t), stream));
             CUDA_CHECK_VOID(gecko_cuda_malloc_async(&d_num_out, sizeof(uint32_t), stream));
 
-            if (build_dropped_bm && lenY > 0ULL) {
+            if (!is_spaced && build_dropped_bm && lenY > 0ULL) {
                 size_t bm_words = (size_t)((lenY + 31ULL) / 32ULL) + 2;
                 CUDA_CHECK_VOID(gecko_cuda_malloc_persistent(&idx.d_dropped_bitmap, bm_words * sizeof(uint32_t)));
                 CUDA_CHECK_VOID(cudaMemsetAsync(idx.d_dropped_bitmap, 0, bm_words * sizeof(uint32_t), stream));
@@ -1056,7 +1061,7 @@ static GpuRefIndex gpu_build_ref_index_impl(
         idx.d_bucket_off = d_bucket_off;
         idx.d_ref_non_unique_bm = nullptr;
         idx.num_buckets = num_buckets;
-        idx.bucket_bits = 2 * wl;
+        idx.bucket_bits = 2 * seed_weight;
         idx.shift_bits = 0;
         idx.tag_shift = 0;
         idx.bucket_base = 0U;
@@ -1074,7 +1079,7 @@ static GpuRefIndex gpu_build_ref_index_impl(
     {
         CudaEventScope ev(prof, prof ? &prof->extract_kmers_ms : nullptr, stream);
         extract_kmers_coalesced_kernel<uint64_t, ValT, false><<<num_chunks, 256, 0, stream>>>(
-            seqY, wl, eff_mask, part_start, part_end, d_chunk_offsets_ro, d_keys_a, d_vals_a);
+            seqY, wl, eff_mask, GeckoSpacedPextPlan{}, part_start, part_end, d_chunk_offsets_ro, d_keys_a, d_vals_a);
         CUDA_CHECK_VOID(cudaGetLastError());
     }
     if (d_chunk_offsets_owned) {

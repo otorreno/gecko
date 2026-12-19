@@ -907,8 +907,9 @@ static inline L2PartPlan choose_l2_part_plan(const GpuRefIndex &idx, int l2_cach
     if (!idx.is_direct_csr && !idx.d_tags) {
         return plan;
     }
+    size_t val_bytes = (size_t)idx.n_kept * (idx.is_wide_vals ? sizeof(uint64_t) : sizeof(uint32_t));
     size_t probe_bytes = ((size_t)idx.num_buckets + 1ULL) * sizeof(uint32_t)
-                       + (idx.is_direct_csr ? 0ULL : ((size_t)idx.n_kept * sizeof(uint32_t)));
+                       + (idx.is_direct_csr ? val_bytes : ((size_t)idx.n_kept * sizeof(uint32_t)));
     size_t target_bytes = ((size_t)l2_cache_bytes * 3ULL) / 4ULL;
     if (probe_bytes <= target_bytes) return plan;
 
@@ -2150,6 +2151,100 @@ static __global__ void l2_probe_direct_partitioned_kernel(
 
     uint32_t prerej_local = 0U;
     uint32_t q_idx = s_q_start + threadIdx.x;
+
+    /* Fast path: Direct-CSR spaced / T=1 on both strands (!DO_PREREJECT && skip_lr && compare_reverse).
+     * Exact hit count per query is known from bucket_off alone (0 idx_vals reads!):
+     *   my_hits = (is_pal ? 2 : 1) * (en - st).
+     * Performs ONE global atomicAdd per CTA (eliminating global atomic contention at fl=20/100)
+     * and writes out_hits in 100% unit-stride warp-coalesced 256-byte transactions! */
+    if constexpr (!DO_PREREJECT) {
+        if (skip_lr && compare_reverse) {
+            uint32_t st = 0U, en = 0U;
+            bool is_pal = false;
+            uint32_t x_strand = 0U;
+            PosT posX = (PosT)0;
+            if (q_idx < s_q_end) {
+                uint64_t item = d_q_direct[q_idx];
+                uint32_t bkt = (uint32_t)(item >> 34);
+                st = __ldg(&bucket_off[bkt]);
+                en = __ldg(&bucket_off[bkt + 1U]);
+                is_pal = ((item >> 33) & 1ULL) != 0ULL;
+                x_strand = (uint32_t)((item >> 32) & 1ULL);
+                posX = (PosT)(key_layout.min_x + (item & 0xFFFFFFFFULL));
+            }
+            uint32_t my_hits = (st < en) ? ((is_pal ? 2U : 1U) * (en - st)) : 0U;
+            uint32_t w_sum = my_hits;
+            #pragma unroll
+            for (int off = 16; off > 0; off >>= 1) {
+                w_sum += __shfl_xor_sync(0xFFFFFFFFU, w_sum, off);
+            }
+            uint32_t lane = threadIdx.x & 31U;
+            uint32_t warp = threadIdx.x >> 5;
+            if (lane == 0U) {
+                s_prerej_warp[warp] = w_sum;
+            }
+            __syncthreads();
+            if (threadIdx.x == 0) {
+                uint32_t acc = 0U;
+                #pragma unroll
+                for (int w = 0; w < 8; w++) {
+                    uint32_t c = s_prerej_warp[w];
+                    s_prerej_warp[w] = acc; /* exclusive per-warp offset */
+                    acc += c;
+                }
+                if (acc > 0U && *(volatile const uint32_t *)hit_count <= max_hits) {
+                    s_base = atomicAdd(hit_count, acc);
+                } else {
+                    s_base = max_hits;
+                }
+            }
+            __syncthreads();
+            uint32_t base = s_base;
+            if (base >= max_hits) return;
+            uint32_t w_cur = base + s_prerej_warp[warp];
+            if (w_cur >= max_hits) return;
+
+            uint32_t j = st;
+            uint32_t pend_rev = 0U;
+            PosT pend_posY_orig = (PosT)0;
+            while (true) {
+                bool has = (pend_rev != 0U) || (j < en);
+                uint32_t mask = __ballot_sync(0xFFFFFFFFU, has);
+                if (mask == 0U) break;
+                if (has) {
+                    uint64_t key_out;
+                    if (pend_rev != 0U) {
+                        PosT posY_rc = (PosT)(seqY.len - (uint64_t)pend_posY_orig - (uint64_t)wl);
+                        key_out = pack_hit_key_tile<PosT>(key_layout, 1U, posX, posY_rc);
+                        pend_rev = 0U;
+                    } else {
+                        ValT ps = __ldg(&idx_vals[j++]);
+                        PosT posY_orig = (PosT)(ps >> 1);
+                        uint32_t y_strand = (uint32_t)ps & 1U;
+                        if (is_pal) {
+                            key_out = pack_hit_key_tile<PosT>(key_layout, 0U, posX, posY_orig);
+                            pend_posY_orig = posY_orig;
+                            pend_rev = 1U;
+                        } else if (x_strand == y_strand) {
+                            key_out = pack_hit_key_tile<PosT>(key_layout, 0U, posX, posY_orig);
+                        } else {
+                            PosT posY_rc = (PosT)(seqY.len - (uint64_t)posY_orig - (uint64_t)wl);
+                            key_out = pack_hit_key_tile<PosT>(key_layout, 1U, posX, posY_rc);
+                        }
+                    }
+                    uint32_t rank = __popc(mask & ((1U << lane) - 1U));
+                    uint32_t dst = w_cur + rank;
+                    if (dst < max_hits) {
+                        out_hits[dst] = key_out;
+                    }
+                }
+                w_cur += __popc(mask);
+                if (w_cur >= max_hits) break;
+            }
+            return;
+        }
+    }
+
     if (q_idx < s_q_end) {
         uint64_t item = d_q_direct[q_idx];
         uint32_t bkt = (uint32_t)(item >> 34);
@@ -2412,15 +2507,15 @@ static uint32_t gpu_query_tile_left_maximal_impl(
     uint64_t tile_len = tile_end - tile_start;
     bool ran_l2_part = false;
 
-    /* W4-F10: P=32 L2-Partitioned Probing for large Packed Direct-CSR (d_bucket_off > 3 MiB) & T=1 */
+    /* W4-F10 / W5: L2-Partitioned Probing for Packed Direct-CSR (d_bucket_off + d_vals) & T=1 */
     if (idx.is_direct_csr && (query_mode == GECKO_QMODE_L2_PART || query_mode == GECKO_QMODE_HYBRID)) {
         L2PartPlan plan = choose_l2_part_plan(idx, l2_cache_bytes);
+        uint32_t probes_per_bp = (max_transitions > 0U) ? (1U + idx.pext_plan.weight) : 1U;
+        size_t max_q = (size_t)num_pos * (size_t)probes_per_bp;
         if (plan.P >= 2U &&
             tile_len <= (1ULL << 24) &&
-            tile_len >= (uint64_t)plan.P * 4096ULL) {
+            max_q >= (size_t)plan.P * 512ULL) {
             auto align256 = [](size_t n) -> size_t { return (n + 255ULL) & ~255ULL; };
-            uint32_t probes_per_bp = (max_transitions > 0U) ? (1U + idx.pext_plan.weight) : 1U;
-            size_t max_q = (size_t)num_pos * (size_t)probes_per_bp;
             size_t off_items  = 0ULL;
             size_t off_counts = align256(off_items  + max_q * sizeof(uint64_t));
             size_t off_offs   = align256(off_counts + (size_t)plan.P * sizeof(uint32_t));

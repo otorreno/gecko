@@ -7833,7 +7833,242 @@ int main() {
 "#;
         run_cpp_asan_ubsan_test("w4_rejected_skip_warp_lossless_parity_vs_oracle", cpp_src);
     }
+
+    #[test]
+    fn w5_l2_direct_coalesced_probe_and_short_cap_parity() {
+        let cpp_src = r#"
+#include <algorithm>
+#include <cassert>
+#include <cstdint>
+#include <vector>
+#include "cuda_common.cuh"
+
+static uint32_t choose_direct_P(uint32_t num_buckets, uint64_t n_kept, bool is_wide_vals, int l2_bytes) {
+    size_t val_bytes = (size_t)n_kept * (is_wide_vals ? sizeof(uint64_t) : sizeof(uint32_t));
+    size_t probe_bytes = ((size_t)num_buckets + 1ULL) * sizeof(uint32_t) + val_bytes;
+    size_t target_bytes = ((size_t)l2_bytes * 3ULL) / 4ULL;
+    if (probe_bytes <= target_bytes) return 1U;
+    uint32_t p_bits = 1U;
+    while (p_bits < 10U && (probe_bytes >> p_bits) > target_bytes) {
+        p_bits++;
+    }
+    uint32_t bkt_bits = (uint32_t)ceil_log2_u64((uint64_t)num_buckets);
+    if (p_bits > bkt_bits) p_bits = bkt_bits;
+    return (p_bits == 0U) ? 1U : (1U << p_bits);
 }
+
+int main() {
+    // 1. Verify GECKO_SHORT_CAP=128 fits single combined coarse_window_clean_le1024 for all wl <= 32
+    static_assert(GECKO_SHORT_CAP == 128, "GECKO_SHORT_CAP must be 128");
+    assert(2 * GECKO_SHORT_CAP + 32 <= 1024);
+
+    // 2. Verify choose_l2_part_plan (including d_vals) on T4 (4 MiB L2)
+    // hs_pt_chr1: num_buckets=2^24 (64 MiB), n_kept=97.8M (391 MiB u32) -> 455 MiB -> P=256 (1.78 MiB/part)
+    uint32_t p_hs = choose_direct_P(1U << 24, 97818212ULL, false, 4 * 1024 * 1024);
+    assert(p_hs == 256U);
+    // Even after sticky halving to 256 KiB tile, max_q (262,144) >= P * 512 (131,072) stays active!
+    assert((size_t)262144ULL >= (size_t)p_hs * 512ULL);
+    // Drosophila: num_buckets=2^24 (64 MiB), n_kept=16M (64 MiB) -> 128 MiB -> P=64 (2.00 MiB/part)
+    uint32_t p_dm = choose_direct_P(1U << 24, 16000000ULL, false, 4 * 1024 * 1024);
+    assert(p_dm == 64U);
+
+    // 3. Verify zero-contention CTA prefix-sum + lockstep warp-coalesced hit emission vs scalar oracle
+    uint64_t rng = 0x517CC1B727220A95ULL;
+    auto next_u64 = [&]() -> uint64_t {
+        rng ^= rng >> 12; rng ^= rng << 25; rng ^= rng >> 27;
+        return rng * 2685821657736338717ULL;
+    };
+
+    const uint64_t seqY_len = 500000ULL;
+    const int wl = 18;
+    const uint32_t num_bkts = 1024U;
+    std::vector<uint32_t> bucket_off(num_bkts + 1U, 0U);
+    std::vector<uint32_t> idx_vals;
+    for (uint32_t b = 0; b < num_bkts; b++) {
+        bucket_off[b] = (uint32_t)idx_vals.size();
+        uint32_t cnt = (uint32_t)(next_u64() % 105ULL); // exercises empty, small, and fl=100 buckets
+        if ((b & 7U) == 0U) cnt = 0U;
+        for (uint32_t k = 0; k < cnt; k++) {
+            uint32_t posY = (uint32_t)(next_u64() % (seqY_len - (uint64_t)wl));
+            uint32_t y_strand = (uint32_t)(next_u64() & 1ULL);
+            idx_vals.push_back((posY << 1) | y_strand);
+        }
+    }
+    bucket_off[num_bkts] = (uint32_t)idx_vals.size();
+
+    // Build 613 query items (2 full CTAs + 101-thread partial CTA) with palindromes & both strands
+    const uint32_t NQ = 613U;
+    std::vector<uint64_t> q_items(NQ);
+    for (uint32_t i = 0; i < NQ; i++) {
+        uint32_t bkt = (uint32_t)(next_u64() % num_bkts);
+        uint32_t is_pal = ((next_u64() % 13ULL) == 0ULL) ? 1U : 0U;
+        uint32_t x_strand = is_pal ? 0U : (uint32_t)(next_u64() & 1ULL);
+        uint32_t rel_x = i * 3U;
+        q_items[i] = ((uint64_t)bkt << 34) | ((uint64_t)is_pal << 33) | ((uint64_t)x_strand << 32) | (uint64_t)rel_x;
+    }
+
+    auto pack_key = [](uint32_t strand, uint32_t px, uint32_t py) -> uint64_t {
+        return ((uint64_t)strand << 62) | ((uint64_t)px << 31) | (uint64_t)py;
+    };
+
+    // Scalar oracle
+    std::vector<uint64_t> oracle_hits;
+    for (uint32_t q = 0; q < NQ; q++) {
+        uint64_t item = q_items[q];
+        uint32_t bkt = (uint32_t)(item >> 34);
+        bool is_pal = ((item >> 33) & 1ULL) != 0ULL;
+        uint32_t x_strand = (uint32_t)((item >> 32) & 1ULL);
+        uint32_t posX = (uint32_t)(item & 0xFFFFFFFFULL);
+        for (uint32_t j = bucket_off[bkt]; j < bucket_off[bkt + 1U]; j++) {
+            uint32_t ps = idx_vals[j];
+            uint32_t posY = ps >> 1;
+            uint32_t y_strand = ps & 1U;
+            if (is_pal || (x_strand == y_strand)) {
+                oracle_hits.push_back(pack_key(0U, posX, posY));
+            }
+            if (is_pal || (x_strand != y_strand)) {
+                uint32_t posY_rc = (uint32_t)(seqY_len - (uint64_t)posY - (uint64_t)wl);
+                oracle_hits.push_back(pack_key(1U, posX, posY_rc));
+            }
+        }
+    }
+
+    // Simulate zero-contention CTA prefix-sum + lockstep warp-coalesced emission (both non-overflow and overflow)
+    auto run_coalesced = [&](uint32_t max_hits, std::vector<uint64_t> &out, uint32_t &hit_count) {
+        out.assign(max_hits, 0ULL);
+        hit_count = 0U;
+        for (uint32_t cta_base = 0; cta_base < NQ; cta_base += 256U) {
+            uint32_t q_end = std::min(NQ, cta_base + 256U);
+            uint32_t st[256] = {}, en[256] = {}, x_strand[256] = {}, posX[256] = {};
+            bool is_pal[256] = {};
+            uint32_t warp_sum[8] = {};
+            for (uint32_t t = 0; t < 256U; t++) {
+                uint32_t qi = cta_base + t;
+                if (qi < q_end) {
+                    uint64_t item = q_items[qi];
+                    uint32_t bkt = (uint32_t)(item >> 34);
+                    st[t] = bucket_off[bkt];
+                    en[t] = bucket_off[bkt + 1U];
+                    is_pal[t] = ((item >> 33) & 1ULL) != 0ULL;
+                    x_strand[t] = (uint32_t)((item >> 32) & 1ULL);
+                    posX[t] = (uint32_t)(item & 0xFFFFFFFFULL);
+                }
+                uint32_t my_hits = (st[t] < en[t]) ? ((is_pal[t] ? 2U : 1U) * (en[t] - st[t])) : 0U;
+                warp_sum[t >> 5] += my_hits;
+            }
+            uint32_t warp_off[8] = {};
+            uint32_t acc = 0U;
+            for (int w = 0; w < 8; w++) {
+                warp_off[w] = acc;
+                acc += warp_sum[w];
+            }
+            uint32_t s_base = max_hits;
+            if (acc > 0U && hit_count <= max_hits) {
+                s_base = hit_count;
+                hit_count += acc;
+            }
+            if (s_base >= max_hits) continue;
+
+            for (int w = 0; w < 8; w++) {
+                uint32_t w_cur = s_base + warp_off[w];
+                if (w_cur >= max_hits) continue;
+                uint32_t j[32], pend_rev[32] = {}, pend_posY[32] = {};
+                for (int l = 0; l < 32; l++) j[l] = st[w * 32 + l];
+                while (true) {
+                    uint32_t mask = 0U;
+                    for (int l = 0; l < 32; l++) {
+                        int t = w * 32 + l;
+                        if (pend_rev[l] != 0U || j[l] < en[t]) mask |= (1U << l);
+                    }
+                    if (mask == 0U) break;
+                    uint32_t rank = 0U;
+                    for (int l = 0; l < 32; l++) {
+                        if ((mask & (1U << l)) == 0U) continue;
+                        int t = w * 32 + l;
+                        uint64_t key_out;
+                        if (pend_rev[l] != 0U) {
+                            uint32_t posY_rc = (uint32_t)(seqY_len - (uint64_t)pend_posY[l] - (uint64_t)wl);
+                            key_out = pack_key(1U, posX[t], posY_rc);
+                            pend_rev[l] = 0U;
+                        } else {
+                            uint32_t ps = idx_vals[j[l]++];
+                            uint32_t posY = ps >> 1;
+                            uint32_t y_strand = ps & 1U;
+                            if (is_pal[t]) {
+                                key_out = pack_key(0U, posX[t], posY);
+                                pend_posY[l] = posY;
+                                pend_rev[l] = 1U;
+                            } else if (x_strand[t] == y_strand) {
+                                key_out = pack_key(0U, posX[t], posY);
+                            } else {
+                                uint32_t posY_rc = (uint32_t)(seqY_len - (uint64_t)posY - (uint64_t)wl);
+                                key_out = pack_key(1U, posX[t], posY_rc);
+                            }
+                        }
+                        uint32_t dst = w_cur + rank;
+                        if (dst < max_hits) out[dst] = key_out;
+                        rank++;
+                    }
+                    w_cur += rank;
+                    if (w_cur >= max_hits) break;
+                }
+            }
+        }
+    };
+
+    // Case A: Exact non-overflow parity
+    std::vector<uint64_t> got_hits;
+    uint32_t got_cnt = 0U;
+    run_coalesced((uint32_t)oracle_hits.size() + 100U, got_hits, got_cnt);
+    assert(got_cnt == (uint32_t)oracle_hits.size());
+    got_hits.resize(got_cnt);
+    std::sort(oracle_hits.begin(), oracle_hits.end());
+    std::sort(got_hits.begin(), got_hits.end());
+    assert(got_hits == oracle_hits);
+
+    // Case B: Exact max_hits boundary (hit_count == max_hits, no overflow)
+    run_coalesced((uint32_t)oracle_hits.size(), got_hits, got_cnt);
+    assert(got_cnt == (uint32_t)oracle_hits.size());
+    std::sort(got_hits.begin(), got_hits.end());
+    assert(got_hits == oracle_hits);
+
+    // Case C: Overflow (max_hits < total -> hit_count > max_hits triggers caller halving without OOB write)
+    uint32_t small_cap = (uint32_t)(oracle_hits.size() / 3U);
+    run_coalesced(small_cap, got_hits, got_cnt);
+    assert(got_cnt > small_cap);
+
+    // 4. Verify pre-XOR clean forward diff = wx ^ wy matches base-by-base scoring
+    for (int t = 0; t < 200; t++) {
+        uint64_t wx = next_u64();
+        uint64_t wy = next_u64();
+        int match_sc = 4, mm_pen = 5, ts_pen = 1;
+        // Reference base-by-base
+        int ref_score = 0;
+        for (int i = 0; i < 32; i++) {
+            uint64_t bx = (wx >> (2 * i)) & 3ULL;
+            uint64_t by = (wy >> (2 * i)) & 3ULL;
+            if (bx == by) ref_score += match_sc;
+            else if ((bx ^ by) == 2ULL) ref_score -= ts_pen;
+            else ref_score -= mm_pen;
+        }
+        // Pre-XOR diff >>= 2
+        int fast_score = 0;
+        uint64_t diff = wx ^ wy;
+        for (int i = 0; i < 32; i++) {
+            uint32_t d = (uint32_t)(diff & 3ULL);
+            fast_score += (d == 0U) ? match_sc : ((d == 2U) ? -ts_pen : -mm_pen);
+            diff >>= 2;
+        }
+        assert(fast_score == ref_score);
+    }
+
+    return 0;
+}
+"#;
+        run_cpp_asan_ubsan_test("w5_l2_direct_coalesced_probe_and_short_cap_parity", cpp_src);
+    }
+}
+
 
 
 

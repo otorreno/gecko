@@ -272,19 +272,25 @@ static __device__ __forceinline__ void extend_short_impl(
         int fscoreMax = fscore;
         int maxIdent = nIdent;
 
+        /* ---- Combined Coarse Clean Check over [pos - lim_bwd .. pos + wl + lim_fwd) (<= 288 bp <= 1024 bp) ---- */
+        SPosT xfil = (SPosT)posX + (SPosT)wl;
+        SPosT ycol = (SPosT)posY + (SPosT)wl;
+        SPosT rem_x = sx_len - xfil;
+        SPosT rem_y = dy_len - ycol;
+        SPosT rem_fwd = (rem_x < rem_y) ? rem_x : rem_y;
+        int32_t lim_fwd = (rem_fwd < (SPosT)GECKO_SHORT_CAP) ? (int32_t)rem_fwd : GECKO_SHORT_CAP;
+
+        SPosT rem_bwd = (posX < posY) ? (SPosT)posX : (SPosT)posY;
+        int32_t lim_bwd = (rem_bwd < (SPosT)GECKO_SHORT_CAP) ? (int32_t)rem_bwd : GECKO_SHORT_CAP;
+
+        uint32_t win_len = (uint32_t)lim_bwd + (uint32_t)wl + (uint32_t)lim_fwd;
+        bool sx_win_clean = (win_len == 0U) ||
+            coarse_window_clean_le1024(seqX.special_bm_coarse, (PosT)((SPosT)posX - (SPosT)lim_bwd), win_len);
+        bool dy_win_clean = (win_len == 0U) ||
+            coarse_window_clean_le1024(dy_sp_c, (PosT)((SPosT)posY - (SPosT)lim_bwd), win_len);
+
         /* ---- Forward Extension (up to GECKO_SHORT_CAP) ---- */
         {
-            SPosT xfil = (SPosT)posX + (SPosT)wl;
-            SPosT ycol = (SPosT)posY + (SPosT)wl;
-            SPosT rem_x = sx_len - xfil;
-            SPosT rem_y = dy_len - ycol;
-            SPosT rem_fwd = (rem_x < rem_y) ? rem_x : rem_y;
-            int32_t lim_fwd = (rem_fwd < (SPosT)GECKO_SHORT_CAP) ? (int32_t)rem_fwd : GECKO_SHORT_CAP;
-
-            bool sx_fwd_clean = (lim_fwd <= 0) ||
-                coarse_window_clean_le1024(seqX.special_bm_coarse, (PosT)xfil, (uint32_t)lim_fwd);
-            bool dy_fwd_clean = (lim_fwd <= 0) ||
-                coarse_window_clean_le1024(dy_sp_c, (PosT)ycol, (uint32_t)lim_fwd);
             bool fwd_terminated = false;
             for (int32_t off = 0; off < lim_fwd && !fwd_terminated; off += 32) {
                 int chunk = (lim_fwd - off < 32) ? (int)(lim_fwd - off) : 32;
@@ -292,8 +298,8 @@ static __device__ __forceinline__ void extend_short_impl(
                 PosT py0 = (PosT)(ycol + (SPosT)off);
                 uint64_t wx = load_32_2bit(sx_bits, px0);
                 uint64_t wy = load_32_2bit(dy_bits, py0);
-                uint32_t spx = sx_fwd_clean ? 0U : load_32_1bit(seqX.special_bm, px0);
-                uint32_t spy = dy_fwd_clean ? 0U : load_32_1bit(is_rev0 ? seqY_rc.special_bm : seqY.special_bm, py0);
+                uint32_t spx = sx_win_clean ? 0U : load_32_1bit(seqX.special_bm, px0);
+                uint32_t spy = dy_win_clean ? 0U : load_32_1bit(is_rev0 ? seqY_rc.special_bm : seqY.special_bm, py0);
                 uint32_t sp_any = spx | spy;
 
                 /* Fast-path 1: 32-bp clean exact match */
@@ -336,8 +342,9 @@ static __device__ __forceinline__ void extend_short_impl(
                 }
 
                 if (sp_any == 0U) {
+                    uint64_t diff = wx ^ wy;
                     for (int s = 0; s < chunk; s++) {
-                        uint32_t d = (uint32_t)((wx ^ wy) & 3ULL);
+                        uint32_t d = (uint32_t)(diff & 3ULL);
                         if (d == 0U) {
                             fscore += match_score;
                             nIdent++;
@@ -355,8 +362,7 @@ static __device__ __forceinline__ void extend_short_impl(
                             fwd_terminated = true;
                             break;
                         }
-                        wx >>= 2;
-                        wy >>= 2;
+                        diff >>= 2;
                     }
                 } else {
                     for (int s = 0; s < chunk; s++) {
@@ -424,16 +430,10 @@ static __device__ __forceinline__ void extend_short_impl(
         {
             SPosT xfil2 = (SPosT)posX - (SPosT)1;
             SPosT ycol2 = (SPosT)posY - (SPosT)1;
-            SPosT rem_bwd = (posX < posY) ? (SPosT)posX : (SPosT)posY;
-            int32_t lim_bwd = (rem_bwd < (SPosT)GECKO_SHORT_CAP) ? (int32_t)rem_bwd : GECKO_SHORT_CAP;
 
             fscore = fscoreMax;
             nIdent = maxIdent;
 
-            bool sx_bwd_clean = (lim_bwd <= 0) || coarse_window_clean_le1024(
-                seqX.special_bm_coarse, (PosT)(xfil2 - (SPosT)(lim_bwd - 1)), (uint32_t)lim_bwd);
-            bool dy_bwd_clean = (lim_bwd <= 0) || coarse_window_clean_le1024(
-                dy_sp_c, (PosT)(ycol2 - (SPosT)(lim_bwd - 1)), (uint32_t)lim_bwd);
             bool bwd_terminated = false;
             for (int32_t off = 0; off < lim_bwd && !bwd_terminated; off += 32) {
                 int32_t rem_chunk = lim_bwd - off;
@@ -442,8 +442,8 @@ static __device__ __forceinline__ void extend_short_impl(
                     PosT by0 = (PosT)(ycol2 - (SPosT)(off + 31));
                     uint64_t wx_raw = load_32_2bit(sx_bits, bx0);
                     uint64_t wy_raw = load_32_2bit(dy_bits, by0);
-                    uint32_t spx_raw = sx_bwd_clean ? 0U : load_32_1bit(seqX.special_bm, bx0);
-                    uint32_t spy_raw = dy_bwd_clean ? 0U : load_32_1bit(is_rev0 ? seqY_rc.special_bm : seqY.special_bm, by0);
+                    uint32_t spx_raw = sx_win_clean ? 0U : load_32_1bit(seqX.special_bm, bx0);
+                    uint32_t spy_raw = dy_win_clean ? 0U : load_32_1bit(is_rev0 ? seqY_rc.special_bm : seqY.special_bm, by0);
                     uint32_t sp_any_raw = spx_raw | spy_raw;
 
                     /* Order-independent Fast-path 1 (zero reversals!) */
@@ -588,8 +588,8 @@ static __device__ __forceinline__ void extend_short_impl(
                     for (int s = 0; s < chunk; s++) {
                         PosT px = (PosT)(xfil2 - (SPosT)(off + s));
                         PosT py = (PosT)(ycol2 - (SPosT)(off + s));
-                        bool sp_x = sx_bwd_clean ? false : is_bit_set(seqX.special_bm, px);
-                        bool sp_y = dy_bwd_clean ? false : is_bit_set(is_rev0 ? seqY_rc.special_bm : seqY.special_bm, py);
+                        bool sp_x = sx_win_clean ? false : is_bit_set(seqX.special_bm, px);
+                        bool sp_y = dy_win_clean ? false : is_bit_set(is_rev0 ? seqY_rc.special_bm : seqY.special_bm, py);
                         if (!sp_x && !sp_y) {
                             uint32_t d = base_2bit_dev(sx_bits, px) ^ base_2bit_dev(dy_bits, py);
                             if (d == 0U) {

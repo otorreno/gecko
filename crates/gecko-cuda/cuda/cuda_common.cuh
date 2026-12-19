@@ -1029,8 +1029,10 @@ GECKO_HD uint64_t gecko_choose_init_tile_bp(
 
     uint64_t tile = GECKO_QUERY_TILE_BP;
     uint32_t eff_w = (seed_weight > 0U) ? seed_weight : (uint32_t)wl;
-    if (eff_w <= 14U) {
+    if (eff_w <= 11U) {
         tile = 1ULL << 20;
+    } else if (eff_w <= 14U) {
+        tile = (hits_cap >= (16U << 20)) ? (4ULL << 20) : (1ULL << 20);
     } else if (eff_w <= 19U) {
         tile = 4ULL << 20;
     }
@@ -1047,14 +1049,14 @@ GECKO_HD uint64_t gecko_choose_init_tile_bp(
         double canon_space = (double)(1ULL << (2U * eff_w - 1U));
         double mean_occ = (double)n_kept / canon_space;
         if (mean_occ < 1.0) mean_occ = 1.0;
-        double skew = soft_mask ? 1.8 : 2.5;
+        double skew = soft_mask ? 0.9 : 2.2;
         double probes = (max_transitions > 0U) ? (double)(1U + eff_w) : 1.0;
         double est_hits_per_bp = mean_occ * skew * probes;
         if (prereject_active) {
             /* Conservative 4x reduction (empirical pre-reject drops 80-92% of noise hits) */
             est_hits_per_bp *= 0.25;
         }
-        double target_hits = 0.65 * (double)hits_cap;
+        double target_hits = 0.70 * (double)hits_cap;
         if (est_hits_per_bp > 0.0) {
             uint64_t max_bp = (uint64_t)(target_hits / est_hits_per_bp);
             /* Floor to power of 2 in [256 KiB .. tile] */

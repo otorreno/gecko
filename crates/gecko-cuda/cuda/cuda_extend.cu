@@ -464,9 +464,10 @@ static __device__ __forceinline__ void extend_short_impl(
                                 nIdent += matches;
                                 continue;
                             }
-                            uint64_t diff_rev = reverse_32_2bit_dev(diff_raw);
+                            /* Zero-reversal MSB-first clean backward scan */
+                            uint64_t d_scan = diff_raw;
                             for (int s = 0; s < 32; s++) {
-                                uint32_t d = (uint32_t)(diff_rev & 3ULL);
+                                uint32_t d = (uint32_t)(d_scan >> 62);
                                 if (d == 0U) {
                                     fscore += match_score;
                                     nIdent++;
@@ -482,7 +483,7 @@ static __device__ __forceinline__ void extend_short_impl(
                                     bwd_terminated = true;
                                     break;
                                 }
-                                diff_rev >>= 2;
+                                d_scan <<= 2;
                             }
                         } else {
                             uint64_t mm_raw = (diff_raw | (diff_raw >> 1)) & 0x5555555555555555ULL;
@@ -495,10 +496,10 @@ static __device__ __forceinline__ void extend_short_impl(
                                 nIdent += matches;
                                 continue;
                             }
-                            /* Single reversal for clean slow path */
-                            uint64_t mm_rev = reverse_32_2bit_dev(mm_raw);
+                            /* Zero-reversal MSB-first clean backward scan (odd bits of mm_raw are 0) */
+                            uint64_t mm_scan = mm_raw;
                             for (int s = 0; s < 32; s++) {
-                                if ((mm_rev & 1ULL) == 0ULL) {
+                                if ((mm_scan >> 62) == 0ULL) {
                                     fscore += match_score;
                                     nIdent++;
                                     if (fscoreMax < fscore) {
@@ -513,7 +514,7 @@ static __device__ __forceinline__ void extend_short_impl(
                                     bwd_terminated = true;
                                     break;
                                 }
-                                mm_rev >>= 2;
+                                mm_scan <<= 2;
                             }
                         }
                     } else {

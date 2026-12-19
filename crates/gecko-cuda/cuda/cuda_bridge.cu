@@ -1528,7 +1528,9 @@ static int run_query_and_extend_impl(
     uint32_t eff_seed_weight = (h->idx.seed_weight > 0U)
         ? h->idx.seed_weight
         : (h->is_spaced ? (gecko_popcount64(h->seed_mask) / 2U) : (uint32_t)h->wl);
-    bool prereject_active = (h->num_slabs == 1U)
+    const char *env_pr = getenv("GECKO_CUDA_PREREJECT");
+    bool prereject_active = (env_pr != nullptr && env_pr[0] == '1')
+                         && (h->num_slabs == 1U)
                          && h->idx.is_direct_csr
                          && (h->is_spaced || max_transitions > 0U)
                          && (two_hit_window == 0U)

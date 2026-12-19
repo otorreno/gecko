@@ -2388,7 +2388,13 @@ static uint32_t gpu_query_tile_left_maximal_impl(
 
     uint64_t span_mask = (wl == 32) ? ~0ULL : ((1ULL << (2 * wl)) - 1ULL);
     bool is_spaced = (seed_mask != 0ULL && seed_mask != span_mask);
-    bool do_prereject = idx.is_direct_csr
+    /* Probe-time prereject touches random seqX/seqY/seqY_rc before diagonal sorting/skipping,
+     * which thrashes T4 L2 on >100 Mb chromosomes (e.g. hs_pt_chr1). Keep opt-in via env var so
+     * default P=32 Direct-CSR probing stays 37-reg, 0-seq-read, and 100% L2-resident. */
+    const char *env_pr = getenv("GECKO_CUDA_PREREJECT");
+    bool allow_prereject = (env_pr != nullptr && env_pr[0] == '1');
+    bool do_prereject = allow_prereject
+                     && idx.is_direct_csr
                      && (is_spaced || max_transitions > 0U)
                      && (two_hit_window == 0U)
                      && (min_len >= 32U);

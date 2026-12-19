@@ -5857,37 +5857,37 @@ int main() {
         }
     }
 
-    // Part 3: gecko_coalesce_long_segs_host exactness (contiguity + sd + 64x256=16384 cap + non-merge across gaps)
+    // Part 3: gecko_coalesce_long_segs_host exactness (contiguity + sd + 8x128=1024 cap + non-merge across gaps)
     {
         uint64_t len = 30000ULL;
         HitKeyLayout lay = make_hit_key_layout(0ULL, len, len, 18, true);
         std::vector<uint64_t> hits;
-        // 20,000 hits on diag 0, strand 0
-        for (uint32_t x = 0; x < 20000U; x++) hits.push_back(gecko_pack_hit_key_tile<uint32_t>(lay, 0U, x, x));
-        // 1,024 hits on diag 5, strand 0
-        for (uint32_t x = 10; x < 1034U; x++) hits.push_back(gecko_pack_hit_key_tile<uint32_t>(lay, 0U, x, x - 5U));
-        // 512 hits on diag 0, strand 1
-        for (uint32_t x = 0; x < 512U; x++) hits.push_back(gecko_pack_hit_key_tile<uint32_t>(lay, 1U, x, x));
+        // 4,000 hits on diag 0, strand 0
+        for (uint32_t x = 0; x < 4000U; x++) hits.push_back(gecko_pack_hit_key_tile<uint32_t>(lay, 0U, x, x));
+        // 512 hits on diag 5, strand 0
+        for (uint32_t x = 10; x < 522U; x++) hits.push_back(gecko_pack_hit_key_tile<uint32_t>(lay, 0U, x, x - 5U));
+        // 256 hits on diag 0, strand 1
+        for (uint32_t x = 0; x < 256U; x++) hits.push_back(gecko_pack_hit_key_tile<uint32_t>(lay, 1U, x, x));
 
         std::vector<uint64_t> segs;
-        // First 70 contiguous 256-hit segments on diag 0 (70*256 = 17,920 > 16,384 -> splits into 64*256=16384 + 6*256=1536)
-        for (uint32_t i = 0; i < 70U; i++) segs.push_back(gecko_pack_long_seg(i * 256U, 256U));
-        // Gap at index 70 (simulated short segment [17920..18176) NOT in d_long_seeds!)
-        segs.push_back(gecko_pack_long_seg(71U * 256U, 256U));
-        segs.push_back(gecko_pack_long_seg(72U * 256U, 256U));
+        // First 10 contiguous 128-hit segments on diag 0 (10*128 = 1,280 > 1,024 -> splits into 8*128=1024 + 2*128=256)
+        for (uint32_t i = 0; i < 10U; i++) segs.push_back(gecko_pack_long_seg(i * 128U, 128U));
+        // Gap at index 10 (simulated short segment [1280..1408) NOT in d_long_seeds!)
+        segs.push_back(gecko_pack_long_seg(11U * 128U, 128U));
+        segs.push_back(gecko_pack_long_seg(12U * 128U, 128U));
         // Adjacent different diagonal + strand segments
-        segs.push_back(gecko_pack_long_seg(20000U, 256U));
-        segs.push_back(gecko_pack_long_seg(20256U, 256U));
-        segs.push_back(gecko_pack_long_seg(21024U, 256U));
-        segs.push_back(gecko_pack_long_seg(21280U, 256U));
+        segs.push_back(gecko_pack_long_seg(4000U, 128U));
+        segs.push_back(gecko_pack_long_seg(4128U, 128U));
+        segs.push_back(gecko_pack_long_seg(4512U, 128U));
+        segs.push_back(gecko_pack_long_seg(4640U, 128U));
 
         auto coal = gecko_coalesce_long_segs_host(hits.data(), segs.data(), (uint32_t)segs.size(), lay);
         assert(coal.size() == 5);
-        assert(coal[0] == gecko_pack_long_seg(0U, 16384U));
-        assert(coal[1] == gecko_pack_long_seg(16384U, 6U * 256U));
-        assert(coal[2] == gecko_pack_long_seg(71U * 256U, 512U)); // NOT merged across short-seg gap!
-        assert(coal[3] == gecko_pack_long_seg(20000U, 512U));
-        assert(coal[4] == gecko_pack_long_seg(21024U, 512U));
+        assert(coal[0] == gecko_pack_long_seg(0U, 1024U));
+        assert(coal[1] == gecko_pack_long_seg(1024U, 2U * 128U));
+        assert(coal[2] == gecko_pack_long_seg(11U * 128U, 256U)); // NOT merged across short-seg gap!
+        assert(coal[3] == gecko_pack_long_seg(4000U, 256U));
+        assert(coal[4] == gecko_pack_long_seg(4512U, 256U));
     }
 
     // Part 4: Full 2-tier simulated extension (SEG_CAP=256 + binary-search skip + coalesce + covered_min_x)
@@ -7602,6 +7602,238 @@ int main() {
 "#;
         run_cpp_asan_ubsan_test("w4_direct_l2_partition_and_sticky_tile_halving_parity", cpp_src);
     }
+
+    #[test]
+    fn w4_rejected_skip_warp_lossless_parity_vs_oracle() {
+        let cpp_src = r#"
+#include <algorithm>
+#include <cassert>
+#include <cstdint>
+#include <set>
+#include <tuple>
+#include <vector>
+#include "cuda_common.cuh"
+
+// Independent 2-pass array oracle (matching extend.rs::exact_rejected_skip_impl with lookahead=1)
+static int64_t oracle_two_pass_skip(
+    const std::vector<int> &deltas,
+    int64_t posX,
+    int64_t xfilmax,
+    int wl,
+    bool is_spaced
+) {
+    uint32_t span = (uint32_t)deltas.size();
+    uint32_t wl_u = (uint32_t)wl;
+    uint32_t n_blocks = (span + wl_u - 1U) / wl_u;
+    if (n_blocks <= 1U) return posX;
+    std::vector<int> bmin(n_blocks), bmax(n_blocks), smin(n_blocks);
+    int s = 0;
+    for (uint32_t b = 0; b < n_blocks; b++) {
+        uint32_t boff = b * wl_u;
+        uint32_t bend = std::min(span, boff + wl_u);
+        int mn = 0x7FFFFFFF;
+        int mx = s;
+        for (uint32_t i = boff; i < bend; i++) {
+            s += deltas[i];
+            if (s < mn) mn = s;
+            if (s > mx) mx = s;
+        }
+        bmin[b] = mn;
+        bmax[b] = mx;
+    }
+    smin[n_blocks - 1] = bmin[n_blocks - 1];
+    for (int b = (int)n_blocks - 2; b >= 0; b--) {
+        smin[b] = std::min(bmin[b], smin[b + 1]);
+    }
+    int run_max = -0x7FFFFFFF - 1;
+    uint32_t safe_b = 0;
+    for (uint32_t b = 0; b + 1U < n_blocks; b++) {
+        if (bmin[b] <= 0) break;
+        if (bmax[b] > run_max) run_max = bmax[b];
+        if (run_max <= smin[b + 1U]) safe_b = b + 1U;
+        else break;
+    }
+    if (safe_b == 0U) return posX;
+    int64_t raw_end = posX + (int64_t)((uint64_t)safe_b * (uint64_t)wl_u) - 1LL;
+    int64_t max_sp = is_spaced ? (xfilmax - (int64_t)(wl - 1)) : xfilmax;
+    int64_t res = std::min(raw_end, max_sp);
+    return std::max(res, posX);
 }
+
+struct ExtRes {
+    int64_t xstart, xend;
+    int score, fwd_max;
+    bool accepted;
+};
+
+static ExtRes extend_exact(
+    const std::vector<int> &diag_deltas,
+    int64_t posX,
+    int wl,
+    uint32_t min_len,
+    float sim_th,
+    int match_sc
+) {
+    int n = (int)diag_deltas.size();
+    int fscore = 0;
+    for (int i = 0; i < wl; i++) fscore += diag_deltas[posX + i];
+    int fscoreMax = fscore;
+    int64_t xfilmax = posX + wl - 1;
+    if (fscore >= 0) {
+        for (int64_t p = posX + wl; p < n; p++) {
+            fscore += diag_deltas[p];
+            if (fscore < 0) break;
+            if (fscore > fscoreMax) {
+                fscoreMax = fscore;
+                xfilmax = p;
+            }
+        }
+    }
+    int fwd_max = fscoreMax;
+    int bscore = fscoreMax;
+    int bscoreMax = fscoreMax;
+    int64_t xfilmax2 = posX;
+    for (int64_t p = posX - 1; p >= 0; p--) {
+        bscore += diag_deltas[p];
+        if (bscore < 0) break;
+        if (bscore > bscoreMax) {
+            bscoreMax = bscore;
+            xfilmax2 = p;
+        }
+    }
+    uint32_t length = (uint32_t)(xfilmax - xfilmax2 + 1);
+    bool acc = false;
+    if (length > min_len && bscoreMax > 0) {
+        float sim = (float)((double)bscoreMax * 100.0 / (double)((uint64_t)length * (uint64_t)match_sc));
+        if (sim > sim_th) acc = true;
+    }
+    return {xfilmax2, xfilmax, bscoreMax, fwd_max, acc};
+}
+
+int main() {
+    uint64_t rng = 0xCAFEBABE01234567ULL;
+    auto next_u64 = [&]() -> uint64_t {
+        rng ^= rng >> 12; rng ^= rng << 25; rng ^= rng >> 27;
+        return rng * 2685821657736338717ULL;
+    };
+
+    // Part 1: 1,500 trials exact bit-for-bit equality between single-pass backward 32-lane warp skip
+    // and 2-pass array oracle (both single-group <= 32 blocks and multi-group > 32 blocks, up to 3,500 bp!)
+    for (int t = 0; t < 1500; t++) {
+        int wl = (t % 3 == 0) ? 18 : ((t % 3 == 1) ? 16 : 32);
+        bool is_spaced = (wl == 18);
+        uint32_t span = (uint32_t)wl + (uint32_t)(next_u64() % 3500ULL);
+        std::vector<int> deltas(span);
+        int sum = 0;
+        for (uint32_t i = 0; i < span; i++) {
+            uint64_t r = next_u64() % 100ULL;
+            int d;
+            if (i < (uint32_t)wl) d = 4; // positive seed start
+            else if (r < 72ULL) d = 4;
+            else if (r < 86ULL) d = -1;
+            else d = -5;
+            // Occasionally inject a deep valley in the middle
+            if ((t % 7 == 0) && i > span / 3 && i < span / 3 + 45 && sum > 20) d = -5;
+            deltas[i] = d;
+            sum += d;
+        }
+        int64_t posX = 100;
+        int64_t xfilmax = posX + (int64_t)span - 1;
+        int64_t exp_skip = oracle_two_pass_skip(deltas, posX, xfilmax, wl, is_spaced);
+        int64_t got_skip = gecko_rejected_skip_blocks_host(
+            deltas.data(), span, posX, xfilmax, sum, wl, is_spaced);
+        assert(got_skip == exp_skip);
+    }
+
+    // Part 2: End-to-end zero-loss parity vs unskipped brute-force oracle on:
+    // (a) 2,500-bp 70%-identity LINE-1 repeat (rejected at -l 750 -s 75 -> skips >90% of hits!)
+    // (b) Double-valley adversarial diagonal: 900-bp 68% repeat + deep valley + 900-bp 92% HSP (MUST recover HSP!)
+    const char *w12s18 = "111010110011010111";
+    auto is_w12s18_seed = [&](const std::vector<int> &dd, int64_t p) -> bool {
+        for (int i = 0; i < 18; i++) {
+            if (w12s18[i] == '1' && dd[p + i] <= 0) return false;
+        }
+        return true;
+    };
+
+    uint64_t total_line_hits = 0, skipped_line_hits = 0;
+    for (int trial = 0; trial < 200; trial++) {
+        bool has_ts = (trial & 1) != 0;
+        int match_sc = 4;
+        int mm_pen = has_ts ? 5 : 4;
+        int ts_pen = has_ts ? 1 : 4;
+        bool double_valley = (trial % 2 == 0);
+        int N = 3200;
+        std::vector<int> dd(N, -mm_pen);
+
+        if (!double_valley) {
+            // Valley-free ~84% match / ~16% mismatch (sim ~68% <= 75%, modeling LINE-1/Alu repeats!)
+            for (int i = 200; i < 2700; i++) {
+                uint64_t r = next_u64() % 100ULL;
+                dd[i] = (r < 84ULL) ? match_sc : ((r < 92ULL) ? -ts_pen : -mm_pen);
+            }
+        } else {
+            // 950-bp low-sim prefix (~68% match) + 35-bp valley + 950-bp high-sim HSP (~94% match -> MUST accept!)
+            for (int i = 200; i < 1150; i++) {
+                dd[i] = ((next_u64() % 100ULL) < 74ULL) ? match_sc : -mm_pen;
+            }
+            for (int i = 1150; i < 1185; i++) dd[i] = -mm_pen; // deep valley
+            for (int i = 1185; i < 2135; i++) {
+                dd[i] = ((next_u64() % 100ULL) < 95ULL) ? match_sc : -mm_pen;
+            }
+        }
+
+        // Collect all valid w12s18 seeds
+        std::vector<int64_t> seeds;
+        for (int64_t p = 0; p + 18 <= N; p++) {
+            if (is_w12s18_seed(dd, p)) seeds.push_back(p);
+        }
+
+        // Brute-force unskipped oracle
+        using FragKey = std::tuple<int64_t, int64_t, int>;
+        std::set<FragKey> exp_frags;
+        for (int64_t p : seeds) {
+            ExtRes r = extend_exact(dd, p, 18, 750U, 75.0f, match_sc);
+            if (r.accepted) exp_frags.insert({r.xstart, r.xend, r.score});
+        }
+
+        // Simulated extend_long_warp with gecko_rejected_skip_blocks_host
+        std::set<FragKey> got_frags;
+        int64_t covered_x = -1;
+        for (int64_t p : seeds) {
+            if (!double_valley) total_line_hits++;
+            if (p <= covered_x) {
+                if (!double_valley) skipped_line_hits++;
+                continue;
+            }
+            ExtRes r = extend_exact(dd, p, 18, 750U, 75.0f, match_sc);
+            uint32_t len = (uint32_t)(r.xend - r.xstart + 1);
+            if (r.accepted) {
+                got_frags.insert({r.xstart, r.xend, r.score});
+                int64_t nc = r.xend - 17;
+                if (nc > covered_x) covered_x = nc;
+            } else if (len <= 750U) {
+                int64_t nc = r.xend - 17;
+                if (nc > covered_x) covered_x = nc;
+            } else if (r.fwd_max > 0) {
+                uint32_t span = (uint32_t)(r.xend - p + 1);
+                int64_t skip = gecko_rejected_skip_blocks_host(
+                    dd.data() + p, span, p, r.xend, r.fwd_max, 18, true);
+                if (skip > covered_x) covered_x = skip;
+            }
+        }
+        assert(got_frags == exp_frags);
+    }
+
+    // Verify high skip rate (>85%) on rejected 2.5kb LINE-like repeats!
+    assert(total_line_hits > 1000ULL);
+    assert(skipped_line_hits * 100ULL > total_line_hits * 85ULL);
+    return 0;
+}
+"#;
+        run_cpp_asan_ubsan_test("w4_rejected_skip_warp_lossless_parity_vs_oracle", cpp_src);
+    }
+}
+
 
 

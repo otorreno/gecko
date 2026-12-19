@@ -30,8 +30,9 @@
 #define GECKO_MAX_TILE_FRAGS   (4ULL * 1024ULL * 1024ULL)
 #define GECKO_SHORT_CAP        512
 #define GECKO_HIT_STAGE_CAP    1024U
-#define GECKO_EXTEND_SEG_CAP   256U
-#define GECKO_LONG_SEG_CAP     16384U
+#define GECKO_EXTEND_SEG_CAP   128U
+#define GECKO_LONG_SEG_CAP     1024U
+#define GECKO_COALESCE_WIDTH   (GECKO_LONG_SEG_CAP / GECKO_EXTEND_SEG_CAP)
 
 #ifdef __CUDACC__
 #define CUDA_CHECK(call)                                                        \
@@ -520,13 +521,14 @@ GECKO_HD uint64_t gecko_hit_strand_diag_tile(HitKeyLayout lay, uint64_t key) {
     return key >> lay.x_bits;
 }
 
-/* W4-F7: Host reference implementation matching coalesce_long_segs_kernel (64-entry aligned block coalescing). */
+/* W4-F7: Host reference implementation matching coalesce_long_segs_kernel (aligned block coalescing). */
 static inline std::vector<uint64_t> gecko_coalesce_long_segs_host(
     const uint64_t *hits,
     const uint64_t *sorted_segs,
     uint32_t n_long,
     HitKeyLayout key_layout
 ) {
+    constexpr uint32_t CW = GECKO_COALESCE_WIDTH;
     std::vector<uint64_t> out;
     out.reserve(n_long);
     for (uint32_t i = 0U; i < n_long; i++) {
@@ -534,7 +536,7 @@ static inline std::vector<uint64_t> gecko_coalesce_long_segs_host(
         uint32_t s_i = (uint32_t)(seg_i >> 32);
         uint32_t l_i = (uint32_t)(seg_i & 0xFFFFFFFFULL);
         uint64_t sd_i = gecko_hit_strand_diag_tile(key_layout, hits[s_i]);
-        if (i > 0U && ((i & 63U) != 0U)) {
+        if (i > 0U && ((i & (CW - 1U)) != 0U)) {
             uint64_t prev = sorted_segs[i - 1U];
             uint32_t ps = (uint32_t)(prev >> 32);
             uint32_t pl = (uint32_t)(prev & 0xFFFFFFFFULL);
@@ -542,7 +544,7 @@ static inline std::vector<uint64_t> gecko_coalesce_long_segs_host(
                 continue;
             }
         }
-        uint32_t max_j = (i & ~63U) + 64U;
+        uint32_t max_j = (i & ~(CW - 1U)) + CW;
         if (max_j > n_long) max_j = n_long;
         uint32_t cur_end = s_i + l_i;
         for (uint32_t j = i + 1U; j < max_j; j++) {
@@ -557,6 +559,94 @@ static inline std::vector<uint64_t> gecko_coalesce_long_segs_host(
         out.push_back(gecko_pack_long_seg(s_i, cur_end - s_i));
     }
     return out;
+}
+
+/* W4-F8b: Exact 100% lossless single-pass backward wl-block rejected-HSP skip (host mirror of
+ * GPU gecko_rejected_skip_warp). Because suf_min[b] is monotonically non-decreasing in b,
+ * (forall b < safe_b: blk_max[b] <= suf_min[b+1] && blk_min[b] > 0) is mathematically
+ * equivalent to (forall b < safe_b: max_{j<=b} blk_max[j] <= suf_min[b+1] && blk_min[b] > 0)
+ * (matching crates/gecko-core/src/extend.rs::exact_rejected_skip_impl with lookahead=1).
+ * Processes 32 wl-bp blocks per warp group walking backward from xfilmax to posX with 0 arrays. */
+static inline int64_t gecko_rejected_skip_blocks_host(
+    const int *base_deltas,
+    uint32_t span,
+    int64_t posX,
+    int64_t xfilmax,
+    int fwd_fscoreMax,
+    int wl,
+    bool is_spaced
+) {
+    if (wl <= 0 || wl > 32) return posX;
+    uint32_t wl_u = (uint32_t)wl;
+    uint32_t n_blocks = (span + wl_u - 1U) / wl_u;
+    if (n_blocks <= 1U) return posX;
+
+    uint32_t n_groups = (n_blocks + 31U) >> 5;
+    int running_end_s = fwd_fscoreMax;
+    int running_suf_min = 0x7FFFFFFF;
+    uint32_t safe_b = n_blocks - 1U;
+
+    for (int g = (int)n_groups - 1; g >= 0; g--) {
+        int c_sum[32], c_min_pref[32], c_max_pref[32];
+        int incl_sum[32];
+        int acc = 0;
+        for (uint32_t lane = 0U; lane < 32U; lane++) {
+            uint32_t b = ((uint32_t)g << 5) + lane;
+            if (b < n_blocks) {
+                uint32_t boff = b * wl_u;
+                uint32_t blen = (span - boff < wl_u) ? (span - boff) : wl_u;
+                int pref = 0;
+                int mn = 0x7FFFFFFF;
+                int mx = 0;
+                for (uint32_t s = 0U; s < blen; s++) {
+                    pref += base_deltas[boff + s];
+                    if (pref < mn) mn = pref;
+                    if (pref > mx) mx = pref;
+                }
+                c_sum[lane] = pref;
+                c_min_pref[lane] = mn;
+                c_max_pref[lane] = mx;
+            } else {
+                c_sum[lane] = 0;
+                c_min_pref[lane] = 0x7FFFFFFF;
+                c_max_pref[lane] = 0;
+            }
+            acc += c_sum[lane];
+            incl_sum[lane] = acc;
+        }
+        int blk_total = incl_sum[31];
+        int blk_start_s = running_end_s - blk_total;
+        int c_min[32], c_max[32], suf_min[32];
+        for (uint32_t lane = 0U; lane < 32U; lane++) {
+            uint32_t b = ((uint32_t)g << 5) + lane;
+            int enter_s = blk_start_s + (incl_sum[lane] - c_sum[lane]);
+            c_min[lane] = (b < n_blocks) ? (enter_s + c_min_pref[lane]) : 0x7FFFFFFF;
+            c_max[lane] = (b < n_blocks) ? (enter_s + c_max_pref[lane]) : (-0x7FFFFFFF - 1);
+        }
+        int cur_sm = running_suf_min;
+        for (int lane = 31; lane >= 0; lane--) {
+            if (c_min[lane] < cur_sm) cur_sm = c_min[lane];
+            suf_min[lane] = cur_sm;
+        }
+        for (uint32_t lane = 0U; lane < 32U; lane++) {
+            uint32_t b = ((uint32_t)g << 5) + lane;
+            if (b + 1U < n_blocks) {
+                int next_sm = (lane < 31U) ? suf_min[lane + 1U] : running_suf_min;
+                if (!(c_min[lane] > 0 && c_max[lane] <= next_sm)) {
+                    safe_b = b;
+                    break; /* earliest failing lane in this group == __ffs(bad_mask) - 1 */
+                }
+            }
+        }
+        running_end_s = blk_start_s;
+        running_suf_min = suf_min[0];
+    }
+
+    if (running_end_s != 0 || safe_b == 0U) return posX;
+    int64_t raw_end = posX + (int64_t)((uint64_t)safe_b * (uint64_t)wl_u) - 1LL;
+    int64_t max_sp = is_spaced ? (xfilmax - (int64_t)(wl - 1)) : xfilmax;
+    int64_t res = (raw_end < max_sp) ? raw_end : max_sp;
+    return (res > posX) ? res : posX;
 }
 
 /* W4-F8: Exact 32-bp clean chunk prefix summary for 1,024-bp parallel warp stepping.

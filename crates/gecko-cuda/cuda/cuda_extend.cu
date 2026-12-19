@@ -92,6 +92,14 @@ static __device__ __forceinline__ int warp_inclusive_sum(int val, int lane) {
     return val;
 }
 
+static __device__ __forceinline__ int warp_sum(int val) {
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        val += __shfl_xor_sync(0xFFFFFFFFU, val, off);
+    }
+    return val;
+}
+
 static __device__ __forceinline__ int warp_max(int val) {
     #pragma unroll
     for (int off = 16; off > 0; off >>= 1) {
@@ -105,7 +113,7 @@ static __device__ __forceinline__ uint64_t pack_long_seg(uint32_t seg_start, uin
     return gecko_pack_long_seg(seg_start, seg_len);
 }
 
-/* W4-F7: 1-pass O(1) parallel coalescing of sorted long segments (up to 64 x 256 = 16,384 hits).
+/* W4-F7: 1-pass O(1) parallel coalescing of sorted long segments (up to 8 x 128 = 1,024 hits).
  * Requires BOTH exact hit-index contiguity (prev_end == cur_start) AND identical (strand, diag).
  * Compiles to ~20 regs, 0 B stack, 0 spills, 0 STL/LDL on sm_75/80/86/89. */
 static __global__ __launch_bounds__(256, 4) void coalesce_long_segs_kernel(
@@ -116,8 +124,8 @@ static __global__ __launch_bounds__(256, 4) void coalesce_long_segs_kernel(
     uint64_t * __restrict__ out_segs,
     uint32_t * __restrict__ out_count
 ) {
-    static_assert(GECKO_LONG_SEG_CAP / GECKO_EXTEND_SEG_CAP == 64U,
-                  "Coalesce group width must match LONG_SEG_CAP / EXTEND_SEG_CAP");
+    constexpr uint32_t CW = GECKO_COALESCE_WIDTH;
+    static_assert((CW & (CW - 1U)) == 0U && CW >= 2U, "GECKO_COALESCE_WIDTH must be power of 2");
     uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n_long) return;
 
@@ -126,8 +134,8 @@ static __global__ __launch_bounds__(256, 4) void coalesce_long_segs_kernel(
     uint32_t l_i = (uint32_t)(seg_i & 0xFFFFFFFFULL);
     uint64_t sd_i = hit_strand_diag_tile(key_layout, hits[s_i]);
 
-    /* Non-leader inside aligned 64-entry block: absorbed by earlier leader if contiguous + same sd */
-    if (i > 0U && ((i & 63U) != 0U)) {
+    /* Non-leader inside aligned CW-entry block: absorbed by earlier leader if contiguous + same sd */
+    if (i > 0U && ((i & (CW - 1U)) != 0U)) {
         uint64_t prev = in_segs[i - 1U];
         uint32_t ps = (uint32_t)(prev >> 32);
         uint32_t pl = (uint32_t)(prev & 0xFFFFFFFFULL);
@@ -136,7 +144,7 @@ static __global__ __launch_bounds__(256, 4) void coalesce_long_segs_kernel(
         }
     }
 
-    uint32_t max_j = (i & ~63U) + 64U;
+    uint32_t max_j = (i & ~(CW - 1U)) + CW;
     if (max_j > n_long) max_j = n_long;
     uint32_t cur_end = s_i + l_i;
     for (uint32_t j = i + 1U; j < max_j; j++) {
@@ -686,6 +694,152 @@ static __device__ __forceinline__ void extend_short_impl(
     }
 }
 
+/* W4-F8b: Exact 100% lossless single-pass backward wl-block warp skip for rejected long HSPs
+ * (length > min_len && sim <= sim_th). Eliminates O(L^2) re-extension on repetitive LINE/Alu/HERV
+ * diagonals with 0 B stack and 0 B smem (exact GPU twin of gecko_rejected_skip_blocks_host). */
+template <typename PosT, typename SPosT, bool HAS_TS_PEN>
+static __device__ __forceinline__ SPosT gecko_rejected_skip_warp(
+    GpuSeqView seqX,
+    GpuSeqView seqY,
+    GpuSeqView seqY_rc,
+    const uint64_t * __restrict__ sx_bits,
+    const uint64_t * __restrict__ dy_bits,
+    uint32_t is_rev0,
+    PosT posX,
+    PosT posY,
+    SPosT xfilmax,
+    int fwd_fscoreMax,
+    int wl,
+    bool is_spaced,
+    int match_score,
+    int mismatch_penalty,
+    int transition_penalty,
+    int n_penalty,
+    int lane
+) {
+    uint32_t span = (uint32_t)(xfilmax - (SPosT)posX + (SPosT)1);
+    uint32_t wl_u = (uint32_t)wl;
+    uint32_t n_blocks = (span + wl_u - 1U) / wl_u;
+    if (n_blocks <= 1U) return (SPosT)posX;
+
+    uint32_t n_groups = (n_blocks + 31U) >> 5;
+    int running_end_s = fwd_fscoreMax;
+    int running_suf_min = INT_MAX;
+    uint32_t safe_b = n_blocks - 1U;
+
+    for (int g = (int)n_groups - 1; g >= 0; g--) {
+        uint32_t b = ((uint32_t)g << 5) + (uint32_t)lane;
+        bool active = (b < n_blocks);
+        int c_sum = 0;
+        int c_min_pref = INT_MAX;
+        int c_max_pref = 0;
+        bool hit_sep = false;
+
+        if (active) {
+            uint32_t boff = b * wl_u;
+            uint32_t blen = (span - boff < wl_u) ? (span - boff) : wl_u;
+            PosT px0 = (PosT)((SPosT)posX + (SPosT)boff);
+            PosT py0 = (PosT)((SPosT)posY + (SPosT)boff);
+            bool sx_cl = coarse_window_clean_le1024(seqX.special_bm_coarse, px0, blen);
+            bool dy_cl = coarse_window_clean_le1024(
+                is_rev0 ? seqY_rc.special_bm_coarse : seqY.special_bm_coarse, py0, blen);
+            uint64_t wx = load_32_2bit(sx_bits, px0);
+            uint64_t wy = load_32_2bit(dy_bits, py0);
+            uint32_t spx = sx_cl ? 0U : load_32_1bit(seqX.special_bm, px0);
+            uint32_t spy = dy_cl ? 0U : load_32_1bit(is_rev0 ? seqY_rc.special_bm : seqY.special_bm, py0);
+            uint32_t sp_any = spx | spy;
+
+            if (sp_any == 0U) {
+                uint64_t d64 = wx ^ wy;
+                int pref = 0;
+                #pragma unroll 1
+                for (uint32_t s = 0U; s < blen; s++) {
+                    uint32_t d = (uint32_t)(d64 & 3ULL);
+                    d64 >>= 2;
+                    if (d == 0U) {
+                        pref += match_score;
+                    } else if constexpr (HAS_TS_PEN) {
+                        pref -= (d == 2U) ? transition_penalty : mismatch_penalty;
+                    } else {
+                        pref -= mismatch_penalty;
+                    }
+                    if (pref < c_min_pref) c_min_pref = pref;
+                    if (pref > c_max_pref) c_max_pref = pref;
+                }
+                c_sum = pref;
+            } else {
+                int pref = 0;
+                #pragma unroll 1
+                for (uint32_t s = 0U; s < blen; s++) {
+                    if (((sp_any >> s) & 1U) == 0U) {
+                        uint32_t d = (uint32_t)(((wx ^ wy) >> (s << 1)) & 3ULL);
+                        if (d == 0U) {
+                            pref += match_score;
+                        } else if constexpr (HAS_TS_PEN) {
+                            pref -= (d == 2U) ? transition_penalty : mismatch_penalty;
+                        } else {
+                            pref -= mismatch_penalty;
+                        }
+                    } else {
+                        bool is_sep = false;
+                        int is_match = 0;
+                        int delta = score_special_pair<PosT, HAS_TS_PEN>(
+                            sx_bits, seqX.sep_pos, seqX.n_seps, seqX.iupac_pos, seqX.iupac_byte, seqX.n_iupac,
+                            px0 + (PosT)s, ((spx >> s) & 1U) != 0U,
+                            dy_bits,
+                            is_rev0 ? seqY_rc.sep_pos    : seqY.sep_pos,
+                            is_rev0 ? seqY_rc.n_seps     : seqY.n_seps,
+                            is_rev0 ? seqY_rc.iupac_pos  : seqY.iupac_pos,
+                            is_rev0 ? seqY_rc.iupac_byte : seqY.iupac_byte,
+                            is_rev0 ? seqY_rc.n_iupac    : seqY.n_iupac,
+                            py0 + (PosT)s, ((spy >> s) & 1U) != 0U,
+                            match_score, mismatch_penalty, transition_penalty, n_penalty, is_sep, is_match);
+                        if (is_sep) { hit_sep = true; break; }
+                        pref += delta;
+                    }
+                    if (pref < c_min_pref) c_min_pref = pref;
+                    if (pref > c_max_pref) c_max_pref = pref;
+                }
+                c_sum = pref;
+            }
+        }
+
+        if (__ballot_sync(0xFFFFFFFFU, hit_sep) != 0U) return (SPosT)posX;
+
+        int incl_sum = warp_inclusive_sum(c_sum, lane);
+        int blk_total = __shfl_sync(0xFFFFFFFFU, incl_sum, 31);
+        int blk_start_s = running_end_s - blk_total;
+        int enter_s = blk_start_s + (incl_sum - c_sum);
+        int c_min = active ? (enter_s + c_min_pref) : INT_MAX;
+        int c_max = active ? (enter_s + c_max_pref) : INT_MIN;
+
+        int suf_min = c_min;
+        #pragma unroll
+        for (int step = 1; step < 32; step <<= 1) {
+            int other = __shfl_down_sync(0xFFFFFFFFU, suf_min, step);
+            if (lane + step < 32 && other < suf_min) suf_min = other;
+        }
+        if (running_suf_min < suf_min) suf_min = running_suf_min;
+
+        int next_sm_down = __shfl_down_sync(0xFFFFFFFFU, suf_min, 1);
+        int next_sm = (lane < 31) ? next_sm_down : running_suf_min;
+        bool bad = (b + 1U < n_blocks) && !(c_min > 0 && c_max <= next_sm);
+        uint32_t bad_mask = __ballot_sync(0xFFFFFFFFU, bad);
+        if (bad_mask != 0U) {
+            safe_b = ((uint32_t)g << 5) + (uint32_t)(__ffs(bad_mask) - 1);
+        }
+
+        running_end_s = blk_start_s;
+        running_suf_min = __shfl_sync(0xFFFFFFFFU, suf_min, 0);
+    }
+
+    if (running_end_s != 0 || safe_b == 0U) return (SPosT)posX;
+    SPosT raw_end = (SPosT)posX + (SPosT)(safe_b * wl_u) - (SPosT)1;
+    SPosT max_sp = is_spaced ? (xfilmax - (SPosT)(wl - 1)) : xfilmax;
+    SPosT res = (raw_end < max_sp) ? raw_end : max_sp;
+    return (res > (SPosT)posX) ? res : (SPosT)posX;
+}
+
 template <typename PosT, typename SPosT, bool HAS_TS_PEN>
 static __device__ __forceinline__ void extend_long_warp_impl(
     const uint64_t * __restrict__ hits,
@@ -820,6 +974,33 @@ static __device__ __forceinline__ void extend_long_warp_impl(
                                 fscoreMax = fscore;
                                 xfilmax = xfil + off + (SPosT)1023;
                                 maxIdent = nIdent;
+                            }
+                            off += (SPosT)1024;
+                            continue;
+                        }
+
+                        /* Fast-path B: 1,024-bp clean coalesced popcnt decay tail (1 popcnt/lane, 0 loops) */
+                        int max_pen = HAS_TS_PEN
+                            ? ((transition_penalty > mismatch_penalty) ? transition_penalty : mismatch_penalty)
+                            : mismatch_penalty;
+                        if ((int64_t)fscore >= 1024LL * (int64_t)max_pen &&
+                            (int64_t)fscore <= (int64_t)fscoreMax - 1024LL * (int64_t)match_score) {
+                            if constexpr (HAS_TS_PEN) {
+                                int l_ts = __popcll(((d64 >> 1) & ~d64) & 0x5555555555555555ULL);
+                                int l_tv = __popcll(d64 & 0x5555555555555555ULL);
+                                int total_ts = warp_sum(l_ts);
+                                int total_tv = warp_sum(l_tv);
+                                int total_matches = 1024 - total_ts - total_tv;
+                                fscore += total_matches * match_score
+                                        - total_ts * transition_penalty
+                                        - total_tv * mismatch_penalty;
+                                nIdent += total_matches;
+                            } else {
+                                int l_mm = __popcll((d64 | (d64 >> 1)) & 0x5555555555555555ULL);
+                                int total_mm = warp_sum(l_mm);
+                                int total_matches = 1024 - total_mm;
+                                fscore += total_matches * match_score - total_mm * mismatch_penalty;
+                                nIdent += total_matches;
                             }
                             off += (SPosT)1024;
                             continue;
@@ -962,6 +1143,7 @@ static __device__ __forceinline__ void extend_long_warp_impl(
         }
 
         /* ---- Backward Extension: Coalesced 1,024-bp + 32-bp Warp Stepping (rlane = 31 - lane) ---- */
+        const int fwd_fscoreMax = fscoreMax;
         SPosT xfilmax2 = (SPosT)posX;
         {
             SPosT xfil2 = (SPosT)posX - (SPosT)1;
@@ -1006,6 +1188,33 @@ static __device__ __forceinline__ void extend_long_warp_impl(
                                     fscoreMax = fscore;
                                     xfilmax2 = xfil2 - off - (SPosT)1023;
                                     maxIdent = nIdent;
+                                }
+                                off += (SPosT)1024;
+                                continue;
+                            }
+
+                            /* Fast-path B: 1,024-bp clean coalesced popcnt decay tail (order-independent!) */
+                            int max_pen = HAS_TS_PEN
+                                ? ((transition_penalty > mismatch_penalty) ? transition_penalty : mismatch_penalty)
+                                : mismatch_penalty;
+                            if ((int64_t)fscore >= 1024LL * (int64_t)max_pen &&
+                                (int64_t)fscore <= (int64_t)fscoreMax - 1024LL * (int64_t)match_score) {
+                                if constexpr (HAS_TS_PEN) {
+                                    int l_ts = __popcll(((d64 >> 1) & ~d64) & 0x5555555555555555ULL);
+                                    int l_tv = __popcll(d64 & 0x5555555555555555ULL);
+                                    int total_ts = warp_sum(l_ts);
+                                    int total_tv = warp_sum(l_tv);
+                                    int total_matches = 1024 - total_ts - total_tv;
+                                    fscore += total_matches * match_score
+                                            - total_ts * transition_penalty
+                                            - total_tv * mismatch_penalty;
+                                    nIdent += total_matches;
+                                } else {
+                                    int l_mm = __popcll((d64 | (d64 >> 1)) & 0x5555555555555555ULL);
+                                    int total_mm = warp_sum(l_mm);
+                                    int total_matches = 1024 - total_mm;
+                                    fscore += total_matches * match_score - total_mm * mismatch_penalty;
+                                    nIdent += total_matches;
                                 }
                                 off += (SPosT)1024;
                                 continue;
@@ -1211,6 +1420,22 @@ static __device__ __forceinline__ void extend_long_warp_impl(
                     covered_min_x = new_min;
                 } else if (new_cov == covered_x && new_min < covered_min_x) {
                     covered_min_x = new_min;
+                }
+            } else if (!accepted_i && seed_cov_state == 2U && (!is_spaced || spaced_prefix_nonneg) &&
+                       fwd_fscoreMax > 0 && (m + 1U < seg_len)) {
+                SPosT max_sp = is_spaced ? (xfilmax - (SPosT)(wl - 1)) : xfilmax;
+                SPosT next_x = (SPosT)(PosT)(key_layout.min_x + (hits[seg_start + m + 1U] & (uint64_t)key_layout.x_mask));
+                if (next_x <= max_sp && max_sp > (SPosT)posX) {
+                    SPosT skip_x = gecko_rejected_skip_warp<PosT, SPosT, HAS_TS_PEN>(
+                        seqX, seqY, seqY_rc, sx_bits, dy_bits, is_rev0,
+                        posX, posY, xfilmax, fwd_fscoreMax, wl, is_spaced,
+                        match_score, mismatch_penalty, transition_penalty, n_penalty, lane);
+                    if (skip_x > covered_x) {
+                        covered_x = skip_x;
+                        covered_min_x = (SPosT)0;
+                    } else if (skip_x == covered_x) {
+                        covered_min_x = (SPosT)0;
+                    }
                 }
             }
         } else if (seed_cov_state != 0U) {

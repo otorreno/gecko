@@ -7,3 +7,11 @@ Cargo.lock
 results/
 intermediateFiles/
 .DS_Store
+.venv/
+__pycache__/
+*.pyc
+crates/gecko-py/target/
+crates/gecko-py/Cargo.lock
+crates/gecko-py/python/**/*.so
+crates/gecko-py/python/**/*.pyd
+.pytest_cache/

@@ -71,6 +71,9 @@ enum Commands {
 
     /// Print summary statistics for a .frags, .csv, or .gidx file.
     Stats(StatsArgs),
+
+    /// Chain HSPs into Conserved Synteny Blocks (CSBs) and classify structural rearrangements.
+    Synteny(SyntenyArgs),
 }
 
 #[derive(Parser)]
@@ -556,6 +559,50 @@ struct StatsArgs {
     json: bool,
 }
 
+#[derive(Parser)]
+struct SyntenyArgs {
+    /// Input .frags or .csv file containing HSPs.
+    input: PathBuf,
+
+    /// Query FASTA (or .fa.gz) used to produce the fragments.
+    query: PathBuf,
+
+    /// Reference FASTA (or .fa.gz) used to produce the fragments.
+    reference: PathBuf,
+
+    /// Output JSON path for chained synteny blocks and classified structural events.
+    #[arg(short = 'o', long)]
+    output: PathBuf,
+
+    /// Optional path to write block-annotated .frags output (populating `Fragment::block`).
+    #[arg(long)]
+    out_frags: Option<PathBuf>,
+
+    /// Maximum query gap (bp) between chained HSPs in a synteny block.
+    #[arg(long, default_value_t = 50_000)]
+    max_gap_x: u64,
+
+    /// Maximum target gap (bp) between chained HSPs in a synteny block.
+    #[arg(long, default_value_t = 50_000)]
+    max_gap_y: u64,
+
+    /// Maximum diagonal drift |dq - dt| (bp) between chained HSPs.
+    #[arg(long, default_value_t = 25_000)]
+    max_diag_drift: u64,
+
+    /// Minimum cumulative raw score per synteny block.
+    #[arg(long, default_value_t = 200)]
+    min_chain_score: u64,
+
+    /// Minimum cumulative aligned bases per synteny block.
+    #[arg(long, default_value_t = 80)]
+    min_chain_bases: u64,
+
+    /// Breakpoint window length in bp (defaults to AlphaGenome 1 Mb = 1,048,576 bp).
+    #[arg(long, default_value_t = gecko_core::DEFAULT_BREAKPOINT_WINDOW_BP)]
+    window_size: u64,
+}
+
 fn main() -> Result<()> {
     let cli = Cli::parse();
 
@@ -579,6 +626,7 @@ fn main() -> Result<()> {
         Commands::Plot(args) => cmd_plot(args),
         Commands::AllVsAll(args) => cmd_all_vs_all(args),
         Commands::Stats(args) => cmd_stats(args),
+        Commands::Synteny(args) => cmd_synteny(args),
     }
 }
 
@@ -2231,6 +2279,50 @@ fn cmd_plot(args: PlotArgs) -> Result<()> {
         fragments.len(),
         opts.width,
         opts.height,
+        t0.elapsed().as_secs_f64(),
+        args.output.display()
+    );
+    Ok(())
+}
+
+fn cmd_synteny(args: SyntenyArgs) -> Result<()> {
+    let t0 = Instant::now();
+    let mut ff = load_frags_or_csv(&args.input)?;
+    let (query, reference) = Genome::load_pair_parallel(&args.query, &args.reference)?;
+    let cfg = gecko_core::SyntenyConfig {
+        max_gap_x: args.max_gap_x,
+        max_gap_y: args.max_gap_y,
+        max_diag_drift: args.max_diag_drift,
+        min_chain_score: args.min_chain_score,
+        min_chain_bases: args.min_chain_bases,
+        breakpoint_window_size: args.window_size,
+        ..Default::default()
+    };
+    let syn = gecko_core::chain_synteny(&ff.fragments, &query, &reference, &cfg);
+    if let Some(parent) = args.output.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)?;
+    }
+    let json = serde_json::to_string_pretty(&syn)?;
+    std::fs::write(&args.output, json)?;
+    if let Some(ref frags_out) = args.out_frags {
+        syn.apply_blocks_to_fragments(&mut ff.fragments);
+        if let Some(parent) = frags_out.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent)?;
+        }
+        write_frags_path(frags_out, ff.x_total, ff.y_total, &ff.fragments)?;
+    }
+    let primary_cnt = syn.blocks.iter().filter(|b| b.is_primary).count();
+    eprintln!(
+        "Chained {} fragments -> {} synteny blocks ({} primary, {} secondary) and {} structural events in {:.3}s -> {}",
+        ff.fragments.len(),
+        syn.blocks.len(),
+        primary_cnt,
+        syn.blocks.len() - primary_cnt,
+        syn.events.len(),
         t0.elapsed().as_secs_f64(),
         args.output.display()
     );

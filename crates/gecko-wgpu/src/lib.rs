@@ -31,20 +31,20 @@ pub fn probe_wgpu(allow_software: bool) -> std::result::Result<WgpuAdapterInfo, 
     })
 }
 
-/// GPU-resident prepared reference index and compiled WGPU pipelines reusable across queries.
-pub struct WgpuPreparedRef<'a> {
+struct WgpuPreparedRefInner<R: std::borrow::Borrow<Genome>> {
     ctx: WgpuContext,
     prep: PreparedWgpuRef,
-    reference: &'a Genome,
+    reference: R,
     ref_rc: Option<Genome>,
 }
 
-impl<'a> WgpuPreparedRef<'a> {
-    pub fn build(
-        reference: &'a Genome,
+impl<R: std::borrow::Borrow<Genome>> WgpuPreparedRefInner<R> {
+    fn build(
+        reference: R,
         config: &CompareConfig,
         allow_software: bool,
     ) -> Result<(Self, WgpuAdapterInfo)> {
+        let ref_g = reference.borrow();
         config.validate()?;
         if !(8..=32).contains(&config.word_length) {
             return Err(GeckoError::InvalidParameter(format!(
@@ -52,7 +52,7 @@ impl<'a> WgpuPreparedRef<'a> {
                 config.word_length
             )));
         }
-        if reference.seq.len >= (1usize << 31) {
+        if ref_g.seq.len >= (1usize << 31) {
             return Err(GeckoError::InvalidParameter(
                 "WGPU backend requires reference < 2.14 Gb".into(),
             ));
@@ -70,19 +70,19 @@ impl<'a> WgpuPreparedRef<'a> {
             rayon::join(
                 || {
                     WgpuRefIndex::build(
-                        reference,
+                        ref_g,
                         config.word_length,
                         spaced_mask,
                         config.freq_limit as u32,
                         config.soft_mask,
                     )
                 },
-                || Some(reference.reverse_complement()),
+                || Some(ref_g.reverse_complement()),
             )
         } else {
             (
                 WgpuRefIndex::build(
-                    reference,
+                    ref_g,
                     config.word_length,
                     spaced_mask,
                     config.freq_limit as u32,
@@ -94,7 +94,7 @@ impl<'a> WgpuPreparedRef<'a> {
 
         let prep = ctx
             .prepare_ref(
-                reference,
+                ref_g,
                 ref_rc.as_ref(),
                 &idx,
                 config.word_length as u32,
@@ -115,7 +115,8 @@ impl<'a> WgpuPreparedRef<'a> {
         ))
     }
 
-    pub fn query(&self, query: &Genome, config: &CompareConfig) -> Result<CompareResult> {
+    fn query(&self, query: &Genome, config: &CompareConfig) -> Result<CompareResult> {
+        let ref_g = self.reference.borrow();
         config.validate()?;
         if query.seq.len >= (1usize << 31) {
             return Err(GeckoError::InvalidParameter(
@@ -126,7 +127,7 @@ impl<'a> WgpuPreparedRef<'a> {
         let min_len = if config.fixed_length {
             config.min_length
         } else {
-            let shorter = query.total_bases.min(self.reference.total_bases);
+            let shorter = query.total_bases.min(ref_g.total_bases);
             ((shorter as f64) * (config.min_length as f64 / 100.0)) as u64
         };
 
@@ -144,7 +145,7 @@ impl<'a> WgpuPreparedRef<'a> {
         let mut frags_f = Vec::new();
         let mut frags_r = Vec::new();
         let mut coverage = CoverageMatrix::new();
-        let n_seqs_y = self.reference.num_records() as u64;
+        let n_seqs_y = ref_g.num_records() as u64;
         let match_sc = config.scoring.match_score as f64;
 
         for gf in &gpu_stats.raw_frags {
@@ -155,7 +156,7 @@ impl<'a> WgpuPreparedRef<'a> {
                     .as_ref()
                     .map_or(0, |rc| rc.seq_index_for_data_pos(gf.y_start as u64) as u64)
             } else {
-                self.reference.seq_index_for_data_pos(gf.y_start as u64) as u64
+                ref_g.seq_index_for_data_pos(gf.y_start as u64) as u64
             };
             let length = (gf.x_end - gf.x_start + 1) as u64;
             let sim = ((gf.score as f64) * 100.0 / ((length as f64) * match_sc)) as f32;
@@ -211,6 +212,76 @@ impl<'a> WgpuPreparedRef<'a> {
             coverage,
             stats,
         })
+    }
+}
+
+/// GPU-resident prepared reference index and compiled WGPU pipelines reusable across queries.
+pub struct WgpuPreparedRef<'a> {
+    inner: WgpuPreparedRefInner<&'a Genome>,
+}
+
+impl<'a> WgpuPreparedRef<'a> {
+    pub fn build(
+        reference: &'a Genome,
+        config: &CompareConfig,
+        allow_software: bool,
+    ) -> Result<(Self, WgpuAdapterInfo)> {
+        let (inner, info) = WgpuPreparedRefInner::build(reference, config, allow_software)?;
+        Ok((Self { inner }, info))
+    }
+
+    pub fn query(&self, query: &Genome, config: &CompareConfig) -> Result<CompareResult> {
+        self.inner.query(query, config)
+    }
+}
+
+/// `'static` GPU-resident WGPU prepared reference owning an `Arc<Genome>` for Python/FFI handles.
+pub struct WgpuOwnedPreparedRef {
+    inner: WgpuPreparedRefInner<std::sync::Arc<Genome>>,
+}
+
+impl WgpuOwnedPreparedRef {
+    pub fn build(
+        reference: std::sync::Arc<Genome>,
+        config: &CompareConfig,
+        allow_software: bool,
+    ) -> Result<(Self, WgpuAdapterInfo)> {
+        let (inner, info) = WgpuPreparedRefInner::build(reference, config, allow_software)?;
+        Ok((Self { inner }, info))
+    }
+
+    pub fn reference(&self) -> &Genome {
+        self.inner.reference.as_ref()
+    }
+
+    pub fn query(&self, query: &Genome, config: &CompareConfig) -> Result<CompareResult> {
+        self.inner.query(query, config)
+    }
+
+    /// Query a batch of in-memory DNA windows `(locus_id, ascii_dna_bytes)` against this
+    /// GPU-resident WGPU reference index with zero FASTA disk I/O.
+    pub fn query_loci_batch<S, B>(
+        &self,
+        loci: &[(S, B)],
+        species: &gecko_core::SpeciesRegistry,
+        config: &CompareConfig,
+    ) -> Result<gecko_core::BatchQueryResult>
+    where
+        S: AsRef<str>,
+        B: AsRef<[u8]>,
+    {
+        let query = Genome::from_records(
+            "wgpu_locus_batch",
+            loci.iter().map(|(id, seq)| (id.as_ref(), seq.as_ref())),
+        );
+        let res = self.query(&query, config)?;
+        Ok(gecko_core::partition_batch_result(
+            query,
+            res,
+            self.reference(),
+            species,
+            loci.len(),
+        ))
     }
 }
 

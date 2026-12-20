@@ -1,3 +1,4 @@
+pub mod batch;
 pub mod error;
 pub mod extend;
 pub mod formats;
@@ -11,7 +12,14 @@ pub mod ref_index;
 pub mod seq;
 pub mod spaced;
 pub mod stream;
+pub mod synteny;
 
+pub use batch::{
+    BatchQueryResult, CoSyntenyConfig, CoSyntenyTensors, LocusHit, PreparedReference,
+    SpeciesRegistry, SpeciesSynteny, build_multi_species_genome_from_records,
+    chain_synteny_by_species, compute_co_synteny_tensors, compute_diamond_insulation,
+    load_multi_species_genome_from_fastas, partition_batch_result,
+};
 pub use error::{GeckoError, Result};
 pub use extend::{CoverageMatrix, ExtendOptions, Scoring};
 pub use formats::Fragment;
@@ -27,3 +35,8 @@ pub use ref_index::{PosStrandVec, RefIndex};
 pub use seq::{Genome, PackedSeq, SeqRecord};
 pub use spaced::SpacedSeed;
 pub use stream::compare_streaming_with_coverage;
+pub use synteny::{
+    ContactRuptureSummary, CoordinateMap, DEFAULT_BREAKPOINT_WINDOW_BP, EventKind, MappedPoint,
+    StructuralEvent, SyntenyBlock, SyntenyConfig, SyntenyResult, centered_window, chain_synteny,
+    summarize_contact_rupture,
+};

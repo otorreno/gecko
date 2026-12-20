@@ -993,14 +993,14 @@ mod ffi {
         config: &CompareConfig,
         raw: &mut GeckoCudaResult,
     ) -> CompareResult {
-        let (mut fragments, forward_fragments, reverse_fragments) =
-            if !raw.frags.is_null() && raw.n_frags > 0 {
-                let slice =
-                    unsafe { std::slice::from_raw_parts_mut(raw.frags, raw.n_frags as usize) };
-                finalize_gpu_frags_slice(query, reference, config, slice)
-            } else {
-                (Vec::new(), 0, 0)
-            };
+        let (mut fragments, forward_fragments, reverse_fragments) = if !raw.frags.is_null()
+            && raw.n_frags > 0
+        {
+            let slice = unsafe { std::slice::from_raw_parts_mut(raw.frags, raw.n_frags as usize) };
+            finalize_gpu_frags_slice(query, reference, config, slice)
+        } else {
+            (Vec::new(), 0, 0)
+        };
 
         // W4-F7: Free C raw.frags immediately BEFORE optional reverse re-sort & coverage scoring.
         if !raw.frags.is_null() {
@@ -1037,23 +1037,21 @@ mod ffi {
         }
     }
 
-    pub struct PreparedRefInner<'a> {
+    pub struct PreparedRefInner<R: std::borrow::Borrow<Genome>> {
         handle: RefGuard,
-        reference: &'a Genome,
+        reference: R,
         soft_mask: bool,
         is_minimizer: bool,
         concurrent_safe: bool,
         multi_slab_mu: Mutex<()>,
     }
 
-    impl<'a> PreparedRefInner<'a> {
-        pub fn build(
-            reference: &'a Genome,
-            config: &CompareConfig,
-        ) -> Result<(Self, CudaDeviceInfo)> {
+    impl<R: std::borrow::Borrow<Genome>> PreparedRefInner<R> {
+        pub fn build(reference: R, config: &CompareConfig) -> Result<(Self, CudaDeviceInfo)> {
+            let ref_g = reference.borrow();
             let prof = gecko_core::profile_enabled();
             validate_cuda_config(config)?;
-            if (reference.seq.len as u64) >= MAX_CUDA_SEQ_LEN {
+            if (ref_g.seq.len as u64) >= MAX_CUDA_SEQ_LEN {
                 return Err(GeckoError::InvalidParameter(
                     "CUDA backend requires reference < 137 Gb".into(),
                 ));
@@ -1063,7 +1061,7 @@ mod ffi {
             let probe_ms = t_probe.map_or(0.0, |t| t.elapsed().as_secs_f64() * 1000.0);
 
             let t_view = prof.then(Instant::now);
-            let ref_view = HostPackedView::new(reference, config.soft_mask);
+            let ref_view = HostPackedView::new(ref_g, config.soft_mask);
             let ref_ffi = ref_view.as_ffi();
             let view_ref_ms = t_view.map_or(0.0, |t| t.elapsed().as_secs_f64() * 1000.0);
 
@@ -1096,6 +1094,10 @@ mod ffi {
             ))
         }
 
+        pub fn reference(&self) -> &Genome {
+            self.reference.borrow()
+        }
+
         pub fn supports_concurrent_queries(&self) -> bool {
             self.concurrent_safe
         }
@@ -1107,7 +1109,8 @@ mod ffi {
         ) -> Result<RawResultInner> {
             let prof = gecko_core::profile_enabled();
             validate_cuda_config(config)?;
-            if self.is_minimizer && (config.two_hit_window.is_some() || config.max_transitions > 0) {
+            if self.is_minimizer && (config.two_hit_window.is_some() || config.max_transitions > 0)
+            {
                 return Err(GeckoError::InvalidParameter(
                     "cannot query a minimizer CudaPreparedRef with --two-hit or --transitions"
                         .into(),
@@ -1121,7 +1124,7 @@ mod ffi {
             let min_len = if config.fixed_length {
                 config.min_length
             } else {
-                let shorter = query.total_bases.min(self.reference.total_bases);
+                let shorter = query.total_bases.min(self.reference.borrow().total_bases);
                 ((shorter as f64) * (config.min_length as f64 / 100.0)) as u64
             };
             let cuda_cfg = GeckoCudaConfig::from_compare_config(config, min_len);
@@ -1159,7 +1162,8 @@ mod ffi {
         ) -> Result<RawResultInner> {
             let prof = gecko_core::profile_enabled();
             validate_cuda_config(config)?;
-            if self.is_minimizer && (config.two_hit_window.is_some() || config.max_transitions > 0) {
+            if self.is_minimizer && (config.two_hit_window.is_some() || config.max_transitions > 0)
+            {
                 return Err(GeckoError::InvalidParameter(
                     "cannot query a minimizer CudaPreparedRef with --two-hit or --transitions"
                         .into(),
@@ -1173,7 +1177,7 @@ mod ffi {
             let min_len = if config.fixed_length {
                 config.min_length
             } else {
-                let shorter = query.total_bases.min(self.reference.total_bases);
+                let shorter = query.total_bases.min(self.reference.borrow().total_bases);
                 ((shorter as f64) * (config.min_length as f64 / 100.0)) as u64
             };
             let cuda_cfg = GeckoCudaConfig::from_compare_config(config, min_len);
@@ -1206,7 +1210,7 @@ mod ffi {
 
         pub fn query(&mut self, query: &Genome, config: &CompareConfig) -> Result<CompareResult> {
             let raw = self.query_raw(query, config)?;
-            Ok(raw.finalize(query, self.reference, config))
+            Ok(raw.finalize(query, self.reference.borrow(), config))
         }
 
         pub fn query_with_ctx_raw(
@@ -1217,7 +1221,8 @@ mod ffi {
         ) -> Result<RawResultInner> {
             let prof = gecko_core::profile_enabled();
             validate_cuda_config(config)?;
-            if self.is_minimizer && (config.two_hit_window.is_some() || config.max_transitions > 0) {
+            if self.is_minimizer && (config.two_hit_window.is_some() || config.max_transitions > 0)
+            {
                 return Err(GeckoError::InvalidParameter(
                     "cannot query a minimizer CudaPreparedRef with --two-hit or --transitions"
                         .into(),
@@ -1231,7 +1236,7 @@ mod ffi {
             let min_len = if config.fixed_length {
                 config.min_length
             } else {
-                let shorter = query.total_bases.min(self.reference.total_bases);
+                let shorter = query.total_bases.min(self.reference.borrow().total_bases);
                 ((shorter as f64) * (config.min_length as f64 / 100.0)) as u64
             };
             let cuda_cfg = GeckoCudaConfig::from_compare_config(config, min_len);
@@ -1284,7 +1289,7 @@ mod ffi {
             config: &CompareConfig,
         ) -> Result<CompareResult> {
             let raw = self.query_with_ctx_raw(ctx, query, config)?;
-            Ok(raw.finalize(query, self.reference, config))
+            Ok(raw.finalize(query, self.reference.borrow(), config))
         }
     }
 
@@ -1586,7 +1591,7 @@ impl CudaQueryContext {
 /// arbitrarily many query genomes without rebuilding the GPU index.
 pub struct CudaPreparedRef<'a> {
     #[cfg(has_cuda_kernels)]
-    inner: ffi::PreparedRefInner<'a>,
+    inner: ffi::PreparedRefInner<&'a Genome>,
     #[cfg(not(has_cuda_kernels))]
     _marker: std::marker::PhantomData<&'a Genome>,
 }
@@ -1722,6 +1727,147 @@ impl<'a> CudaPreparedRef<'a> {
                 "CUDA backend not compiled in (rebuild with `--features cuda`)".into(),
             ))
         }
+    }
+
+    /// Query a batch of in-memory DNA windows `(locus_id, ascii_dna_bytes)` against this
+    /// VRAM-resident reference index in a single GPU pass with zero FASTA disk I/O.
+    pub fn query_loci_batch<S, B>(
+        &mut self,
+        loci: &[(S, B)],
+        reference: &Genome,
+        species: &gecko_core::SpeciesRegistry,
+        config: &CompareConfig,
+    ) -> Result<gecko_core::BatchQueryResult>
+    where
+        S: AsRef<str>,
+        B: AsRef<[u8]>,
+    {
+        let query = Genome::from_records(
+            "cuda_locus_batch",
+            loci.iter().map(|(id, seq)| (id.as_ref(), seq.as_ref())),
+        );
+        let res = self.query(&query, config)?;
+        Ok(gecko_core::partition_batch_result(
+            query,
+            res,
+            reference,
+            species,
+            loci.len(),
+        ))
+    }
+}
+
+/// `'static` VRAM-resident prepared CUDA reference owning an `Arc<Genome>` for Python/FFI handles.
+pub struct CudaOwnedPreparedRef {
+    #[cfg(has_cuda_kernels)]
+    inner: ffi::PreparedRefInner<std::sync::Arc<Genome>>,
+    #[cfg(not(has_cuda_kernels))]
+    reference: std::sync::Arc<Genome>,
+}
+
+impl CudaOwnedPreparedRef {
+    /// Upload `reference` to VRAM and build its canonical GPU Hash-CSR index once.
+    pub fn build(
+        reference: std::sync::Arc<Genome>,
+        config: &CompareConfig,
+    ) -> Result<(Self, CudaDeviceInfo)> {
+        #[cfg(has_cuda_kernels)]
+        {
+            let (inner, info) = ffi::PreparedRefInner::build(reference, config)?;
+            Ok((Self { inner }, info))
+        }
+        #[cfg(not(has_cuda_kernels))]
+        {
+            let _ = (reference, config);
+            Err(gecko_core::error::GeckoError::InvalidParameter(
+                "CUDA backend not compiled in (rebuild with `--features cuda`)".into(),
+            ))
+        }
+    }
+
+    /// Borrow the underlying host reference genome metadata.
+    pub fn reference(&self) -> &Genome {
+        #[cfg(has_cuda_kernels)]
+        {
+            self.inner.reference()
+        }
+        #[cfg(not(has_cuda_kernels))]
+        {
+            self.reference.as_ref()
+        }
+    }
+
+    /// Returns `true` when the reference index is safe for lock-free concurrent queries.
+    pub fn supports_concurrent_queries(&self) -> bool {
+        #[cfg(has_cuda_kernels)]
+        {
+            self.inner.supports_concurrent_queries()
+        }
+        #[cfg(not(has_cuda_kernels))]
+        {
+            false
+        }
+    }
+
+    /// Query `query` against the VRAM-resident reference index.
+    pub fn query(&mut self, query: &Genome, config: &CompareConfig) -> Result<CompareResult> {
+        #[cfg(has_cuda_kernels)]
+        {
+            self.inner.query(query, config)
+        }
+        #[cfg(not(has_cuda_kernels))]
+        {
+            let _ = (query, config);
+            Err(gecko_core::error::GeckoError::InvalidParameter(
+                "CUDA backend not compiled in (rebuild with `--features cuda`)".into(),
+            ))
+        }
+    }
+
+    /// Concurrent multi-stream query against this shared VRAM-resident reference index.
+    pub fn query_with_ctx(
+        &self,
+        ctx: &mut CudaQueryContext,
+        query: &Genome,
+        config: &CompareConfig,
+    ) -> Result<CompareResult> {
+        #[cfg(has_cuda_kernels)]
+        {
+            self.inner.query_with_ctx(&mut ctx.inner, query, config)
+        }
+        #[cfg(not(has_cuda_kernels))]
+        {
+            let _ = (ctx, query, config);
+            Err(gecko_core::error::GeckoError::InvalidParameter(
+                "CUDA backend not compiled in (rebuild with `--features cuda`)".into(),
+            ))
+        }
+    }
+
+    /// Query a batch of in-memory DNA windows `(locus_id, ascii_dna_bytes)` against this
+    /// VRAM-resident reference index in a single GPU pass with zero FASTA disk I/O.
+    pub fn query_loci_batch<S, B>(
+        &mut self,
+        loci: &[(S, B)],
+        species: &gecko_core::SpeciesRegistry,
+        config: &CompareConfig,
+    ) -> Result<gecko_core::BatchQueryResult>
+    where
+        S: AsRef<str>,
+        B: AsRef<[u8]>,
+    {
+        let query = Genome::from_records(
+            "cuda_locus_batch",
+            loci.iter().map(|(id, seq)| (id.as_ref(), seq.as_ref())),
+        );
+        let res = self.query(&query, config)?;
+        Ok(gecko_core::partition_batch_result(
+            query,
+            res,
+            self.reference(),
+            species,
+            loci.len(),
+        ))
     }
 }
 
@@ -5364,11 +5510,8 @@ int main() {
             eprintln!("skipping {test_name} (g++ not installed)");
             return;
         }
-        let tmp_dir = std::env::temp_dir().join(format!(
-            "gecko_w4_m3_{}_{}",
-            test_name,
-            std::process::id()
-        ));
+        let tmp_dir =
+            std::env::temp_dir().join(format!("gecko_w4_m3_{}_{}", test_name, std::process::id()));
         let _ = std::fs::remove_dir_all(&tmp_dir);
         std::fs::create_dir_all(&tmp_dir).expect("create temp dir");
         struct Cleanup(std::path::PathBuf);
@@ -6887,14 +7030,49 @@ int main() {
             let y1 = rc_starts[1] + 100;
             let raw = vec![
                 // Record 0 (seq_y_buf=0 -> seq_y=2), diag=0
-                GpuFrag { x_start: y0, y_start: y0, length: 150, ident: 140, score: 560, flags: 1 },
+                GpuFrag {
+                    x_start: y0,
+                    y_start: y0,
+                    length: 150,
+                    ident: 140,
+                    score: 560,
+                    flags: 1,
+                },
                 // Contained inside above -> must be dropped
-                GpuFrag { x_start: y0 + 10, y_start: y0 + 10, length: 80, ident: 75, score: 300, flags: 1 },
+                GpuFrag {
+                    x_start: y0 + 10,
+                    y_start: y0 + 10,
+                    length: 80,
+                    ident: 75,
+                    score: 300,
+                    flags: 1,
+                },
                 // Record 1 (seq_y_buf=1 -> seq_y=1), SAME diag=0, SAME seq_x=0! Must NOT be dropped, and sorts BEFORE seq_y=2!
-                GpuFrag { x_start: y1, y_start: y1, length: 150, ident: 145, score: 580, flags: 1 },
+                GpuFrag {
+                    x_start: y1,
+                    y_start: y1,
+                    length: 150,
+                    ident: 145,
+                    score: 580,
+                    flags: 1,
+                },
                 // Forward strand pair across records
-                GpuFrag { x_start: 50, y_start: 50, length: 120, ident: 110, score: 440, flags: 0 },
-                GpuFrag { x_start: 50, y_start: 50, length: 120, ident: 112, score: 448, flags: 0 },
+                GpuFrag {
+                    x_start: 50,
+                    y_start: 50,
+                    length: 120,
+                    ident: 110,
+                    score: 440,
+                    flags: 0,
+                },
+                GpuFrag {
+                    x_start: 50,
+                    y_start: 50,
+                    length: 120,
+                    ident: 112,
+                    score: 448,
+                    flags: 0,
+                },
             ];
             let (exp_frags, exp_nf, exp_nr) = oracle_finalize(&q, &r, &cfg, &raw);
             assert_eq!(exp_nf, 1);
@@ -7645,7 +7823,10 @@ int main() {
     return 0;
 }
 "#;
-        run_cpp_asan_ubsan_test("w4_direct_l2_partition_and_sticky_tile_halving_parity", cpp_src);
+        run_cpp_asan_ubsan_test(
+            "w4_direct_l2_partition_and_sticky_tile_halving_parity",
+            cpp_src,
+        );
     }
 
     #[test]
@@ -8113,7 +8294,3 @@ int main() {
         run_cpp_asan_ubsan_test("w5_l2_direct_coalesced_probe_and_short_cap_parity", cpp_src);
     }
 }
-
-
-
-

@@ -1,0 +1,27 @@
+[package]
+name = "gecko-py"
+version = "2.0.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+description = "Zero-copy Python/NumPy/Arrow bindings for GECKO 2 (batch locus queries, synteny/SV chaining, 1D/2D track warping, and Evo-AlphaGenome co-synteny tensors)"
+
+[lib]
+name = "_gecko_py"
+crate-type = ["cdylib"]
+
+[features]
+default = []
+cuda-stub = ["dep:gecko-cuda"]
+cuda = ["cuda-stub", "gecko-cuda/cuda-native"]
+wgpu = ["dep:gecko-wgpu"]
+gpu = ["cuda", "wgpu"]
+
+[dependencies]
+gecko-core = { path = "../gecko-core" }
+gecko-cuda = { path = "../gecko-cuda", optional = true }
+gecko-wgpu = { path = "../gecko-wgpu", optional = true }
+numpy = "0.24"
+pyo3 = { version = "0.24", features = ["extension-module"] }
+
+[profile.release]
+opt-level = 3

@@ -85,6 +85,22 @@ gecko compare chr1_human.fa.gz chr1_gorilla.fa.gz -l 100 -s 60 -k 32 -m 4G -t 16
 - `gecko plot`: Render a 2D synteny matrix dotplot PNG directly from `.frags` or `.csv` (`--width`, `--height`, `--line-width`, `--color strand|similarity`, `--origin top-left|bottom-left`, `--dark`, `--query`/`--reference` for contig boundary dividers).
 - `gecko all-vs-all`: Compare every genome pair in a directory, indexing each genome only once.
 - `gecko stats`: Inspect `.frags`, `.csv`, or `.gidx` files (human-readable or `--json`).
+- `gecko synteny`: Chain HSPs into Conserved Synteny Blocks (CSBs), classify structural rearrangements (`inversion`, `deletion`, `insertion`, `intra/inter_chrom_translocation`, `tandem/dispersed/inter_chrom_duplication`) with clamped 1 Mb breakpoint windows, and optionally write block-annotated `.frags`.
+
+### Python / NumPy / Arrow Bindings (`crates/gecko-py`)
+
+```bash
+# CPU (default)
+maturin develop --release -m crates/gecko-py/Cargo.toml
+
+# Native NVIDIA CUDA GPU (VRAM-resident PreparedReference + batch queries)
+maturin develop --release --features cuda -m crates/gecko-py/Cargo.toml
+
+# Cross-vendor WGPU GPU (Vulkan / Metal / DX12), or both (`--features gpu`)
+maturin develop --release --features wgpu -m crates/gecko-py/Cargo.toml
+```
+
+Exposes `PreparedReference` (persistent multi-genome CPU/CUDA/WGPU index + zero-FASTA batch locus queries + 1D/2D Evo-AlphaGenome co-synteny tensors via `backend="auto"|"cpu"|"gpu"|"cuda"|"wgpu"`), `compare_and_chain`, `CoordinateWarper` (1D track & 2D contact-map warping across rearrangements), `available_backends()`, `cuda_available()` / `cuda_device_info()`, `wgpu_available()` / `wgpu_device_info()`, and `to_arrow_table`.
 
 ## Output Formats
 

@@ -14,7 +14,7 @@
  *    heuristic + DeviceSelect::Flagged; uses CUB DoubleBuffer SortKeys pointer swap).
  */
 
-#include <cub/cub.cuh>
+#include <cub/block/block_scan.cuh>
 #include "cuda_common.cuh"
 
 /* W4-F10: Lock-free shared-memory hit staging (STAGE_CAP=1024) with sm_75+ ITS-safe
@@ -3004,16 +3004,13 @@ static uint32_t gpu_query_tile_left_maximal_impl(
     /* F14 + W3-F11b: Tile-relative bit-bounded CUB DoubleBuffer SortKeys */
     if (h_nhits > 1U) {
         int end_bit = (int)key_layout.end_bit;
-        cub::DoubleBuffer<uint64_t> d_keys_buf(sorted_buf, alt_buf);
         size_t sort_bytes = 0;
-        cub::DeviceRadixSort::SortKeys(nullptr, sort_bytes, d_keys_buf, (int)h_nhits, 0, end_bit, stream);
+        gecko_cub_sort_keys_u64(nullptr, sort_bytes, sorted_buf, alt_buf, (int)h_nhits, 0, end_bit, stream);
         gpu_ensure_cub_temp(d_cub_temp, cub_temp_cap, sort_bytes);
         {
             CudaEventScope ev(prof, prof ? &prof->sort_hits_ms : nullptr, stream);
-            cub::DeviceRadixSort::SortKeys(d_cub_temp, sort_bytes, d_keys_buf, (int)h_nhits, 0, end_bit, stream);
+            gecko_cub_sort_keys_u64(d_cub_temp, sort_bytes, sorted_buf, alt_buf, (int)h_nhits, 0, end_bit, stream);
         }
-        sorted_buf = d_keys_buf.Current();
-        alt_buf = d_keys_buf.Alternate();
     }
 
     /* W3-F15b: Optional sorted-diagonal --two-hit [WINDOW] filter using idle d_out_frags */
@@ -3023,7 +3020,7 @@ static uint32_t gpu_query_tile_left_maximal_impl(
         uint8_t *d_flags = reinterpret_cast<uint8_t *>(d_out_frags);
 
         size_t sel_bytes = 0;
-        cub::DeviceSelect::Flagged(
+        gecko_cub_select_flagged_u64(
             nullptr, sel_bytes, sorted_buf, d_flags, alt_buf, d_hit_count, (int)h_nhits, stream);
         gpu_ensure_cub_temp(d_cub_temp, cub_temp_cap, sel_bytes);
 
@@ -3036,7 +3033,7 @@ static uint32_t gpu_query_tile_left_maximal_impl(
                 idx.d_dropped_bitmap, seqY.len, d_flags);
             CUDA_CHECK_VOID(cudaGetLastError());
 
-            cub::DeviceSelect::Flagged(
+            gecko_cub_select_flagged_u64(
                 d_cub_temp, sel_bytes, sorted_buf, d_flags, alt_buf, d_hit_count, (int)h_nhits, stream);
         }
 

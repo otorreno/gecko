@@ -10,9 +10,7 @@
 
 #include <algorithm>
 #include <cstdlib>
-#include <cub/cub.cuh>
-#include <thrust/iterator/counting_iterator.h>
-#include <thrust/iterator/transform_iterator.h>
+#include <cub/block/block_scan.cuh>
 
 #include "cuda_common.cuh"
 
@@ -23,18 +21,6 @@ static constexpr uint32_t MIN_WAVE_BP       = 512U;
 static constexpr uint32_t MIN_WAVES_PER_CTA = 8U;
 static constexpr uint32_t MIN_SCORES_LEN    = 544U; /* >= 512 + 2*11 (max halo for wl<=32), 32-aligned */
 static constexpr uint32_t MIN_L2_MAX_PARTS  = 1024U;
-
-struct CastU8ToU32Op {
-    __host__ __device__ __forceinline__ uint32_t operator()(uint8_t x) const {
-        return (uint32_t)x;
-    }
-};
-
-struct IsNonZeroU8ToU32Op {
-    __host__ __device__ __forceinline__ uint32_t operator()(uint8_t x) const {
-        return (x != 0U) ? 1U : 0U;
-    }
-};
 
 /* ---- Device helper: canonical kp-mer score / (h48, strand, is_pal) ---- */
 
@@ -1619,11 +1605,11 @@ static void build_min_ovf_csr_impl(
     CUDA_CHECK_VOID(gecko_cuda_malloc_async(&d_ok_b, (size_t)n_ovf_kmers * sizeof(uint64_t), stream));
     CUDA_CHECK_VOID(gecko_cuda_malloc_persistent(&d_ov_b, (size_t)n_ovf_kmers * sizeof(ValT)));
 
-    cub::DoubleBuffer<uint64_t> db_ok(d_ok_a, d_ok_b);
-    cub::DoubleBuffer<ValT> db_ov(d_ov_a, d_ov_b);
+    uint64_t *d_ok_cur = d_ok_a, *d_ok_alt = d_ok_b;
+    ValT *d_ov_cur = d_ov_a, *d_ov_alt = d_ov_b;
     size_t osort_bytes = 0;
     if (n_ovf_kmers > 1U) {
-        cub::DeviceRadixSort::SortPairs(nullptr, osort_bytes, db_ok, db_ov, (int)n_ovf_kmers, 0, 64, stream);
+        gecko_cub_sort_pairs(nullptr, osort_bytes, d_ok_cur, d_ok_alt, d_ov_cur, d_ov_alt, (int)n_ovf_kmers, 0, 64, stream);
         gpu_ensure_cub_temp(d_cub_temp, cub_temp_cap, osort_bytes);
     }
 
@@ -1644,20 +1630,20 @@ static void build_min_ovf_csr_impl(
     CUDA_CHECK_VOID(cudaMemsetAsync(out_idx.d_ovf_bucket_off, 0, (size_t)(ob_cnt + 1U) * sizeof(uint32_t), stream));
 
     size_t ob_scan_bytes = 0;
-    cub::DeviceScan::ExclusiveSum(
+    gecko_cub_exclusive_sum_u32(
         nullptr, ob_scan_bytes, out_idx.d_ovf_bucket_off, out_idx.d_ovf_bucket_off, (int)(ob_cnt + 1U), stream);
     gpu_ensure_cub_temp(d_cub_temp, cub_temp_cap, ob_scan_bytes);
 
     {
         CudaEventScope ev(prof, prof ? &prof->min_ovf_ms : nullptr, stream);
         if (n_ovf_kmers > 1U) {
-            cub::DeviceRadixSort::SortPairs(d_cub_temp, osort_bytes, db_ok, db_ov, (int)n_ovf_kmers, 0, 64, stream);
+            gecko_cub_sort_pairs(d_cub_temp, osort_bytes, d_ok_cur, d_ok_alt, d_ov_cur, d_ov_alt, (int)n_ovf_kmers, 0, 64, stream);
         }
         scatter_ovf_csr_kernel<<<(n_ovf_kmers + 255U) / 256U, 256, 0, stream>>>(
-            db_ok.Current(), n_ovf_kmers, o_shift, o_tag_shift,
+            d_ok_cur, n_ovf_kmers, o_shift, o_tag_shift,
             out_idx.d_ovf_tags, out_idx.d_ovf_bucket_off);
         CUDA_CHECK_VOID(cudaGetLastError());
-        cub::DeviceScan::ExclusiveSum(
+        gecko_cub_exclusive_sum_u32(
             d_cub_temp, ob_scan_bytes, out_idx.d_ovf_bucket_off, out_idx.d_ovf_bucket_off, (int)(ob_cnt + 1U), stream);
     }
 
@@ -1666,12 +1652,12 @@ static void build_min_ovf_csr_impl(
     CUDA_CHECK_VOID(cudaStreamSynchronize(stream));
     if constexpr (IS_WIDE) {
         out_idx.d_ovf_vals = nullptr;
-        out_idx.d_ovf_vals64 = db_ov.Current();
+        out_idx.d_ovf_vals64 = d_ov_cur;
     } else {
-        out_idx.d_ovf_vals = db_ov.Current();
+        out_idx.d_ovf_vals = d_ov_cur;
         out_idx.d_ovf_vals64 = nullptr;
     }
-    (void)cudaFree(db_ov.Alternate());
+    (void)cudaFree(d_ov_alt);
 }
 
 template <typename ValT>
@@ -1719,14 +1705,14 @@ static bool gpu_build_min_index_impl(
     }
 
     size_t scan_bytes = 0;
-    cub::DeviceScan::ExclusiveSum(nullptr, scan_bytes, d_chunk_offsets, d_chunk_offsets, (int)(num_chunks + 1U), stream);
+    gecko_cub_exclusive_sum_u32(nullptr, scan_bytes, d_chunk_offsets, d_chunk_offsets, (int)(num_chunks + 1U), stream);
     gpu_ensure_cub_temp(d_cub_temp, cub_temp_cap, scan_bytes);
     {
         CudaEventScope ev(prof, prof ? &prof->count_valid_ms : nullptr, stream);
         count_ref_minimizers_kernel<ValT, false><<<num_chunks, 256, 0, stream>>>(
             seqY, kp, w, d_chunk_offsets, 0, 0U);
         CUDA_CHECK_VOID(cudaGetLastError());
-        cub::DeviceScan::ExclusiveSum(d_cub_temp, scan_bytes, d_chunk_offsets, d_chunk_offsets, (int)(num_chunks + 1U), stream);
+        gecko_cub_exclusive_sum_u32(d_cub_temp, scan_bytes, d_chunk_offsets, d_chunk_offsets, (int)(num_chunks + 1U), stream);
     }
 
     uint32_t n_raw_min = 0U;
@@ -1828,21 +1814,19 @@ static bool gpu_build_min_index_impl(
         /* Step 2: 48-bit CUB::DeviceRadixSort::SortPairs (6-arg CCCL 3.0 DoubleBuffer) */
         CUDA_CHECK_VOID(gecko_cuda_malloc_async(&d_keys_b, (size_t)n_raw_min * sizeof(uint64_t), stream));
         CUDA_CHECK_VOID(gecko_cuda_malloc_async(&d_vals_b, (size_t)n_raw_min * sizeof(ValT), stream));
-        cub::DoubleBuffer<uint64_t> db_keys(d_keys_a, d_keys_b);
-        cub::DoubleBuffer<ValT> db_vals(d_vals_a, d_vals_b);
+        uint64_t *d_sorted_keys = d_keys_a, *d_alt_keys = d_keys_b;
+        ValT *d_sorted_vals = d_vals_a, *d_alt_vals = d_vals_b;
 
         if (n_raw_min > 1U) {
             size_t sort_bytes = 0;
-            cub::DeviceRadixSort::SortPairs(nullptr, sort_bytes, db_keys, db_vals, (int)n_raw_min, 0, 48, stream);
+            gecko_cub_sort_pairs(nullptr, sort_bytes, d_sorted_keys, d_alt_keys, d_sorted_vals, d_alt_vals, (int)n_raw_min, 0, 48, stream);
             gpu_ensure_cub_temp(d_cub_temp, cub_temp_cap, sort_bytes);
             CudaEventScope ev(prof, prof ? &prof->sort_pairs_ms : nullptr, stream);
-            cub::DeviceRadixSort::SortPairs(d_cub_temp, sort_bytes, db_keys, db_vals, (int)n_raw_min, 0, 48, stream);
+            gecko_cub_sort_pairs(d_cub_temp, sort_bytes, d_sorted_keys, d_alt_keys, d_sorted_vals, d_alt_vals, (int)n_raw_min, 0, 48, stream);
         }
 
-        uint64_t *d_sorted_keys = db_keys.Current();
-        ValT *d_sorted_vals = db_vals.Current();
-        (void)gecko_cuda_free_async(db_keys.Alternate(), stream);
-        (void)gecko_cuda_free_async(db_vals.Alternate(), stream);
+        (void)gecko_cuda_free_async(d_alt_keys, stream);
+        (void)gecko_cuda_free_async(d_alt_vals, stream);
 
         /* Step 3: Exact per-strand freq_limit resolution + M_CAP exact-k overflow routing */
         uint8_t *d_min_keep = nullptr;
@@ -1859,16 +1843,15 @@ static bool gpu_build_min_index_impl(
             CUDA_CHECK_VOID(gecko_cuda_malloc_async(&d_hf_idx, (size_t)n_raw_min * sizeof(uint32_t), stream));
             CUDA_CHECK_VOID(gecko_cuda_malloc_async(&d_num_hf, sizeof(uint32_t), stream));
 
-            thrust::counting_iterator<uint32_t> count_it(0U);
             size_t sel_bytes = 0;
-            cub::DeviceSelect::Flagged(nullptr, sel_bytes, count_it, d_is_hf, d_hf_idx, d_num_hf, (int)n_raw_min, stream);
+            gecko_cub_select_flagged_counting_u32(nullptr, sel_bytes, d_is_hf, d_hf_idx, d_num_hf, (int)n_raw_min, stream);
             gpu_ensure_cub_temp(d_cub_temp, cub_temp_cap, sel_bytes);
             {
                 CudaEventScope ev(prof, prof ? &prof->min_hf_ms : nullptr, stream);
                 mark_hf_entries_kernel<<<(n_raw_min + 255U) / 256U, 256, 0, stream>>>(
                     d_sorted_keys, n_raw_min, freq_limit, d_is_hf);
                 CUDA_CHECK_VOID(cudaGetLastError());
-                cub::DeviceSelect::Flagged(d_cub_temp, sel_bytes, count_it, d_is_hf, d_hf_idx, d_num_hf, (int)n_raw_min, stream);
+                gecko_cub_select_flagged_counting_u32(d_cub_temp, sel_bytes, d_is_hf, d_hf_idx, d_num_hf, (int)n_raw_min, stream);
             }
             uint32_t n_hf = 0U;
             CUDA_CHECK_VOID(cudaMemcpyAsync(&n_hf, d_num_hf, sizeof(uint32_t), cudaMemcpyDeviceToHost, stream));
@@ -1888,16 +1871,15 @@ static bool gpu_build_min_index_impl(
                 CUDA_CHECK_VOID(cudaMemsetAsync(d_hf_r_cnt + n_hf, 0, sizeof(uint8_t), stream));
                 CUDA_CHECK_VOID(gecko_cuda_malloc_async(&d_hf_off, (size_t)(n_hf + 1U) * sizeof(uint32_t), stream));
 
-                auto cnt_u32_it = thrust::make_transform_iterator(d_hf_r_cnt, CastU8ToU32Op{});
                 size_t hf_scan_bytes = 0;
-                cub::DeviceScan::ExclusiveSum(nullptr, hf_scan_bytes, cnt_u32_it, d_hf_off, (int)(n_hf + 1U), stream);
+                gecko_cub_exclusive_sum_u8_to_u32(nullptr, hf_scan_bytes, d_hf_r_cnt, d_hf_off, (int)(n_hf + 1U), stream);
                 gpu_ensure_cub_temp(d_cub_temp, cub_temp_cap, hf_scan_bytes);
                 {
                     CudaEventScope ev(prof, prof ? &prof->min_hf_ms : nullptr, stream);
                     count_hf_cand_kmers_kernel<ValT><<<(n_hf + 255U) / 256U, 256, 0, stream>>>(
                         seqY, d_sorted_vals, d_hf_idx, n_hf, kp, w, d_hf_r_lo, d_hf_r_cnt);
                     CUDA_CHECK_VOID(cudaGetLastError());
-                    cub::DeviceScan::ExclusiveSum(d_cub_temp, hf_scan_bytes, cnt_u32_it, d_hf_off, (int)(n_hf + 1U), stream);
+                    gecko_cub_exclusive_sum_u8_to_u32(d_cub_temp, hf_scan_bytes, d_hf_r_cnt, d_hf_off, (int)(n_hf + 1U), stream);
                 }
 
                 uint32_t n_cand = 0U;
@@ -1938,11 +1920,11 @@ static bool gpu_build_min_index_impl(
                     CUDA_CHECK_VOID(gecko_cuda_malloc_async(&d_any_dropped, sizeof(uint32_t), stream));
                     CUDA_CHECK_VOID(cudaMemsetAsync(d_any_dropped, 0, sizeof(uint32_t), stream));
 
-                    cub::DoubleBuffer<uint64_t> db_ck(d_cand_keys_a, d_cand_keys_b);
-                    cub::DoubleBuffer<ValT> db_cv(d_cand_vals_a, d_cand_vals_b);
+                    uint64_t *d_ck_cur = d_cand_keys_a, *d_ck_alt = d_cand_keys_b;
+                    ValT *d_cv_cur = d_cand_vals_a, *d_cv_alt = d_cand_vals_b;
                     size_t csort_bytes = 0;
                     if (n_cand > 1U) {
-                        cub::DeviceRadixSort::SortPairs(nullptr, csort_bytes, db_ck, db_cv, (int)n_cand, 0, 64, stream);
+                        gecko_cub_sort_pairs(nullptr, csort_bytes, d_ck_cur, d_ck_alt, d_cv_cur, d_cv_alt, (int)n_cand, 0, 64, stream);
                         gpu_ensure_cub_temp(d_cub_temp, cub_temp_cap, csort_bytes);
                     }
 
@@ -1952,10 +1934,10 @@ static bool gpu_build_min_index_impl(
                             seqY, d_hf_r_lo, d_hf_r_cnt, d_hf_off, n_hf, wl, d_cand_keys_a, d_cand_vals_a);
                         CUDA_CHECK_VOID(cudaGetLastError());
                         if (n_cand > 1U) {
-                            cub::DeviceRadixSort::SortPairs(d_cub_temp, csort_bytes, db_ck, db_cv, (int)n_cand, 0, 64, stream);
+                            gecko_cub_sort_pairs(d_cub_temp, csort_bytes, d_ck_cur, d_ck_alt, d_cv_cur, d_cv_alt, (int)n_cand, 0, 64, stream);
                         }
                         mark_hf_kmer_dropped_kernel<ValT><<<(n_cand + 255U) / 256U, 256, 0, stream>>>(
-                            db_ck.Current(), db_cv.Current(), n_cand, freq_limit,
+                            d_ck_cur, d_cv_cur, n_cand, freq_limit,
                             out_idx.d_dropped_bitmap, d_any_dropped);
                         CUDA_CHECK_VOID(cudaGetLastError());
                     }
@@ -1986,9 +1968,8 @@ static bool gpu_build_min_index_impl(
                 CUDA_CHECK_VOID(gecko_cuda_malloc_async(&d_ovf_key_cnt, sizeof(uint32_t), stream));
                 CUDA_CHECK_VOID(cudaMemsetAsync(d_ovf_key_cnt, 0, sizeof(uint32_t), stream));
 
-                auto keep_u32_it = thrust::make_transform_iterator(d_min_keep, CastU8ToU32Op{});
                 size_t kp_scan_bytes = 0;
-                cub::DeviceScan::ExclusiveSum(nullptr, kp_scan_bytes, keep_u32_it, d_keep_prefix, (int)(n_raw_min + 1U), stream);
+                gecko_cub_exclusive_sum_u8_to_u32(nullptr, kp_scan_bytes, d_min_keep, d_keep_prefix, (int)(n_raw_min + 1U), stream);
                 gpu_ensure_cub_temp(d_cub_temp, cub_temp_cap, kp_scan_bytes);
 
                 {
@@ -1998,7 +1979,7 @@ static bool gpu_build_min_index_impl(
                             seqY, d_sorted_vals, d_hf_idx, n_hf, kp, w, out_idx.d_dropped_bitmap, d_min_keep);
                         CUDA_CHECK_VOID(cudaGetLastError());
                     }
-                    cub::DeviceScan::ExclusiveSum(d_cub_temp, kp_scan_bytes, keep_u32_it, d_keep_prefix, (int)(n_raw_min + 1U), stream);
+                    gecko_cub_exclusive_sum_u8_to_u32(d_cub_temp, kp_scan_bytes, d_min_keep, d_keep_prefix, (int)(n_raw_min + 1U), stream);
                     classify_overflow_entries_kernel<<<(n_hf + 255U) / 256U, 256, 0, stream>>>(
                         d_sorted_keys, d_keep_prefix, d_hf_idx, n_raw_min, n_hf, out_idx.m_cap,
                         d_min_keep, d_hf_is_ovf, d_ovf_key_cnt);
@@ -2020,16 +2001,15 @@ static bool gpu_build_min_index_impl(
                     CUDA_CHECK_VOID(cudaMemsetAsync(d_ovf_cnt + n_hf, 0, sizeof(uint8_t), stream));
                     CUDA_CHECK_VOID(gecko_cuda_malloc_async(&d_ovf_off, (size_t)(n_hf + 1U) * sizeof(uint32_t), stream));
 
-                    auto ovf_u32_it = thrust::make_transform_iterator(d_ovf_cnt, CastU8ToU32Op{});
                     size_t oscan_bytes = 0;
-                    cub::DeviceScan::ExclusiveSum(nullptr, oscan_bytes, ovf_u32_it, d_ovf_off, (int)(n_hf + 1U), stream);
+                    gecko_cub_exclusive_sum_u8_to_u32(nullptr, oscan_bytes, d_ovf_cnt, d_ovf_off, (int)(n_hf + 1U), stream);
                     gpu_ensure_cub_temp(d_cub_temp, cub_temp_cap, oscan_bytes);
                     {
                         CudaEventScope ev(prof, prof ? &prof->min_ovf_ms : nullptr, stream);
                         count_ovf_kmers_kernel<ValT><<<(n_hf + 255U) / 256U, 256, 0, stream>>>(
                             d_hf_is_ovf, d_hf_r_lo, d_hf_r_cnt, n_hf, out_idx.d_dropped_bitmap, d_ovf_cnt);
                         CUDA_CHECK_VOID(cudaGetLastError());
-                        cub::DeviceScan::ExclusiveSum(d_cub_temp, oscan_bytes, ovf_u32_it, d_ovf_off, (int)(n_hf + 1U), stream);
+                        gecko_cub_exclusive_sum_u8_to_u32(d_cub_temp, oscan_bytes, d_ovf_cnt, d_ovf_off, (int)(n_hf + 1U), stream);
                     }
 
                     uint32_t n_ovf_kmers = 0U;
@@ -2066,13 +2046,12 @@ static bool gpu_build_min_index_impl(
         /* Step 4: Fused single-pass main minimizer Hash-CSR build (bucket_bits in [17 .. 26]) */
         uint32_t *d_out_pos = nullptr;
         CUDA_CHECK_VOID(gecko_cuda_malloc_async(&d_out_pos, (size_t)(n_raw_min + 1U) * sizeof(uint32_t), stream));
-        auto nz_it = thrust::make_transform_iterator(d_min_keep, IsNonZeroU8ToU32Op{});
         size_t out_scan_bytes = 0;
-        cub::DeviceScan::ExclusiveSum(nullptr, out_scan_bytes, nz_it, d_out_pos, (int)(n_raw_min + 1U), stream);
+        gecko_cub_exclusive_sum_u8_nz_to_u32(nullptr, out_scan_bytes, d_min_keep, d_out_pos, (int)(n_raw_min + 1U), stream);
         gpu_ensure_cub_temp(d_cub_temp, cub_temp_cap, out_scan_bytes);
         {
             CudaEventScope ev(prof, prof ? &prof->bucket_build_ms : nullptr, stream);
-            cub::DeviceScan::ExclusiveSum(d_cub_temp, out_scan_bytes, nz_it, d_out_pos, (int)(n_raw_min + 1U), stream);
+            gecko_cub_exclusive_sum_u8_nz_to_u32(d_cub_temp, out_scan_bytes, d_min_keep, d_out_pos, (int)(n_raw_min + 1U), stream);
         }
 
         uint32_t n_kept_main = 0U;
@@ -2101,7 +2080,7 @@ static bool gpu_build_min_index_impl(
             CUDA_CHECK_VOID(cudaMemsetAsync(out_idx.d_bucket_off, 0, (size_t)(num_buckets + 1U) * sizeof(uint32_t), stream));
 
             size_t bscan_bytes = 0;
-            cub::DeviceScan::ExclusiveSum(
+            gecko_cub_exclusive_sum_u32(
                 nullptr, bscan_bytes, out_idx.d_bucket_off, out_idx.d_bucket_off, (int)(num_buckets + 1U), stream);
             gpu_ensure_cub_temp(d_cub_temp, cub_temp_cap, bscan_bytes);
 
@@ -2111,7 +2090,7 @@ static bool gpu_build_min_index_impl(
                     d_sorted_keys, d_sorted_vals, d_min_keep, d_out_pos, n_raw_min,
                     shift_bits, tag_mask, 0U, out_idx.d_tags, d_final_vals, out_idx.d_bucket_off);
                 CUDA_CHECK_VOID(cudaGetLastError());
-                cub::DeviceScan::ExclusiveSum(
+                gecko_cub_exclusive_sum_u32(
                     d_cub_temp, bscan_bytes, out_idx.d_bucket_off, out_idx.d_bucket_off, (int)(num_buckets + 1U), stream);
             }
             if constexpr (IS_WIDE) {
@@ -2205,7 +2184,7 @@ static bool gpu_build_min_index_impl(
             count_ref_minimizers_kernel<ValT, true><<<num_chunks, 256, 0, stream>>>(
                 seqY, kp, w, d_chunk_offsets, slice_shift, s);
             CUDA_CHECK_VOID(cudaGetLastError());
-            cub::DeviceScan::ExclusiveSum(d_cub_temp, scan_bytes, d_chunk_offsets, d_chunk_offsets, (int)(num_chunks + 1U), stream);
+            gecko_cub_exclusive_sum_u32(d_cub_temp, scan_bytes, d_chunk_offsets, d_chunk_offsets, (int)(num_chunks + 1U), stream);
         }
         uint32_t n_slice = 0U;
         CUDA_CHECK_VOID(cudaMemcpyAsync(&n_slice, d_chunk_offsets + num_chunks, sizeof(uint32_t), cudaMemcpyDeviceToHost, stream));
@@ -2247,19 +2226,17 @@ static bool gpu_build_min_index_impl(
             gpu_free_min_index(out_idx);
             return false;
         }
-        cub::DoubleBuffer<uint64_t> db_keys(d_keys_a, d_keys_b);
-        cub::DoubleBuffer<ValT> db_vals(d_vals_a, d_vals_b);
+        uint64_t *d_sorted_keys = d_keys_a, *d_alt_keys = d_keys_b;
+        ValT *d_sorted_vals = d_vals_a, *d_alt_vals = d_vals_b;
         if (n_slice > 1U) {
             size_t sort_bytes = 0;
-            cub::DeviceRadixSort::SortPairs(nullptr, sort_bytes, db_keys, db_vals, (int)n_slice, 0, slice_shift, stream);
+            gecko_cub_sort_pairs(nullptr, sort_bytes, d_sorted_keys, d_alt_keys, d_sorted_vals, d_alt_vals, (int)n_slice, 0, slice_shift, stream);
             gpu_ensure_cub_temp(d_cub_temp, cub_temp_cap, sort_bytes);
             CudaEventScope ev(prof, prof ? &prof->sort_pairs_ms : nullptr, stream);
-            cub::DeviceRadixSort::SortPairs(d_cub_temp, sort_bytes, db_keys, db_vals, (int)n_slice, 0, slice_shift, stream);
+            gecko_cub_sort_pairs(d_cub_temp, sort_bytes, d_sorted_keys, d_alt_keys, d_sorted_vals, d_alt_vals, (int)n_slice, 0, slice_shift, stream);
         }
-        uint64_t *d_sorted_keys = db_keys.Current();
-        ValT *d_sorted_vals = db_vals.Current();
-        (void)gecko_cuda_free_async(db_keys.Alternate(), stream);
-        (void)gecko_cuda_free_async(db_vals.Alternate(), stream);
+        (void)gecko_cuda_free_async(d_alt_keys, stream);
+        (void)gecko_cuda_free_async(d_alt_vals, stream);
 
         /* Step 3(s): Self-contained per-slice HF resolution & overflow extraction */
         uint8_t *d_min_keep = nullptr;
@@ -2275,16 +2252,15 @@ static bool gpu_build_min_index_impl(
             CUDA_CHECK_VOID(gecko_cuda_malloc_async(&d_hf_idx, (size_t)n_slice * sizeof(uint32_t), stream));
             CUDA_CHECK_VOID(gecko_cuda_malloc_async(&d_num_hf, sizeof(uint32_t), stream));
 
-            thrust::counting_iterator<uint32_t> count_it(0U);
             size_t sel_bytes = 0;
-            cub::DeviceSelect::Flagged(nullptr, sel_bytes, count_it, d_is_hf, d_hf_idx, d_num_hf, (int)n_slice, stream);
+            gecko_cub_select_flagged_counting_u32(nullptr, sel_bytes, d_is_hf, d_hf_idx, d_num_hf, (int)n_slice, stream);
             gpu_ensure_cub_temp(d_cub_temp, cub_temp_cap, sel_bytes);
             {
                 CudaEventScope ev(prof, prof ? &prof->min_hf_ms : nullptr, stream);
                 mark_hf_entries_kernel<<<(n_slice + 255U) / 256U, 256, 0, stream>>>(
                     d_sorted_keys, n_slice, freq_limit, d_is_hf);
                 CUDA_CHECK_VOID(cudaGetLastError());
-                cub::DeviceSelect::Flagged(d_cub_temp, sel_bytes, count_it, d_is_hf, d_hf_idx, d_num_hf, (int)n_slice, stream);
+                gecko_cub_select_flagged_counting_u32(d_cub_temp, sel_bytes, d_is_hf, d_hf_idx, d_num_hf, (int)n_slice, stream);
             }
             uint32_t n_hf = 0U;
             CUDA_CHECK_VOID(cudaMemcpyAsync(&n_hf, d_num_hf, sizeof(uint32_t), cudaMemcpyDeviceToHost, stream));
@@ -2303,16 +2279,15 @@ static bool gpu_build_min_index_impl(
                 CUDA_CHECK_VOID(cudaMemsetAsync(d_hf_r_cnt + n_hf, 0, sizeof(uint8_t), stream));
                 CUDA_CHECK_VOID(gecko_cuda_malloc_async(&d_hf_off, (size_t)(n_hf + 1U) * sizeof(uint32_t), stream));
 
-                auto cnt_u32_it = thrust::make_transform_iterator(d_hf_r_cnt, CastU8ToU32Op{});
                 size_t hf_scan_bytes = 0;
-                cub::DeviceScan::ExclusiveSum(nullptr, hf_scan_bytes, cnt_u32_it, d_hf_off, (int)(n_hf + 1U), stream);
+                gecko_cub_exclusive_sum_u8_to_u32(nullptr, hf_scan_bytes, d_hf_r_cnt, d_hf_off, (int)(n_hf + 1U), stream);
                 gpu_ensure_cub_temp(d_cub_temp, cub_temp_cap, hf_scan_bytes);
                 {
                     CudaEventScope ev(prof, prof ? &prof->min_hf_ms : nullptr, stream);
                     count_hf_cand_kmers_kernel<ValT><<<(n_hf + 255U) / 256U, 256, 0, stream>>>(
                         seqY, d_sorted_vals, d_hf_idx, n_hf, kp, w, d_hf_r_lo, d_hf_r_cnt);
                     CUDA_CHECK_VOID(cudaGetLastError());
-                    cub::DeviceScan::ExclusiveSum(d_cub_temp, hf_scan_bytes, cnt_u32_it, d_hf_off, (int)(n_hf + 1U), stream);
+                    gecko_cub_exclusive_sum_u8_to_u32(d_cub_temp, hf_scan_bytes, d_hf_r_cnt, d_hf_off, (int)(n_hf + 1U), stream);
                 }
 
                 uint32_t n_cand = 0U;
@@ -2350,11 +2325,11 @@ static bool gpu_build_min_index_impl(
                     CUDA_CHECK_VOID(gecko_cuda_malloc_async(&d_any_dropped, sizeof(uint32_t), stream));
                     CUDA_CHECK_VOID(cudaMemsetAsync(d_any_dropped, 0, sizeof(uint32_t), stream));
 
-                    cub::DoubleBuffer<uint64_t> db_ck(d_cand_keys_a, d_cand_keys_b);
-                    cub::DoubleBuffer<ValT> db_cv(d_cand_vals_a, d_cand_vals_b);
+                    uint64_t *d_ck_cur = d_cand_keys_a, *d_ck_alt = d_cand_keys_b;
+                    ValT *d_cv_cur = d_cand_vals_a, *d_cv_alt = d_cand_vals_b;
                     size_t csort_bytes = 0;
                     if (n_cand > 1U) {
-                        cub::DeviceRadixSort::SortPairs(nullptr, csort_bytes, db_ck, db_cv, (int)n_cand, 0, 64, stream);
+                        gecko_cub_sort_pairs(nullptr, csort_bytes, d_ck_cur, d_ck_alt, d_cv_cur, d_cv_alt, (int)n_cand, 0, 64, stream);
                         gpu_ensure_cub_temp(d_cub_temp, cub_temp_cap, csort_bytes);
                     }
                     {
@@ -2363,10 +2338,10 @@ static bool gpu_build_min_index_impl(
                             seqY, d_hf_r_lo, d_hf_r_cnt, d_hf_off, n_hf, wl, d_cand_keys_a, d_cand_vals_a);
                         CUDA_CHECK_VOID(cudaGetLastError());
                         if (n_cand > 1U) {
-                            cub::DeviceRadixSort::SortPairs(d_cub_temp, csort_bytes, db_ck, db_cv, (int)n_cand, 0, 64, stream);
+                            gecko_cub_sort_pairs(d_cub_temp, csort_bytes, d_ck_cur, d_ck_alt, d_cv_cur, d_cv_alt, (int)n_cand, 0, 64, stream);
                         }
                         mark_hf_kmer_dropped_kernel<ValT><<<(n_cand + 255U) / 256U, 256, 0, stream>>>(
-                            db_ck.Current(), db_cv.Current(), n_cand, freq_limit,
+                            d_ck_cur, d_cv_cur, n_cand, freq_limit,
                             out_idx.d_dropped_bitmap, d_any_dropped);
                         CUDA_CHECK_VOID(cudaGetLastError());
                     }
@@ -2394,9 +2369,8 @@ static bool gpu_build_min_index_impl(
                 CUDA_CHECK_VOID(gecko_cuda_malloc_async(&d_ovf_key_cnt, sizeof(uint32_t), stream));
                 CUDA_CHECK_VOID(cudaMemsetAsync(d_ovf_key_cnt, 0, sizeof(uint32_t), stream));
 
-                auto keep_u32_it = thrust::make_transform_iterator(d_min_keep, CastU8ToU32Op{});
                 size_t kp_scan_bytes = 0;
-                cub::DeviceScan::ExclusiveSum(nullptr, kp_scan_bytes, keep_u32_it, d_keep_prefix, (int)(n_slice + 1U), stream);
+                gecko_cub_exclusive_sum_u8_to_u32(nullptr, kp_scan_bytes, d_min_keep, d_keep_prefix, (int)(n_slice + 1U), stream);
                 gpu_ensure_cub_temp(d_cub_temp, cub_temp_cap, kp_scan_bytes);
 
                 {
@@ -2406,7 +2380,7 @@ static bool gpu_build_min_index_impl(
                             seqY, d_sorted_vals, d_hf_idx, n_hf, kp, w, slice_drop_bm, d_min_keep);
                         CUDA_CHECK_VOID(cudaGetLastError());
                     }
-                    cub::DeviceScan::ExclusiveSum(d_cub_temp, kp_scan_bytes, keep_u32_it, d_keep_prefix, (int)(n_slice + 1U), stream);
+                    gecko_cub_exclusive_sum_u8_to_u32(d_cub_temp, kp_scan_bytes, d_min_keep, d_keep_prefix, (int)(n_slice + 1U), stream);
                     classify_overflow_entries_kernel<<<(n_hf + 255U) / 256U, 256, 0, stream>>>(
                         d_sorted_keys, d_keep_prefix, d_hf_idx, n_slice, n_hf, out_idx.m_cap,
                         d_min_keep, d_hf_is_ovf, d_ovf_key_cnt);
@@ -2427,16 +2401,15 @@ static bool gpu_build_min_index_impl(
                     CUDA_CHECK_VOID(cudaMemsetAsync(d_ovf_cnt + n_hf, 0, sizeof(uint8_t), stream));
                     CUDA_CHECK_VOID(gecko_cuda_malloc_async(&d_ovf_off, (size_t)(n_hf + 1U) * sizeof(uint32_t), stream));
 
-                    auto ovf_u32_it = thrust::make_transform_iterator(d_ovf_cnt, CastU8ToU32Op{});
                     size_t oscan_bytes = 0;
-                    cub::DeviceScan::ExclusiveSum(nullptr, oscan_bytes, ovf_u32_it, d_ovf_off, (int)(n_hf + 1U), stream);
+                    gecko_cub_exclusive_sum_u8_to_u32(nullptr, oscan_bytes, d_ovf_cnt, d_ovf_off, (int)(n_hf + 1U), stream);
                     gpu_ensure_cub_temp(d_cub_temp, cub_temp_cap, oscan_bytes);
                     {
                         CudaEventScope ev(prof, prof ? &prof->min_ovf_ms : nullptr, stream);
                         count_ovf_kmers_kernel<ValT><<<(n_hf + 255U) / 256U, 256, 0, stream>>>(
                             d_hf_is_ovf, d_hf_r_lo, d_hf_r_cnt, n_hf, slice_drop_bm, d_ovf_cnt);
                         CUDA_CHECK_VOID(cudaGetLastError());
-                        cub::DeviceScan::ExclusiveSum(d_cub_temp, oscan_bytes, ovf_u32_it, d_ovf_off, (int)(n_hf + 1U), stream);
+                        gecko_cub_exclusive_sum_u8_to_u32(d_cub_temp, oscan_bytes, d_ovf_cnt, d_ovf_off, (int)(n_hf + 1U), stream);
                     }
 
                     uint32_t n_ovf_slice = 0U;
@@ -2472,13 +2445,12 @@ static bool gpu_build_min_index_impl(
         /* Step 4(s): Scatter kept slice entries contiguously at running_out_offset */
         uint32_t *d_out_pos = nullptr;
         CUDA_CHECK_VOID(gecko_cuda_malloc_async(&d_out_pos, (size_t)(n_slice + 1U) * sizeof(uint32_t), stream));
-        auto nz_it = thrust::make_transform_iterator(d_min_keep, IsNonZeroU8ToU32Op{});
         size_t out_scan_bytes = 0;
-        cub::DeviceScan::ExclusiveSum(nullptr, out_scan_bytes, nz_it, d_out_pos, (int)(n_slice + 1U), stream);
+        gecko_cub_exclusive_sum_u8_nz_to_u32(nullptr, out_scan_bytes, d_min_keep, d_out_pos, (int)(n_slice + 1U), stream);
         gpu_ensure_cub_temp(d_cub_temp, cub_temp_cap, out_scan_bytes);
         {
             CudaEventScope ev(prof, prof ? &prof->bucket_build_ms : nullptr, stream);
-            cub::DeviceScan::ExclusiveSum(d_cub_temp, out_scan_bytes, nz_it, d_out_pos, (int)(n_slice + 1U), stream);
+            gecko_cub_exclusive_sum_u8_nz_to_u32(d_cub_temp, out_scan_bytes, d_min_keep, d_out_pos, (int)(n_slice + 1U), stream);
         }
 
         uint32_t n_kept_slice = 0U;
@@ -2522,11 +2494,11 @@ static bool gpu_build_min_index_impl(
         if (out_idx.d_bucket_off) { (void)cudaFree(out_idx.d_bucket_off); out_idx.d_bucket_off = nullptr; }
     } else {
         size_t bscan_bytes = 0;
-        cub::DeviceScan::ExclusiveSum(
+        gecko_cub_exclusive_sum_u32(
             nullptr, bscan_bytes, out_idx.d_bucket_off, out_idx.d_bucket_off, (int)(num_buckets + 1U), stream);
         gpu_ensure_cub_temp(d_cub_temp, cub_temp_cap, bscan_bytes);
         CudaEventScope ev(prof, prof ? &prof->bucket_build_ms : nullptr, stream);
-        cub::DeviceScan::ExclusiveSum(
+        gecko_cub_exclusive_sum_u32(
             d_cub_temp, bscan_bytes, out_idx.d_bucket_off, out_idx.d_bucket_off, (int)(num_buckets + 1U), stream);
     }
 
@@ -2855,17 +2827,18 @@ static uint32_t gpu_query_tile_minimizer_impl(
 
     /* 6-arg CCCL 3.0 DoubleBuffer bit-bounded SortKeys (identical to exact path) */
     int end_bit = (int)key_layout.end_bit;
-    cub::DoubleBuffer<uint64_t> d_keys_buf(d_hits, d_hits_sorted);
+    uint64_t *sorted_buf = d_hits;
+    uint64_t *alt_buf = d_hits_sorted;
     size_t sort_bytes = 0;
-    cub::DeviceRadixSort::SortKeys(nullptr, sort_bytes, d_keys_buf, (int)h_nhits, 0, end_bit, stream);
+    gecko_cub_sort_keys_u64(nullptr, sort_bytes, sorted_buf, alt_buf, (int)h_nhits, 0, end_bit, stream);
     gpu_ensure_cub_temp(d_cub_temp, cub_temp_cap, sort_bytes);
     {
         CudaEventScope ev(prof, prof ? &prof->sort_hits_ms : nullptr, stream);
-        cub::DeviceRadixSort::SortKeys(d_cub_temp, sort_bytes, d_keys_buf, (int)h_nhits, 0, end_bit, stream);
+        gecko_cub_sort_keys_u64(d_cub_temp, sort_bytes, sorted_buf, alt_buf, (int)h_nhits, 0, end_bit, stream);
     }
 
-    out_sorted_hits = d_keys_buf.Current();
-    out_alt_buf = d_keys_buf.Alternate();
+    out_sorted_hits = sorted_buf;
+    out_alt_buf = alt_buf;
     return h_nhits;
 }
 

@@ -26,7 +26,9 @@ GECKO (*GEnome Comparison with K-mers Out-of-core*) identifies collections of HS
 # Default portable build: runtime-dispatched AVX-512/AVX2/BMI2 (x86_64) & NEON (aarch64) CPU + WGPU
 cargo build --release --bin gecko
 
-# Optional: native-CPU build tuned to the host microarchitecture (inlines POPCNT/BMI2/AVX2/AVX-512/NEON)
+# Optional: native-CPU build tuned to the host microarchitecture (inlines POPCNT/BMI2/AVX2/AVX-512/NEON).
+# On 1st-gen Skylake-SP / Cascade Lake Xeons (no avx512vpopcntdq), add `-C target-feature=-avx512f`
+# to avoid Intel AVX-512 License-2 core frequency downclocking.
 RUSTFLAGS="-C target-cpu=native" cargo build --release --bin gecko
 
 # With native NVIDIA CUDA + CUB GPU support (requires CUDA Toolkit / nvcc)

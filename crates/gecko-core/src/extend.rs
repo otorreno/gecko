@@ -212,13 +212,20 @@ pub(crate) fn has_popcnt() -> bool {
     }
 }
 
-/// Runtime check for AVX-512F support.
+/// Runtime check for non-throttling AVX-512F support.
+///
+/// Requires `avx512vpopcntdq` alongside `avx512f` so 1st-gen Intel Skylake-SP / Cascade Lake
+/// Xeons (which lack `avx512vpopcntdq` and suffer ~15% License-2 core clock throttling on
+/// 512-bit ZMM instructions) stay on full-turbo 256-bit AVX2+BMI2, while Ice Lake,
+/// Sapphire Rapids, and AMD Zen 4/5 (all of which have `avx512vpopcntdq` and no ZMM
+/// downclocking) take the 512-bit paths.
 #[inline(always)]
 #[allow(dead_code)]
 pub(crate) fn has_avx512f() -> bool {
     #[cfg(target_arch = "x86_64")]
     {
         std::is_x86_feature_detected!("avx512f")
+            && std::is_x86_feature_detected!("avx512vpopcntdq")
     }
     #[cfg(not(target_arch = "x86_64"))]
     {
@@ -226,7 +233,9 @@ pub(crate) fn has_avx512f() -> bool {
     }
 }
 
-/// Runtime check for AVX-512F + AVX-512BW + AVX-512VL support (64-byte FASTA packing).
+/// Runtime check for non-throttling AVX-512F + AVX-512BW + AVX-512VL support (64-byte FASTA packing).
+///
+/// Also requires `avx512vpopcntdq` to avoid Skylake-SP / Cascade Lake ZMM frequency downclocking.
 #[inline(always)]
 #[allow(dead_code)]
 pub(crate) fn has_avx512bw() -> bool {
@@ -235,6 +244,7 @@ pub(crate) fn has_avx512bw() -> bool {
         std::is_x86_feature_detected!("avx512f")
             && std::is_x86_feature_detected!("avx512bw")
             && std::is_x86_feature_detected!("avx512vl")
+            && std::is_x86_feature_detected!("avx512vpopcntdq")
     }
     #[cfg(not(target_arch = "x86_64"))]
     {

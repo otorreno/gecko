@@ -20,23 +20,10 @@
 #include <cstring>
 #include <utility>
 #include <vector>
-#include <cub/cub.cuh>
 
 #include "cuda_common.cuh"
 
 /* ---- W4-F7: CUB long-segment sort & zero-extra-VRAM per-tile GPU fragment dedup ---- */
-
-struct GeckoMaxU64Op {
-    __host__ __device__ __forceinline__ uint64_t operator()(uint64_t a, uint64_t b) const {
-        return (a > b) ? a : b;
-    }
-};
-
-struct GeckoEqU64Op {
-    __host__ __device__ __forceinline__ bool operator()(uint64_t a, uint64_t b) const {
-        return a == b;
-    }
-};
 
 uint64_t *gpu_sort_long_segs_cub(
     uint64_t *d_buf_a,
@@ -52,13 +39,14 @@ uint64_t *gpu_sort_long_segs_cub(
     if (idx_bits > 32) idx_bits = 32;
     int begin_bit = 32;
     int end_bit = 32 + idx_bits; /* in [33..64]; preserves lower 32-bit seg_len verbatim */
-    cub::DoubleBuffer<uint64_t> db(d_buf_a, d_buf_b);
+    uint64_t *d_cur = d_buf_a;
+    uint64_t *d_alt = d_buf_b;
     size_t sort_bytes = 0;
-    cub::DeviceRadixSort::SortKeys(nullptr, sort_bytes, db, (int)n_long, begin_bit, end_bit, stream);
+    gecko_cub_sort_keys_u64(nullptr, sort_bytes, d_cur, d_alt, (int)n_long, begin_bit, end_bit, stream);
     gpu_ensure_cub_temp(d_cub_temp, cub_temp_cap, sort_bytes);
-    CUDA_CHECK_VOID(cub::DeviceRadixSort::SortKeys(
-        d_cub_temp, sort_bytes, db, (int)n_long, begin_bit, end_bit, stream));
-    return db.Current();
+    CUDA_CHECK_VOID(gecko_cub_sort_keys_u64(
+        d_cub_temp, sort_bytes, d_cur, d_alt, (int)n_long, begin_bit, end_bit, stream));
+    return d_cur;
 }
 
 static __global__ void frag_dedup_init_keys_32_pass1_kernel(
@@ -230,57 +218,65 @@ static uint32_t gpu_dedup_tile_frags(
     GpuFrag  *d_compacted = reinterpret_cast<GpuFrag  *>(buf1 + b2);
 
     uint32_t grid = (n_frags + 255U) / 256U;
-    cub::DoubleBuffer<uint64_t> db_keys(d_keys_a, d_keys_b);
-    cub::DoubleBuffer<uint32_t> db_idx(d_idx_a, d_idx_b);
+    uint64_t *d_keys_cur = d_keys_a;
+    uint64_t *d_keys_alt = d_keys_b;
+    uint32_t *d_idx_cur  = d_idx_a;
+    uint32_t *d_idx_alt  = d_idx_b;
 
     size_t sort_bytes = 0;
-    cub::DeviceRadixSort::SortPairs(nullptr, sort_bytes, db_keys, db_idx, (int)n_frags, 0, 64, stream);
+    gecko_cub_sort_pairs_u64_u32(
+        nullptr, sort_bytes, d_keys_cur, d_keys_alt, d_idx_cur, d_idx_alt,
+        (int)n_frags, 0, 64, stream);
     gpu_ensure_cub_temp(d_cub_temp, cub_temp_cap, sort_bytes);
 
     if (!use_64_dedup) {
         /* Fast 2-pass exact 32-bit coordinate sort: (xEnd DESC, score DESC) then (strand, diag, xStart) */
-        frag_dedup_init_keys_32_pass1_kernel<<<grid, 256, 0, stream>>>(d_in_frags, n_frags, d_keys_a, d_idx_a);
+        frag_dedup_init_keys_32_pass1_kernel<<<grid, 256, 0, stream>>>(d_in_frags, n_frags, d_keys_cur, d_idx_cur);
         CUDA_CHECK_VOID(cudaGetLastError());
-        CUDA_CHECK_VOID(cub::DeviceRadixSort::SortPairs(
-            d_cub_temp, sort_bytes, db_keys, db_idx, (int)n_frags, 0, 64, stream));
+        CUDA_CHECK_VOID(gecko_cub_sort_pairs_u64_u32(
+            d_cub_temp, sort_bytes, d_keys_cur, d_keys_alt, d_idx_cur, d_idx_alt,
+            (int)n_frags, 0, 64, stream));
 
         frag_dedup_keys_32_pass2_kernel<<<grid, 256, 0, stream>>>(
-            d_in_frags, db_idx.Current(), n_frags, db_keys.Current());
+            d_in_frags, d_idx_cur, n_frags, d_keys_cur);
         CUDA_CHECK_VOID(cudaGetLastError());
-        CUDA_CHECK_VOID(cub::DeviceRadixSort::SortPairs(
-            d_cub_temp, sort_bytes, db_keys, db_idx, (int)n_frags, 0, 64, stream));
+        CUDA_CHECK_VOID(gecko_cub_sort_pairs_u64_u32(
+            d_cub_temp, sort_bytes, d_keys_cur, d_keys_alt, d_idx_cur, d_idx_alt,
+            (int)n_frags, 0, 64, stream));
     } else {
         /* Exact 4-pass 64-bit coordinate sort up to 2^62 bp */
-        frag_dedup_init_keys_64_pass1_kernel<<<grid, 256, 0, stream>>>(d_in_frags, n_frags, d_keys_a, d_idx_a);
+        frag_dedup_init_keys_64_pass1_kernel<<<grid, 256, 0, stream>>>(d_in_frags, n_frags, d_keys_cur, d_idx_cur);
         CUDA_CHECK_VOID(cudaGetLastError());
         size_t sort32_bytes = 0;
-        cub::DeviceRadixSort::SortPairs(nullptr, sort32_bytes, db_keys, db_idx, (int)n_frags, 0, 32, stream);
+        gecko_cub_sort_pairs_u64_u32(
+            nullptr, sort32_bytes, d_keys_cur, d_keys_alt, d_idx_cur, d_idx_alt,
+            (int)n_frags, 0, 32, stream);
         gpu_ensure_cub_temp(d_cub_temp, cub_temp_cap, sort32_bytes);
-        CUDA_CHECK_VOID(cub::DeviceRadixSort::SortPairs(
-            d_cub_temp, sort32_bytes, db_keys, db_idx, (int)n_frags, 0, 32, stream));
+        CUDA_CHECK_VOID(gecko_cub_sort_pairs_u64_u32(
+            d_cub_temp, sort32_bytes, d_keys_cur, d_keys_alt, d_idx_cur, d_idx_alt,
+            (int)n_frags, 0, 32, stream));
 
         for (int pass = 2; pass <= 4; pass++) {
             frag_dedup_keys_64_pass_kernel<<<grid, 256, 0, stream>>>(
-                d_in_frags, db_idx.Current(), n_frags, pass, db_keys.Current());
+                d_in_frags, d_idx_cur, n_frags, pass, d_keys_cur);
             CUDA_CHECK_VOID(cudaGetLastError());
-            CUDA_CHECK_VOID(cub::DeviceRadixSort::SortPairs(
-                d_cub_temp, sort_bytes, db_keys, db_idx, (int)n_frags, 0, 64, stream));
+            CUDA_CHECK_VOID(gecko_cub_sort_pairs_u64_u32(
+                d_cub_temp, sort_bytes, d_keys_cur, d_keys_alt, d_idx_cur, d_idx_alt,
+                (int)n_frags, 0, 64, stream));
         }
     }
 
-    const uint32_t *d_sorted_idx = db_idx.Current();
+    const uint32_t *d_sorted_idx = d_idx_cur;
     frag_dedup_extract_sd_xend_kernel<<<grid, 256, 0, stream>>>(
         d_in_frags, d_sorted_idx, n_frags, d_sd_keys, d_xend_sorted);
     CUDA_CHECK_VOID(cudaGetLastError());
 
     size_t scan_bytes = 0;
-    cub::DeviceScan::InclusiveScanByKey(
-        nullptr, scan_bytes, d_sd_keys, d_xend_sorted, d_xend_pmax,
-        GeckoMaxU64Op{}, (int)n_frags, GeckoEqU64Op{}, stream);
+    gecko_cub_inclusive_max_by_key_u64(
+        nullptr, scan_bytes, d_sd_keys, d_xend_sorted, d_xend_pmax, (int)n_frags, stream);
     gpu_ensure_cub_temp(d_cub_temp, cub_temp_cap, scan_bytes);
-    CUDA_CHECK_VOID(cub::DeviceScan::InclusiveScanByKey(
-        d_cub_temp, scan_bytes, d_sd_keys, d_xend_sorted, d_xend_pmax,
-        GeckoMaxU64Op{}, (int)n_frags, GeckoEqU64Op{}, stream));
+    CUDA_CHECK_VOID(gecko_cub_inclusive_max_by_key_u64(
+        d_cub_temp, scan_bytes, d_sd_keys, d_xend_sorted, d_xend_pmax, (int)n_frags, stream));
 
     uint32_t mark_grid = (n_frags + 256U) / 256U;
     frag_dedup_mark_keep_kernel<<<mark_grid, 256, 0, stream>>>(
@@ -289,10 +285,10 @@ static uint32_t gpu_dedup_tile_frags(
 
     /* d_sd_keys is now dead; ExclusiveSum writes strictly non-aliased d_keep_flags -> d_keep_pos */
     size_t sum_bytes = 0;
-    cub::DeviceScan::ExclusiveSum(
+    gecko_cub_exclusive_sum_u32(
         nullptr, sum_bytes, d_keep_flags, d_keep_pos, (int)(n_frags + 1U), stream);
     gpu_ensure_cub_temp(d_cub_temp, cub_temp_cap, sum_bytes);
-    CUDA_CHECK_VOID(cub::DeviceScan::ExclusiveSum(
+    CUDA_CHECK_VOID(gecko_cub_exclusive_sum_u32(
         d_cub_temp, sum_bytes, d_keep_flags, d_keep_pos, (int)(n_frags + 1U), stream));
 
     /* Compact surviving fragments directly into buf1[b2..] (zero D2D copy back!) */

@@ -17,6 +17,8 @@ fn main() {
     println!("cargo:rerun-if-env-changed=NVCC");
 
     let cuda_sources = [
+        "cuda/cuda_cub_ops.cuh",
+        "cuda/cuda_cub_ops.cu",
         "cuda/cuda_common.cuh",
         "cuda/cuda_index.cu",
         "cuda/cuda_query.cu",
@@ -47,17 +49,23 @@ fn main() {
         });
     let arch_flags: Vec<&str> = arch_str.split_whitespace().collect();
 
-    let cu_files = [
-        ("cuda/cuda_index.cu", "cuda_index.o"),
-        ("cuda/cuda_query.cu", "cuda_query.o"),
-        ("cuda/cuda_extend.cu", "cuda_extend.o"),
-        ("cuda/cuda_minimizer.cu", "cuda_minimizer.o"),
-        ("cuda/cuda_bridge.cu", "cuda_bridge.o"),
+    // Put cuda_cub_ops.cu FIRST so on 2-vCPU boxes (e.g. Colab) the heaviest TU starts immediately
+    // alongside the lighter kernel TUs (LPT scheduling).
+    let cu_files: [(&str, &str, bool); 6] = [
+        ("cuda/cuda_cub_ops.cu", "cuda_cub_ops.o", false),
+        ("cuda/cuda_query.cu", "cuda_query.o", true),
+        ("cuda/cuda_minimizer.cu", "cuda_minimizer.o", true),
+        ("cuda/cuda_index.cu", "cuda_index.o", true),
+        ("cuda/cuda_bridge.cu", "cuda_bridge.o", true),
+        ("cuda/cuda_extend.cu", "cuda_extend.o", true),
     ];
 
     let stamp_path = out_dir.join("nvcc_arch.stamp");
     let stamp_val = format!("{nvcc}\n{arch_str}\n");
     let stamp_ok = std::fs::read_to_string(&stamp_path).ok().as_deref() == Some(stamp_val.as_str());
+    let cub_hdr_mtime = std::fs::metadata("cuda/cuda_cub_ops.cuh")
+        .and_then(|m| m.modified())
+        .ok();
     let common_mtime = std::fs::metadata("cuda/cuda_common.cuh")
         .and_then(|m| m.modified())
         .ok();
@@ -67,13 +75,15 @@ fn main() {
 
     let mut obj_paths = Vec::with_capacity(cu_files.len());
     let mut stale: Vec<(&str, PathBuf)> = Vec::new();
-    for (src, obj_name) in &cu_files {
+    for (src, obj_name, uses_common) in &cu_files {
         let obj_path = out_dir.join(obj_name);
         let obj_mtime = std::fs::metadata(&obj_path).and_then(|m| m.modified()).ok();
         let src_mtime = std::fs::metadata(src).and_then(|m| m.modified()).ok();
         let up_to_date = stamp_ok
-            && match (obj_mtime, src_mtime, common_mtime, build_rs_mtime) {
-                (Some(om), Some(sm), Some(cm), Some(bm)) => om >= sm && om >= cm && om >= bm,
+            && match (obj_mtime, src_mtime, cub_hdr_mtime, common_mtime, build_rs_mtime) {
+                (Some(om), Some(sm), Some(chm), Some(cm), Some(bm)) => {
+                    om >= sm && om >= chm && om >= bm && (!uses_common || om >= cm)
+                }
                 _ => false,
             };
         if !up_to_date {

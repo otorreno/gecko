@@ -19,6 +19,7 @@
 
 #ifdef __CUDACC__
 #include <cuda_runtime.h>
+#include "cuda_cub_ops.cuh"
 #define GECKO_HD __host__ __device__ __forceinline__
 #else
 #define GECKO_HD static inline

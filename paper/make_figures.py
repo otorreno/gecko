@@ -15,8 +15,9 @@ PAPER_DIR = Path(__file__).resolve().parent
 FIG_DIR = PAPER_DIR / "figures"
 FIG_DIR.mkdir(exist_ok=True)
 
-ZIP_RUN1 = Path("/home/antigravity/gecko2_paper_results.zip")
-ZIP_RUN3 = Path("/home/antigravity/gecko2_paper_results_(2).zip")
+ZIP_LEGACY = Path("/home/antigravity/gecko2_paper_results.zip")
+ZIP_EXPS16 = Path("/home/antigravity/upload/29e4b471-402b-40da-81e3-912497a2c31d/gecko2_paper_results_(1).zip")
+ZIP_EXP7   = Path("/home/antigravity/upload/8f358bc9-b139-42e9-a276-901d493de362/gecko2_paper_results_(2).zip")
 
 plt.rcParams.update({
     "font.family": "sans-serif",
@@ -33,26 +34,37 @@ plt.rcParams.update({
 
 
 def main():
-    zf1 = zipfile.ZipFile(ZIP_RUN1)
-    zf3 = zipfile.ZipFile(ZIP_RUN3)
+    zf_old = zipfile.ZipFile(ZIP_LEGACY)
+    zf_new = zipfile.ZipFile(ZIP_EXPS16)
+    zf_e7  = zipfile.ZipFile(ZIP_EXP7)
 
-    e1 = json.loads(zf1.read("exp1_original_paper_pairwise.json"))
-    e2_rows = list(csv.DictReader(zf1.read("exp2_all_vs_all_45pairs.csv").decode().splitlines()))
-    e3_json = json.loads(zf1.read("exp3_human_vs_chimp_24chr.json"))
-    e4a_rows = list(csv.DictReader(zf1.read("exp4a_slab_memory.csv").decode().splitlines()))
-    e4b_rows = list(csv.DictReader(zf1.read("exp4b_wl_fl_sensitivity.csv").decode().splitlines()))
-    e5_json = json.loads(zf3.read("exp5_human_chimp_all_at_once.json"))
-    e6_json = json.loads(zf3.read("exp6_yeast_plants_gpu_showcase.json"))
+    # Merge unchanged legacy_v1 / c_fast baselines with refreshed cpu / cuda results (commit 254e719)
+    e1_old = json.loads(zf_old.read("exp1_original_paper_pairwise.json"))
+    e1_new = json.loads(zf_new.read("exp1_original_paper_pairwise.json"))
+    e1 = {}
+    for k, row_new in e1_new.items():
+        merged = dict(e1_old.get(k, {}))
+        merged.update(row_new)
+        e1[k] = merged
+
+    e2_rows = list(csv.DictReader(zf_new.read("exp2_all_vs_all_45pairs.csv").decode().splitlines()))
+    e3_old = json.loads(zf_old.read("exp3_human_vs_chimp_24chr.json"))
+    e3_new = json.loads(zf_new.read("exp3_human_vs_chimp_24chr.json"))
+    e4a_rows = list(csv.DictReader(zf_new.read("exp4a_slab_memory.csv").decode().splitlines()))
+    e4b_rows = list(csv.DictReader(zf_new.read("exp4b_wl_fl_sensitivity.csv").decode().splitlines()))
+    e5_json = json.loads(zf_new.read("exp5_human_chimp_all_at_once.json"))
+    e6_json = json.loads(zf_new.read("exp6_yeast_plants_gpu_showcase.json"))
+    e7_json = json.loads(zf_e7.read("exp7_kegalign_comparison.json"))
 
     chr_order = [f"chr{i}" for i in range(1, 23)] + ["chrX", "chrY"]
     chr24 = []
     for ch in chr_order:
-        if ch in e3_json:
+        if ch in e3_new:
             chr24.append({
                 "chr": ch,
-                "cpu_wall": e3_json[ch]["cpu"]["wall_s"],
-                "c_fast_wall": e3_json[ch]["c_fast"]["wall_s"],
-                "cuda_wall": e3_json[ch]["cuda"]["wall_s"],
+                "cpu_wall": e3_new[ch]["cpu"]["wall_s"],
+                "c_fast_wall": e3_old[ch]["c_fast"]["wall_s"],
+                "cuda_wall": e3_new[ch]["cuda"]["wall_s"],
             })
 
     # =========================================================================
@@ -84,11 +96,11 @@ def main():
     chr1_pub_sp = 11848.15 / e1["hs_pt_chr1"]["cuda"]["wall_s"]
     chr1_cpu_sp = e1["hs_pt_chr1"]["cpu"]["wall_s"] / e1["hs_pt_chr1"]["cuda"]["wall_s"]
     ax.annotate(f"{dros_sp:.0f}× vs v1\n(0 B disk)", xy=(3, e1["drosophila"]["cuda"]["wall_s"]),
-                xytext=(2.05, 0.06), fontsize=7.8, fontweight="bold", color="#1e8449",
+                xytext=(2.05, 0.055), fontsize=7.8, fontweight="bold", color="#1e8449",
                 arrowprops=dict(arrowstyle="->", color="#1e8449", lw=1.0))
     ax.annotate(f"{chr1_pub_sp:,.0f}× vs 2015 v1\n{chr1_cpu_sp:.1f}× vs Rust CPU",
                 xy=(4, e1["hs_pt_chr1"]["cuda"]["wall_s"]),
-                xytext=(2.85, 0.14), fontsize=7.6, fontweight="bold", color="#1e8449",
+                xytext=(2.82, 0.13), fontsize=7.6, fontweight="bold", color="#1e8449",
                 arrowprops=dict(arrowstyle="->", color="#1e8449", lw=1.0))
 
     ax.set_yscale("log")
@@ -127,14 +139,15 @@ def main():
     cpu_tot3 = sum(r["cpu_wall"] for r in chr24)
     cf_tot3  = sum(r["c_fast_wall"] for r in chr24)
     cu_tot3  = sum(r["cuda_wall"] for r in chr24)
+    cu_stream2 = e5_json["mode_5a"]["cuda_2streams"]["wall_s"]
     ax.plot(xc, [r["c_fast_wall"] for r in chr24], marker="^", color="#e67e22", lw=1.5, ms=4.5, ls="--",
             label=f"C gecko_fast ({cf_tot3:.1f} s total)")
     ax.plot(xc, [r["cpu_wall"] for r in chr24], marker="o", color="#2980b9", lw=1.7, ms=4.5,
             label=f"GECKO 2 Rust CPU ({cpu_tot3:.1f} s total)")
     ax.plot(xc, [r["cuda_wall"] for r in chr24], marker="*", color="#27ae60", lw=1.9, ms=7.0,
-            label=f"GECKO 2 CUDA T4 ({cu_tot3:.1f} s, {cpu_tot3/cu_tot3:.1f}×; 22.8 s streamed)")
+            label=f"GECKO 2 CUDA T4 ({cu_tot3:.1f} s, {cpu_tot3/cu_tot3:.1f}×; {cu_stream2:.1f} s streamed)")
     ax.set_yscale("log")
-    ax.set_ylim(0.3, 120)
+    ax.set_ylim(0.25, 120)
     ax.set_xticks(xc)
     ax.set_xticklabels([r["chr"].replace("chr", "") for r in chr24], rotation=45)
     ax.set_xlabel("Chromosome (Human GRCh38.p14 × Chimp Clint_PTRv2)")
@@ -154,10 +167,10 @@ def main():
     ax.bar(xd - w/2, cpu_v, width=w, color="#2980b9", edgecolor="black", lw=0.5, label="GECKO 2 Rust CPU (2 vCPUs)")
     ax.bar(xd + w/2, cu_v,  width=w, color="#27ae60", edgecolor="black", lw=0.5, label="GECKO 2 CUDA (Tesla T4)")
     for i, (cv, gv) in enumerate(zip(cpu_v, cu_v)):
-        ax.text(i, max(cv, gv) + 1.1, f"{cv/gv:.1f}×", ha="center", va="bottom",
+        ax.text(i, max(cv, gv) + 0.9, f"{cv/gv:.1f}×", ha="center", va="bottom",
                 fontsize=7.8, fontweight="bold", color="#1e8449")
     ax.set_xticks(xd); ax.set_xticklabels(sp_labels)
-    ax.set_ylim(0, max(cpu_v) * 1.20)
+    ax.set_ylim(0, max(cpu_v) * 1.22)
     ax.set_xlabel("Target Mammalian Chromosome 1 (vs. Homo sapiens chr1)")
     ax.set_ylabel("Wall Time (s)")
     ax.set_title("(D) Same-Machine CPU vs. CUDA Across 9 Mammals (2015 Fig. 2)")
@@ -182,13 +195,13 @@ def main():
         for j, b in enumerate(codes):
             if j > i and (a, b) in lookup:
                 mat[i, j] = lookup[(a, b)]
-    im = ax1.imshow(mat, cmap="YlGnBu", vmin=0.5, vmax=2.6)
+    im = ax1.imshow(mat, cmap="YlGnBu", vmin=0.5, vmax=2.2)
     for i in range(10):
         for j in range(10):
             if not np.isnan(mat[i, j]):
                 val = mat[i, j]
                 ax1.text(j, i, f"{val:.2f}", ha="center", va="center", fontsize=6.9,
-                         color="white" if val > 1.85 else "#1c2833", fontweight="bold")
+                         color="white" if val > 1.65 else "#1c2833", fontweight="bold")
             elif i == j:
                 ax1.text(j, i, "—", ha="center", va="center", fontsize=8, color="#bdc3c7")
     ax1.set_xticks(range(10)); ax1.set_xticklabels(codes)
@@ -259,12 +272,12 @@ def main():
     ax1_r.plot(xa, cpu_wt, marker="o", ls="--", color="#1f618d", lw=2.0, ms=6.0, label="Rust CPU Wall (s)")
     ax1_r.plot(xa, cu_wt,  marker="*", ls="-",  color="#1e8449", lw=2.0, ms=8.5, label="CUDA T4 Wall (s)")
     ax1_r.set_ylabel("Wall Time (s)")
-    ax1_r.set_ylim(0, 62)
+    ax1_r.set_ylim(0, 50)
     ax1_r.spines["top"].set_visible(False)
 
     sp_512 = cpu_wt[0] / cu_wt[0]
     ax1_r.annotate(f"{sp_512:.1f}× faster\n({cu_wt[0]:.2f} s vs {cpu_wt[0]:.1f} s)",
-                   xy=(0, cu_wt[0]), xytext=(0.75, 19),
+                   xy=(0, cu_wt[0]), xytext=(0.75, 16),
                    fontsize=7.5, fontweight="bold", color="#1e8449",
                    bbox=dict(boxstyle="round,pad=0.25", fc="#eafaf1", ec="#27ae60", lw=0.7),
                    arrowprops=dict(arrowstyle="->", color="#1e8449", lw=1.0, connectionstyle="arc3,rad=-0.12"))
@@ -279,10 +292,10 @@ def main():
     # --- Panel B: Ablation 4B ((WL, FL) Sensitivity Frontier on Drosophila 2R x 3) ---
     wls = [12, 16, 24, 32]
     m4b = {(int(r["wl"]), int(r["fl"])): r for r in e4b_rows}
-    fl20_sp   = [float(m4b[(wl, 20)]["wall_speedup"]) for wl in wls]
-    fl100_sp  = [float(m4b[(wl, 100)]["wall_speedup"]) for wl in wls]
-    fl1000_sp = [float(m4b[(wl, 1000)]["wall_speedup"]) for wl in wls]
-    fl20_comp = [float(m4b[(wl, 20)]["compute_speedup"]) for wl in wls]
+    fl20_sp   = [float(m4b[(wl, 20)]["cpu_wall_s"]) / float(m4b[(wl, 20)]["cuda_wall_s"]) for wl in wls]
+    fl100_sp  = [float(m4b[(wl, 100)]["cpu_wall_s"]) / float(m4b[(wl, 100)]["cuda_wall_s"]) for wl in wls]
+    fl1000_sp = [float(m4b[(wl, 1000)]["cpu_wall_s"]) / float(m4b[(wl, 1000)]["cuda_wall_s"]) for wl in wls]
+    fl20_comp = [float(m4b[(wl, 20)]["cpu_compute_s"]) / float(m4b[(wl, 20)]["cuda_compute_s"]) for wl in wls]
     hsps_hi   = ["11.0k–13.4k\nHSPs", "9.8k–11.2k\nHSPs", "5.7k–6.0k\nHSPs", "3.5k\nHSPs"]
 
     xb = np.arange(len(wls))
@@ -296,29 +309,29 @@ def main():
     for b_idx, (bars, vals) in enumerate([(b1, fl20_sp), (b2, fl100_sp), (b3, fl1000_sp)]):
         for i, (bar, v) in enumerate(zip(bars, vals)):
             tx = bar.get_x() + bar.get_width()/2
-            ty = v + 0.28
+            ty = v + 0.30
             ha = "center"
-            if b_idx == 0 and abs(fl20_comp[i] - v) < 0.9:
+            if b_idx == 0 and abs(fl20_comp[i] - v) < 1.1:
                 tx -= 0.11
                 ty = v + 0.10
                 ha = "right"
             ax2.text(tx, ty, f"{v:.1f}×", ha=ha, va="bottom",
                      fontsize=7.0, fontweight="bold", color="#1c2833")
-    ax2.text(0 - wb, fl20_comp[0] + 0.45, f"{fl20_comp[0]:.1f}× comp", ha="center", va="bottom",
+    ax2.text(0 - wb, fl20_comp[0] + 0.55, f"{fl20_comp[0]:.1f}× comp", ha="center", va="bottom",
              fontsize=7.4, fontweight="bold", color="#d35400")
     for i, htxt in enumerate(hsps_hi):
         if i > 0:
-            ax2.text(i, 6.2, htxt, ha="center", va="bottom", fontsize=7.2, color="#566573",
+            ax2.text(i, 6.8, htxt, ha="center", va="bottom", fontsize=7.2, color="#566573",
                      bbox=dict(boxstyle="round,pad=0.22", fc="#f8f9f9", ec="#d5d8dc", lw=0.6))
         else:
-            ax2.text(0.58, 13.6, "WL=12: 3.8× more HSPs\n(13,414; 100.0% exact)", ha="left", va="center",
+            ax2.text(0.55, 16.5, "WL=12: 3.8× more HSPs\n(13,414; 100.0% exact)", ha="left", va="center",
                      fontsize=7.4, fontweight="bold", color="#1e8449",
                      bbox=dict(boxstyle="round,pad=0.28", fc="#eafaf1", ec="#27ae60", lw=0.7))
 
     ax2.set_xticks(xb); ax2.set_xticklabels([f"WL = {wl}" for wl in wls])
     ax2.set_xlabel("Seed Word Length (D. melanogaster 2R × D. pseudoobscura 3, 20 Mb)")
     ax2.set_ylabel("CUDA T4 Speedup over Rust CPU (×)")
-    ax2.set_ylim(0, 17.8)
+    ax2.set_ylim(0, 20.5)
     ax2.grid(True, axis="y", alpha=0.22)
     ax2.set_title("(B) Ablation 4B: Dense Short-Seed & Frequency-Limit Frontier")
     ax2.legend(loc="upper right", frameon=True, framealpha=0.92, fontsize=7.4)
@@ -334,7 +347,6 @@ def main():
     fig = plt.figure(figsize=(13.2, 8.6))
     gs = fig.add_gridspec(2, 3, height_ratios=[0.95, 1.35], hspace=0.34, wspace=0.14)
 
-    # Top row spans all 3 columns: Multi-genome GPU vs CPU benchmark summary (Exp 5A, 6A, 6B, 6C)
     ax_top = fig.add_subplot(gs[0, :])
     suites = [
         "Yeast Clade\n(6 spp., 15 pairs,\n71 Mb, k=16)",
@@ -366,7 +378,7 @@ def main():
     ax_top.bar(xt,      cu1_times, width=wt, color="#2ecc71", edgecolor="black", lw=0.5, label="GECKO 2 CUDA T4 (1 stream)")
     ax_top.bar(xt + wt, cu2_times, width=wt, color="#1e8449", edgecolor="black", lw=0.5, label="GECKO 2 CUDA T4 (2 streams)")
     ax_top.set_yscale("log")
-    ax_top.set_ylim(0.8, 1800)
+    ax_top.set_ylim(0.45, 1600)
     ax_top.set_xticks(xt); ax_top.set_xticklabels(suites)
     ax_top.set_ylabel("Total Wall Time (s, log)")
     ax_top.set_title("(A) Multi-Species Eukaryotic All-vs-All & Streaming Whole-Genome GPU Throughput (Experiments 5A & 6)")
@@ -380,10 +392,9 @@ def main():
         ax_top.text(i - wt, cpu_times[i] * 1.18, f"{cpu_times[i]:.1f}s{est_tag}", ha="center", va="bottom",
                     fontsize=7.6, color="#1f618d", fontweight="bold")
         best_x = (i + wt) if cu2_times[i] < cu1_times[i] else i
-        ax_top.text(best_x, best_cu * 1.22, f"{best_cu:.2f}s\n({sp:.1f}×)", ha="center", va="bottom",
+        ax_top.text(best_x, best_cu * 1.24, f"{best_cu:.2f}s\n({sp:.1f}×)", ha="center", va="bottom",
                     fontsize=7.6, color="#1e8449", fontweight="bold")
 
-    # Bottom row: 3 synteny dotplots rendered directly by GECKO 2
     dot_specs = [
         ("exp6_yeast_saccharomyces_S_cerevisiae-S_paradoxus.png",
          "(B) S. cerevisiae × S. paradoxus\n(12.2 Mb, 16 chrs; 15,745 HSPs)"),
@@ -394,7 +405,7 @@ def main():
     ]
     for col_idx, (fname, title) in enumerate(dot_specs):
         ax_d = fig.add_subplot(gs[1, col_idx])
-        img = mpimg.imread(io.BytesIO(zf3.read(fname)))
+        img = mpimg.imread(io.BytesIO(zf_new.read(fname)))
         ax_d.imshow(img)
         ax_d.set_xticks([]); ax_d.set_yticks([])
         for sp_name in ("top", "right", "left", "bottom"):
@@ -407,7 +418,136 @@ def main():
     plt.savefig(FIG_DIR / "gecko2_eukaryote_showcase.png", dpi=300, bbox_inches="tight")
     plt.close(fig)
 
-    print("Generated publication figures in paper/figures/:")
+    # =========================================================================
+    # FIGURE 6: Experiment 7 — Head-to-Head GPU HSP Benchmark (GECKO 2 CUDA vs KegAlign)
+    # =========================================================================
+    fig, axes = plt.subplots(1, 3, figsize=(13.6, 4.45), gridspec_kw={"width_ratios": [1.35, 1.0, 1.0]})
+
+    ds_keys = ["drosophila", "hs_pt_chr1_sm", "hs_mmu_chr1_sm"]
+    ds_short = [
+        "Drosophila\n2R × 3\n(21 × 20 Mb)",
+        "Human × Chimp\nchr1 (SM)\n(249 × 228 Mb)",
+        "Human × Mouse\nchr1 (SM)\n(249 × 195 Mb)",
+    ]
+    xd = np.arange(len(ds_keys))
+
+    # --- Panel A: Wall Time (log scale) across Regimes A, C, and KegAlign Default ---
+    ax = axes[0]
+    w7 = 0.16
+    g2_a20  = [e7_json[k]["A_gecko2_matched_fl20"]["wall_s"]  for k in ds_keys]
+    g2_a100 = [e7_json[k]["A_gecko2_matched_fl100"]["wall_s"] for k in ds_keys]
+    keg_a   = [e7_json[k]["A_kegalign_matched"]["wall_s"]     for k in ds_keys]
+    g2_c20  = [e7_json[k]["C_gecko2_ts1_k3000_fl20"]["wall_s"] for k in ds_keys]
+    keg_b   = [e7_json[k]["B_kegalign_default"]["wall_s"]     for k in ds_keys]
+    keg_b_to = [not e7_json[k]["B_kegalign_default"].get("ok", False) for k in ds_keys]
+
+    ax.bar(xd - 2*w7, g2_a20,  width=w7, color="#1e8449", edgecolor="black", lw=0.5, label="GECKO 2 A (matched, FL=20)")
+    ax.bar(xd - w7,   g2_a100, width=w7, color="#2ecc71", edgecolor="black", lw=0.5, label="GECKO 2 A (matched, FL=100)")
+    ax.bar(xd,        keg_a,   width=w7, color="#e67e22", edgecolor="black", lw=0.5, label="KegAlign A (matched, T=0)")
+    ax.bar(xd + w7,   g2_c20,  width=w7, color="#2980b9", edgecolor="black", lw=0.5, label="GECKO 2 C (T=1, ts=1, FL=20)")
+    b_kb = ax.bar(xd + 2*w7, keg_b, width=w7, color="#c0392b", edgecolor="black", lw=0.5, label="KegAlign Default (T=1)")
+    for i, (bar, is_to) in enumerate(zip(b_kb, keg_b_to)):
+        if is_to:
+            bar.set_hatch("///")
+            bar.set_facecolor("#e74c3c")
+            ax.text(bar.get_x() + bar.get_width()/2, keg_b[i] * 1.15, ">600s\n(TO)",
+                    ha="center", va="bottom", fontsize=6.8, fontweight="bold", color="#922b21")
+        else:
+            ax.text(bar.get_x() + bar.get_width()/2, keg_b[i] * 1.15, f"{keg_b[i]:.1f}s",
+                    ha="center", va="bottom", fontsize=6.8, color="#922b21")
+
+    for i in range(len(ds_keys)):
+        sp_a = keg_a[i] / g2_a20[i]
+        ax.text(xd[i] - 2.18*w7, g2_a20[i] * 1.15, f"{g2_a20[i]:.2f}s", ha="center", va="bottom",
+                fontsize=6.3, fontweight="bold", color="#1e8449")
+        ax.text(xd[i], keg_a[i] * 1.16, f"{keg_a[i]:.1f}s\n({sp_a:.1f}×)", ha="center", va="bottom",
+                fontsize=6.6, fontweight="bold", color="#a04000")
+
+    ax.axhline(600, color="#c0392b", linestyle=":", linewidth=0.9, alpha=0.65)
+    ax.set_yscale("log")
+    ax.set_ylim(0.22, 2600)
+    ax.set_xticks(xd); ax.set_xticklabels(ds_short)
+    ax.set_ylabel("GPU HSP Wall Time (s, log)")
+    ax.set_title("(A) Runtime: GECKO 2 CUDA vs. KegAlign")
+    ax.grid(True, axis="y", which="both", alpha=0.22)
+    ax.legend(loc="upper left", frameon=True, framealpha=0.92, fontsize=6.6)
+
+    # --- Panel B: Peak Host RAM (RSS) & VRAM Comparison (Regime A Matched) ---
+    ax = axes[1]
+    wm = 0.20
+    g2_rss  = [e7_json[k]["A_gecko2_matched_fl20"]["rss_mib"]       for k in ds_keys]
+    keg_rss = [e7_json[k]["A_kegalign_matched"]["rss_mib"]          for k in ds_keys]
+    g2_vram = [e7_json[k]["A_gecko2_matched_fl20"]["peak_vram_mib"] for k in ds_keys]
+    keg_vram = [e7_json[k]["A_kegalign_matched"]["peak_vram_mib"]   for k in ds_keys]
+
+    ax.bar(xd - 1.5*wm, g2_rss,   width=wm, color="#27ae60", edgecolor="black", lw=0.5, label="GECKO 2 Host RSS")
+    ax.bar(xd - 0.5*wm, keg_rss,  width=wm, color="#e67e22", edgecolor="black", lw=0.5, label="KegAlign Host RSS")
+    ax.bar(xd + 0.5*wm, g2_vram,  width=wm, color="#1f618d", edgecolor="black", lw=0.5, label="GECKO 2 Peak VRAM")
+    ax.bar(xd + 1.5*wm, keg_vram, width=wm, color="#922b21", edgecolor="black", lw=0.5, label="KegAlign Peak VRAM")
+
+    for i in range(len(ds_keys)):
+        rss_ratio = keg_rss[i] / g2_rss[i]
+        x_off = -0.95*wm if i == 0 else -0.55*wm
+        ax.text(xd[i] + x_off, keg_rss[i] + 95, f"{rss_ratio:.1f}×\nRAM", ha="center", va="bottom",
+                fontsize=6.7, fontweight="bold", color="#a04000")
+
+    ax.set_ylim(0, 4450)
+    ax.set_xticks(xd); ax.set_xticklabels(ds_short)
+    ax.set_ylabel("Peak Memory Footprint (MiB)")
+    ax.set_title("(B) Host RAM & VRAM (Regime A)")
+    ax.grid(True, axis="y", alpha=0.22)
+    ax.legend(loc="upper left", frameon=True, framealpha=0.92, fontsize=6.7)
+
+    # --- Panel C: Query Coverage (%) Across Sensitivity Regimes ---
+    ax = axes[2]
+    wc = 0.19
+    cov_b   = [e7_json[k]["B_gecko2_default"]["query_cov_pct"]       for k in ds_keys]
+    cov_a20 = [e7_json[k]["A_gecko2_matched_fl20"]["query_cov_pct"]  for k in ds_keys]
+    cov_ka  = [e7_json[k]["A_kegalign_matched"]["query_cov_pct"]     for k in ds_keys]
+    cov_c20 = [e7_json[k]["C_gecko2_ts1_k3000_fl20"]["query_cov_pct"] for k in ds_keys]
+
+    ax.bar(xd - 1.5*wc, cov_b,   width=wc, color="#95a5a6", edgecolor="black", lw=0.5, label="GECKO 2 Default (exact k)")
+    ax.bar(xd - 0.5*wc, cov_a20, width=wc, color="#27ae60", edgecolor="black", lw=0.5, label="GECKO 2 A (w12s18, T=0)")
+    ax.bar(xd + 0.5*wc, cov_ka,  width=wc, color="#e67e22", edgecolor="black", lw=0.5, label="KegAlign A (w12s18, T=0)")
+    ax.bar(xd + 1.5*wc, cov_c20, width=wc, color="#2980b9", edgecolor="black", lw=0.5, label="GECKO 2 C (w12s18, T=1)")
+
+    # Annotate exact percentages cleanly with zero overlap
+    for i in range(len(ds_keys)):
+        if i == 0:
+            ax.text(xd[i] - 0.5*wc, cov_a20[i] + 1.4, f"{cov_a20[i]:.1f}%", ha="center", va="bottom",
+                    fontsize=6.4, fontweight="bold", color="#1e8449", rotation=90)
+            ax.text(xd[i] + 0.5*wc, cov_ka[i] + 1.4, f"{cov_ka[i]:.1f}%", ha="center", va="bottom",
+                    fontsize=6.4, color="#a04000", rotation=90)
+            ax.text(xd[i] + 1.5*wc, cov_c20[i] + 1.4, f"{cov_c20[i]:.1f}%", ha="center", va="bottom",
+                    fontsize=6.4, fontweight="bold", color="#1f618d", rotation=90)
+        elif i == 2:
+            ax.text(xd[i] - 0.5*wc, cov_a20[i] + 1.5, f"{cov_a20[i]:.2f}%", ha="center", va="bottom",
+                    fontsize=6.4, fontweight="bold", color="#1e8449", rotation=90)
+            ax.text(xd[i] + 0.5*wc, cov_ka[i] + 1.5, f"{cov_ka[i]:.2f}%", ha="center", va="bottom",
+                    fontsize=6.4, color="#a04000", rotation=90)
+            ax.text(xd[i] + 1.5*wc, cov_c20[i] + 1.5, f"{cov_c20[i]:.2f}%", ha="center", va="bottom",
+                    fontsize=6.4, fontweight="bold", color="#1f618d", rotation=90)
+        else:
+            ax.text(xd[i] - 0.5*wc, cov_a20[i] + 1.4, f"{cov_a20[i]:.1f}%", ha="center", va="bottom",
+                    fontsize=6.5, fontweight="bold", color="#1e8449")
+            ax.text(xd[i] + 0.5*wc, cov_ka[i] + 1.4, f"{cov_ka[i]:.1f}%", ha="center", va="bottom",
+                    fontsize=6.4, color="#a04000", rotation=90)
+            ax.text(xd[i] + 1.5*wc, cov_c20[i] + 1.4, f"{cov_c20[i]:.1f}%", ha="center", va="bottom",
+                    fontsize=6.5, fontweight="bold", color="#1f618d")
+
+    ax.set_ylim(0, 92)
+    ax.set_xticks(xd); ax.set_xticklabels(ds_short)
+    ax.set_ylabel("Query Sequence Coverage (%)")
+    ax.set_title("(C) Sensitivity: Query Coverage (%)")
+    ax.grid(True, axis="y", alpha=0.22)
+    ax.legend(loc="upper left", frameon=True, framealpha=0.92, fontsize=6.5)
+
+    plt.tight_layout(pad=1.2)
+    plt.savefig(FIG_DIR / "gecko2_kegalign_benchmark.pdf", bbox_inches="tight")
+    plt.savefig(FIG_DIR / "gecko2_kegalign_benchmark.png", dpi=300, bbox_inches="tight")
+    plt.close(fig)
+
+    print("Generated all 5 publication figures in paper/figures/:")
     for p in sorted(FIG_DIR.glob("gecko2_*")):
         print(f"  {p.name:38s} {p.stat().st_size:8,d} B")
 

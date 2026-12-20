@@ -105,6 +105,20 @@ fn can_key_be_palindrome(wl: usize, spaced_mask: Option<u64>) -> bool {
     (wl & 1) == 0 || spaced_mask.is_some_and(|sm| ((sm >> (wl - 1)) & 3) == 0)
 }
 
+/// Software prefetch into L1d/L2 cache (`_MM_HINT_T0` on x86_64) for imminent rolling `seq_y`
+/// loads (`i + 8` lookahead inside miss drainers, saturating LFBs without overflow).
+#[inline(always)]
+pub(crate) fn prefetch_t0<T>(ptr: *const T) {
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        core::arch::x86_64::_mm_prefetch(ptr as *const i8, core::arch::x86_64::_MM_HINT_T0);
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let _ = ptr;
+    }
+}
+
 /// Software prefetch into L2 cache (`_MM_HINT_T1` on x86_64) for L3-resident Bloom blocks
 /// without evicting L1d active-diagonal ring or batch stack buffers.
 #[inline(always)]

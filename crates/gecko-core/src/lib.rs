@@ -3,6 +3,7 @@ pub mod extend;
 pub mod formats;
 pub mod hits;
 pub mod kmer;
+pub(crate) mod mem;
 pub mod minimizer;
 pub mod pipeline;
 pub mod radix;

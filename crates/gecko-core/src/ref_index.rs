@@ -113,35 +113,60 @@ pub(crate) fn prefetch_t0<T>(ptr: *const T) {
     unsafe {
         core::arch::x86_64::_mm_prefetch(ptr as *const i8, core::arch::x86_64::_MM_HINT_T0);
     }
-    #[cfg(not(target_arch = "x86_64"))]
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        core::arch::asm!(
+            "prfm pldl1keep, [{p}]",
+            p = in(reg) ptr,
+            options(nostack, preserves_flags, readonly)
+        );
+    }
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
     {
         let _ = ptr;
     }
 }
 
-/// Software prefetch into L2 cache (`_MM_HINT_T1` on x86_64) for L3-resident Bloom blocks
-/// without evicting L1d active-diagonal ring or batch stack buffers.
+/// Software prefetch into L2 cache (`_MM_HINT_T1` on x86_64, `prfm pldl2keep` on aarch64) for
+/// L3-resident Bloom blocks without evicting L1d active-diagonal ring or batch stack buffers.
 #[inline(always)]
 pub(crate) fn prefetch_t1<T>(ptr: *const T) {
     #[cfg(target_arch = "x86_64")]
     unsafe {
         core::arch::x86_64::_mm_prefetch(ptr as *const i8, core::arch::x86_64::_MM_HINT_T1);
     }
-    #[cfg(not(target_arch = "x86_64"))]
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        core::arch::asm!(
+            "prfm pldl2keep, [{p}]",
+            p = in(reg) ptr,
+            options(nostack, preserves_flags, readonly)
+        );
+    }
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
     {
         let _ = ptr;
     }
 }
 
-/// Software prefetch into L3/L2 cache (`_MM_HINT_T2` on x86_64, matching C `__builtin_prefetch(..., 0, 1)`
-/// so 64-wide random index prefetches do not evict hot diagonal-cache lines from L1d/L2).
+/// Software prefetch into L3/L2 cache (`_MM_HINT_T2` on x86_64, `prfm pldl3keep` on aarch64,
+/// matching C `__builtin_prefetch(..., 0, 1)` so 64-wide random index prefetches do not evict
+/// hot diagonal-cache lines from L1d/L2).
 #[inline(always)]
 pub(crate) fn prefetch_t2<T>(ptr: *const T) {
     #[cfg(target_arch = "x86_64")]
     unsafe {
         core::arch::x86_64::_mm_prefetch(ptr as *const i8, core::arch::x86_64::_MM_HINT_T2);
     }
-    #[cfg(not(target_arch = "x86_64"))]
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        core::arch::asm!(
+            "prfm pldl3keep, [{p}]",
+            p = in(reg) ptr,
+            options(nostack, preserves_flags, readonly)
+        );
+    }
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
     {
         let _ = ptr;
     }
@@ -1406,6 +1431,10 @@ pub(crate) fn probe_sorted_tags(
             // Safety: `use_avx2` verified by `is_x86_feature_detected!("avx2")` and `tags` padded.
             return unsafe { probe_bucket_u32_avx2(tags, start, end, tag) };
         }
+        #[cfg(target_arch = "aarch64")]
+        if start + 4 <= tags.len() {
+            return unsafe { probe_bucket_u32_neon(tags, start, end, tag) };
+        }
         let _ = use_avx2;
         return probe_bucket_linear_u32(tags, start, end, tag);
     }
@@ -1413,7 +1442,7 @@ pub(crate) fn probe_sorted_tags(
     probe_bucket_binary_u32(tags, start, end, tag)
 }
 
-/// Scalar sorted `u32` tag bucket probe (`<= 16` linear with early-exit, `> 16` binary search).
+/// Scalar (or 4-wide NEON on `aarch64`) sorted `u32` tag bucket probe.
 #[inline(always)]
 pub(crate) fn probe_sorted_tags_scalar(
     tags: &[u32],
@@ -1422,10 +1451,71 @@ pub(crate) fn probe_sorted_tags_scalar(
     tag: u32,
 ) -> (usize, usize) {
     let len = end - start;
+    if len == 0 {
+        return (start, start);
+    }
+    #[cfg(target_arch = "aarch64")]
+    if len <= 24 && start + 4 <= tags.len() {
+        return unsafe { probe_bucket_u32_neon(tags, start, end, tag) };
+    }
     if len <= 16 {
         probe_bucket_linear_u32(tags, start, end, tag)
     } else {
         probe_bucket_binary_u32(tags, start, end, tag)
+    }
+}
+
+/// 4-wide ARM NEON branchless sorted `u32` tag probe (requires `tags` padded with >= 4 sentinels).
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+#[inline]
+unsafe fn probe_bucket_u32_neon(
+    tags: &[u32],
+    start: usize,
+    end: usize,
+    tag: u32,
+) -> (usize, usize) {
+    use core::arch::aarch64::*;
+
+    let ptr = tags.as_ptr();
+    let vtag = vdupq_n_u32(tag);
+    let weights = unsafe { vld1q_u32([1u32, 2, 4, 8].as_ptr()) };
+    let len = end - start;
+
+    if len <= 4 {
+        let vcand = unsafe { vld1q_u32(ptr.add(start)) };
+        let eq = vceqq_u32(vcand, vtag);
+        let mask = vaddvq_u32(vandq_u32(eq, weights)) & ((1u32 << len) - 1);
+        if mask == 0 {
+            return (start, start);
+        }
+        let lo = start + mask.trailing_zeros() as usize;
+        let hi = start + (32 - mask.leading_zeros()) as usize;
+        return (lo, hi);
+    }
+
+    let mut j = start;
+    let mut found_lo = usize::MAX;
+    let mut found_hi = 0usize;
+    while j < end {
+        let rem = (end - j).min(4);
+        let vcand = unsafe { vld1q_u32(ptr.add(j)) };
+        let eq = vceqq_u32(vcand, vtag);
+        let mask = vaddvq_u32(vandq_u32(eq, weights)) & ((1u32 << rem) - 1);
+        if mask != 0 {
+            if found_lo == usize::MAX {
+                found_lo = j + mask.trailing_zeros() as usize;
+            }
+            found_hi = j + (32 - mask.leading_zeros()) as usize;
+        } else if found_lo != usize::MAX || unsafe { *ptr.add(j + rem - 1) } > tag {
+            break;
+        }
+        j += 4;
+    }
+    if found_lo == usize::MAX {
+        (start, start)
+    } else {
+        (found_lo, found_hi)
     }
 }
 
@@ -2968,6 +3058,13 @@ fn build_direct_csr<P: PackedPs>(
 
     drop(coarse_keys);
 
+    let pos_strand = P::into_vec(pos_strand);
+    crate::mem::advise_hugepage(&offsets);
+    match &pos_strand {
+        PosStrandVec::U32(v) => crate::mem::advise_hugepage(v),
+        PosStrandVec::U64(v) => crate::mem::advise_hugepage(v),
+    }
+
     Ok(RefIndex {
         word_length: wl,
         freq_limit,
@@ -2982,7 +3079,7 @@ fn build_direct_csr<P: PackedPs>(
             sub_bits,
             pext_plan,
             offsets,
-            pos_strand: P::into_vec(pos_strand),
+            pos_strand,
         },
         unique_bm,
         unique_bm_xor: 0,
@@ -4361,6 +4458,17 @@ fn build_hash_csr_inner<P: PackedPs>(
         k_h: kh,
     });
 
+    let pos_strand = P::into_vec(pos_strand);
+    crate::mem::advise_hugepage(&offsets);
+    crate::mem::advise_hugepage(&tags);
+    if let Some(ref b) = bloom {
+        crate::mem::advise_hugepage(&b.blocks);
+    }
+    match &pos_strand {
+        PosStrandVec::U32(v) => crate::mem::advise_hugepage(v),
+        PosStrandVec::U64(v) => crate::mem::advise_hugepage(v),
+    }
+
     Ok(RefIndex {
         word_length: wl,
         freq_limit,
@@ -4376,7 +4484,7 @@ fn build_hash_csr_inner<P: PackedPs>(
             hash_shift,
             offsets,
             tags,
-            pos_strand: P::into_vec(pos_strand),
+            pos_strand,
             bloom,
         },
         unique_bm: non_unique_bm,

@@ -29,7 +29,9 @@ use crate::extend::{
     extend_single_hit_with_seed_portable, has_avx2, has_bmi2, has_popcnt,
 };
 #[cfg(target_arch = "x86_64")]
-use crate::extend::{extend_single_hit_with_seed_avx2_bmi2, extend_single_hit_with_seed_avx2_swar};
+use crate::extend::{
+    extend_single_hit_with_seed_avx2_bmi2, extend_single_hit_with_seed_avx2_swar, has_avx512f,
+};
 use crate::formats::frags::Fragment;
 use crate::hits::Hit;
 use crate::pipeline::{CompareConfig, CompareResult, CompareStats, profile_enabled};
@@ -86,7 +88,7 @@ const SCORE_MASK: u32 = !POS_MASK; // 0xFFFF_FE00 (top 23 bits)
 const KP_CANON_MASK: u64 = (1u64 << 42) - 1; // 2 * max_kp (42 bits)
 const BLOCK_WINS: usize = 256; // exact 4 x u64 words in emit_bm[0..4]
 const MAX_W: usize = 16; // strictly > max window (12)
-const BUF_LEN: usize = 288; // >= BLOCK_WINS + MAX_W + 8 (8-lane aligned pad)
+const BUF_LEN: usize = 304; // >= BLOCK_WINS + MAX_W + 32 (16-lane AVX-512 aligned pad)
 
 // Flat 2-level radix Pass-1 staging constants (`W3-F8a`).
 const STAGE_CAP: usize = 64;
@@ -182,6 +184,7 @@ impl MinScratch {
 }
 
 /// Branchless binary-step sliding-window minimum over `src[0..n_wins + w - 1]` (portable).
+#[cfg_attr(target_arch = "aarch64", allow(dead_code))]
 #[inline]
 fn sliding_min_u32_portable(
     src: &[u32; BUF_LEN],
@@ -259,6 +262,7 @@ fn sliding_min_u32_portable(
 }
 
 /// Portable branchless block minimizer extractor (identical bit-for-bit output to AVX2 kernel).
+#[cfg_attr(target_arch = "aarch64", allow(dead_code))]
 #[allow(clippy::too_many_arguments)]
 fn extract_block_minimizers_portable<const NEED_RIGHT: bool, const FWD_ONLY: bool>(
     seq: &PackedSeq,
@@ -684,8 +688,571 @@ unsafe fn extract_block_minimizers_avx2<const NEED_RIGHT: bool, const FWD_ONLY: 
     }
 }
 
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f")]
+unsafe fn sliding_min_u32_avx512(
+    src: &[u32; BUF_LEN],
+    s2: &mut [u32; BUF_LEN],
+    s4: &mut [u32; BUF_LEN],
+    out: &mut [u32],
+    n_wins: usize,
+    w: usize,
+) {
+    use core::arch::x86_64::*;
+
+    let n_kps = n_wins + w - 1;
+    let sp = src.as_ptr();
+    let p2 = s2.as_mut_ptr();
+    let p4 = s4.as_mut_ptr();
+    let op = out.as_mut_ptr();
+
+    if w == 1 {
+        let mut i = 0;
+        while i < n_wins {
+            unsafe {
+                _mm512_storeu_si512(
+                    op.add(i) as *mut __m512i,
+                    _mm512_loadu_si512(sp.add(i) as *const __m512i),
+                );
+            }
+            i += 16;
+        }
+        return;
+    }
+    if w == 2 {
+        let mut i = 0;
+        while i < n_wins {
+            unsafe {
+                let a = _mm512_loadu_si512(sp.add(i) as *const __m512i);
+                let b = _mm512_loadu_si512(sp.add(i + 1) as *const __m512i);
+                _mm512_storeu_si512(op.add(i) as *mut __m512i, _mm512_min_epu32(a, b));
+            }
+            i += 16;
+        }
+        return;
+    }
+    let len_s2 = n_kps - 1;
+    let mut i = 0;
+    while i < len_s2 {
+        unsafe {
+            let a = _mm512_loadu_si512(sp.add(i) as *const __m512i);
+            let b = _mm512_loadu_si512(sp.add(i + 1) as *const __m512i);
+            _mm512_storeu_si512(p2.add(i) as *mut __m512i, _mm512_min_epu32(a, b));
+        }
+        i += 16;
+    }
+    if w <= 4 {
+        let d = w - 2;
+        let mut i = 0;
+        while i < n_wins {
+            unsafe {
+                let a = _mm512_loadu_si512(p2.add(i) as *const __m512i);
+                let b = _mm512_loadu_si512(p2.add(i + d) as *const __m512i);
+                _mm512_storeu_si512(op.add(i) as *mut __m512i, _mm512_min_epu32(a, b));
+            }
+            i += 16;
+        }
+        return;
+    }
+    let len_s4 = n_kps - 3;
+    let mut i = 0;
+    while i < len_s4 {
+        unsafe {
+            let a = _mm512_loadu_si512(p2.add(i) as *const __m512i);
+            let b = _mm512_loadu_si512(p2.add(i + 2) as *const __m512i);
+            _mm512_storeu_si512(p4.add(i) as *mut __m512i, _mm512_min_epu32(a, b));
+        }
+        i += 16;
+    }
+    if w <= 8 {
+        let d = w - 4;
+        let mut i = 0;
+        while i < n_wins {
+            unsafe {
+                let a = _mm512_loadu_si512(p4.add(i) as *const __m512i);
+                let b = _mm512_loadu_si512(p4.add(i + d) as *const __m512i);
+                _mm512_storeu_si512(op.add(i) as *mut __m512i, _mm512_min_epu32(a, b));
+            }
+            i += 16;
+        }
+    } else if w <= 12 {
+        let d = w - 4;
+        let mut i = 0;
+        while i < n_wins {
+            unsafe {
+                let a = _mm512_loadu_si512(p4.add(i) as *const __m512i);
+                let b = _mm512_loadu_si512(p4.add(i + 4) as *const __m512i);
+                let c = _mm512_loadu_si512(p4.add(i + d) as *const __m512i);
+                let ab = _mm512_min_epu32(a, b);
+                _mm512_storeu_si512(op.add(i) as *mut __m512i, _mm512_min_epu32(ab, c));
+            }
+            i += 16;
+        }
+    } else {
+        let len_s8 = n_kps - 7;
+        let mut i = 0;
+        while i < len_s8 {
+            unsafe {
+                let a = _mm512_loadu_si512(p4.add(i) as *const __m512i);
+                let b = _mm512_loadu_si512(p4.add(i + 4) as *const __m512i);
+                _mm512_storeu_si512(p2.add(i) as *mut __m512i, _mm512_min_epu32(a, b));
+            }
+            i += 16;
+        }
+        let d = w - 8;
+        let mut i = 0;
+        while i < n_wins {
+            unsafe {
+                let a = _mm512_loadu_si512(p2.add(i) as *const __m512i);
+                let b = _mm512_loadu_si512(p2.add(i + d) as *const __m512i);
+                _mm512_storeu_si512(op.add(i) as *mut __m512i, _mm512_min_epu32(a, b));
+            }
+            i += 16;
+        }
+    }
+}
+
+/// 16-lane AVX-512 block minimizer extractor: 8-wide canonicalization + 16-lane `vpminud`
+/// binary-step sliding-window min + 16-lane `vpcmpneqd` k-mask change/tie detection.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx2")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn extract_block_minimizers_avx512<const NEED_RIGHT: bool, const FWD_ONLY: bool>(
+    seq: &PackedSeq,
+    base_pos: usize,
+    start_idx: usize,
+    n_wins: usize,
+    kp: usize,
+    w: usize,
+    kp_mask: u64,
+    sc: &mut MinScratch,
+    emit_bm: &mut [u64; 5],
+) {
+    use core::arch::x86_64::*;
+
+    let n_kps = n_wins + w - 1;
+    let rc_base = 2 * (32 - kp);
+    let can_pal = !FWD_ONLY && (kp & 1) == 0;
+
+    let v_mask = _mm256_set1_epi64x(kp_mask as i64);
+    let v_fsh0 = _mm256_setr_epi64x(0, 2, 4, 6);
+    let v_fsh1 = _mm256_setr_epi64x(8, 10, 12, 14);
+    let v_rsh0 = _mm256_setr_epi64x(
+        rc_base as i64,
+        (rc_base - 2) as i64,
+        (rc_base - 4) as i64,
+        (rc_base - 6) as i64,
+    );
+    let v_rsh1 = _mm256_setr_epi64x(
+        (rc_base - 8) as i64,
+        (rc_base - 10) as i64,
+        (rc_base - 12) as i64,
+        (rc_base - 14) as i64,
+    );
+    let v_bit62 = _mm256_set1_epi64x(1i64 << 62);
+    let v_bit63 = _mm256_set1_epi64x(i64::MIN);
+    let v_salt32 = _mm256_set1_epi64x(ORDER_SALT as i64);
+    let v_mul32 = _mm256_set1_epi64x(ORDER_MUL as i64);
+    let v_score_mask = _mm256_set1_epi32(SCORE_MASK as i32);
+    let v_eight = _mm256_set1_epi32(8);
+
+    let mut idx = start_idx;
+    let mut v_idx = _mm256_add_epi32(
+        _mm256_set1_epi32(idx as i32),
+        _mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7),
+    );
+    while idx + 8 <= n_kps {
+        let word = seq.load_32(base_pos + idx);
+        let vw = _mm256_set1_epi64x(word as i64);
+        let kf0 = _mm256_and_si256(_mm256_srlv_epi64(vw, v_fsh0), v_mask);
+        let kf1 = _mm256_and_si256(_mm256_srlv_epi64(vw, v_fsh1), v_mask);
+
+        let (c0, c1, ck0, ck1) = if FWD_ONLY {
+            (kf0, kf1, kf0, kf1)
+        } else {
+            let rc = !crate::seq::reverse_32_2bit(word);
+            let vrc = _mm256_set1_epi64x(rc as i64);
+            let kr0 = _mm256_and_si256(_mm256_srlv_epi64(vrc, v_rsh0), v_mask);
+            let kr1 = _mm256_and_si256(_mm256_srlv_epi64(vrc, v_rsh1), v_mask);
+            let gt0 = _mm256_cmpgt_epi64(kf0, kr0);
+            let gt1 = _mm256_cmpgt_epi64(kf1, kr1);
+            let c0 = _mm256_blendv_epi8(kf0, kr0, gt0);
+            let c1 = _mm256_blendv_epi8(kf1, kr1, gt1);
+            let mut ck0 = _mm256_or_si256(c0, _mm256_and_si256(gt0, v_bit62));
+            let mut ck1 = _mm256_or_si256(c1, _mm256_and_si256(gt1, v_bit62));
+            if can_pal {
+                let eq0 = _mm256_cmpeq_epi64(kf0, kr0);
+                let eq1 = _mm256_cmpeq_epi64(kf1, kr1);
+                ck0 = _mm256_or_si256(ck0, _mm256_and_si256(eq0, v_bit63));
+                ck1 = _mm256_or_si256(ck1, _mm256_and_si256(eq1, v_bit63));
+            }
+            (c0, c1, ck0, ck1)
+        };
+        unsafe {
+            _mm256_storeu_si256(sc.canon_kind.as_mut_ptr().add(idx) as *mut __m256i, ck0);
+            _mm256_storeu_si256(sc.canon_kind.as_mut_ptr().add(idx + 4) as *mut __m256i, ck1);
+        }
+
+        let f0 = _mm256_xor_si256(_mm256_xor_si256(c0, _mm256_srli_epi64(c0, 21)), v_salt32);
+        let p0 = _mm256_mul_epu32(f0, v_mul32);
+        let h0 = _mm256_xor_si256(p0, _mm256_srli_epi64(p0, 32));
+
+        let f1 = _mm256_xor_si256(_mm256_xor_si256(c1, _mm256_srli_epi64(c1, 21)), v_salt32);
+        let p1 = _mm256_mul_epu32(f1, v_mul32);
+        let h1 = _mm256_xor_si256(p1, _mm256_srli_epi64(p1, 32));
+
+        let shuf = _mm256_castps_si256(_mm256_shuffle_ps(
+            _mm256_castsi256_ps(h0),
+            _mm256_castsi256_ps(h1),
+            0x88,
+        ));
+        let h8 = _mm256_permute4x64_epi64(shuf, 0xD8);
+        let packed8 = _mm256_or_si256(_mm256_and_si256(h8, v_score_mask), v_idx);
+        unsafe {
+            _mm256_storeu_si256(sc.packed_l.as_mut_ptr().add(idx) as *mut __m256i, packed8);
+        }
+
+        v_idx = _mm256_add_epi32(v_idx, v_eight);
+        idx += 8;
+    }
+
+    if idx < n_kps {
+        let word = seq.load_32(base_pos + idx);
+        let rc = if FWD_ONLY {
+            0
+        } else {
+            !crate::seq::reverse_32_2bit(word)
+        };
+        for j in 0..(n_kps - idx) {
+            let kf = (word >> (2 * j)) & kp_mask;
+            let (canon, kind) = if FWD_ONLY {
+                (kf, 0u8)
+            } else {
+                let kr = (rc >> (rc_base - 2 * j)) & kp_mask;
+                let knd = u8::from(kr < kf) | (u8::from(kf == kr) << 1);
+                (kf.min(kr), knd)
+            };
+            let s = minimizer_order_hash(canon);
+            let t = idx + j;
+            unsafe {
+                *sc.canon_kind.get_unchecked_mut(t) = canon | ((kind as u64) << 62);
+                *sc.packed_l.get_unchecked_mut(t) = (s << POS_BITS) | (t as u32);
+            }
+        }
+    }
+
+    unsafe {
+        sliding_min_u32_avx512(
+            &sc.packed_l,
+            &mut sc.s2,
+            &mut sc.s4,
+            &mut sc.out_l[1..],
+            n_wins,
+            w,
+        );
+    }
+    sc.out_l[0] = u32::MAX;
+
+    let v_pmask512 = _mm512_set1_epi32(POS_MASK as i32);
+    if NEED_RIGHT {
+        let mut i = 0usize;
+        while i < n_kps {
+            unsafe {
+                let v = _mm512_loadu_si512(sc.packed_l.as_ptr().add(i) as *const __m512i);
+                _mm512_storeu_si512(
+                    sc.packed_r.as_mut_ptr().add(i) as *mut __m512i,
+                    _mm512_xor_si512(v, v_pmask512),
+                );
+            }
+            i += 16;
+        }
+        unsafe {
+            sliding_min_u32_avx512(
+                &sc.packed_r,
+                &mut sc.s2,
+                &mut sc.s4,
+                &mut sc.out_r,
+                n_wins,
+                w,
+            );
+        }
+    }
+
+    let mut i = 0usize;
+    while i < n_wins {
+        let valid_mask = if i + 16 <= n_wins {
+            0xFFFFu32
+        } else {
+            (1u32 << (n_wins - i)) - 1
+        };
+        unsafe {
+            let cur = _mm512_loadu_si512(sc.out_l.as_ptr().add(1 + i) as *const __m512i);
+            let prev = _mm512_loadu_si512(sc.out_l.as_ptr().add(i) as *const __m512i);
+            let mut changed = (_mm512_cmpneq_epi32_mask(cur, prev) as u32) & valid_mask;
+            while changed != 0 {
+                let b = changed.trailing_zeros() as usize;
+                changed &= changed - 1;
+                let pl = (*sc.out_l.get_unchecked(1 + i + b) & POS_MASK) as usize;
+                *emit_bm.get_unchecked_mut(pl >> 6) |= 1u64 << (pl & 63);
+            }
+            if NEED_RIGHT {
+                let cur_r = _mm512_loadu_si512(sc.out_r.as_ptr().add(i) as *const __m512i);
+                let mut ties = (_mm512_cmpneq_epi32_mask(_mm512_xor_si512(cur, v_pmask512), cur_r)
+                    as u32)
+                    & valid_mask;
+                while ties != 0 {
+                    let b = ties.trailing_zeros() as usize;
+                    ties &= ties - 1;
+                    let pr = ((*sc.out_r.get_unchecked(i + b) ^ POS_MASK) & POS_MASK) as usize;
+                    *emit_bm.get_unchecked_mut(pr >> 6) |= 1u64 << (pr & 63);
+                }
+            }
+        }
+        i += 16;
+    }
+}
+
+/// 4-lane ARM NEON branchless binary-step sliding-window minimum over `src[0..n_wins + w - 1]`.
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+#[inline]
+unsafe fn sliding_min_u32_neon(
+    src: &[u32; BUF_LEN],
+    s2: &mut [u32; BUF_LEN],
+    s4: &mut [u32; BUF_LEN],
+    out: &mut [u32],
+    n_wins: usize,
+    w: usize,
+) {
+    use core::arch::aarch64::*;
+
+    let n_kps = n_wins + w - 1;
+    let sp = src.as_ptr();
+    let p2 = s2.as_mut_ptr();
+    let p4 = s4.as_mut_ptr();
+    let op = out.as_mut_ptr();
+
+    if w == 1 {
+        let mut i = 0;
+        while i < n_wins {
+            unsafe {
+                vst1q_u32(op.add(i), vld1q_u32(sp.add(i)));
+            }
+            i += 4;
+        }
+        return;
+    }
+    if w == 2 {
+        let mut i = 0;
+        while i < n_wins {
+            unsafe {
+                let a = vld1q_u32(sp.add(i));
+                let b = vld1q_u32(sp.add(i + 1));
+                vst1q_u32(op.add(i), vminq_u32(a, b));
+            }
+            i += 4;
+        }
+        return;
+    }
+    let len_s2 = n_kps - 1;
+    let mut i = 0;
+    while i < len_s2 {
+        unsafe {
+            let a = vld1q_u32(sp.add(i));
+            let b = vld1q_u32(sp.add(i + 1));
+            vst1q_u32(p2.add(i), vminq_u32(a, b));
+        }
+        i += 4;
+    }
+    if w <= 4 {
+        let d = w - 2;
+        let mut i = 0;
+        while i < n_wins {
+            unsafe {
+                let a = vld1q_u32(p2.add(i));
+                let b = vld1q_u32(p2.add(i + d));
+                vst1q_u32(op.add(i), vminq_u32(a, b));
+            }
+            i += 4;
+        }
+        return;
+    }
+    let len_s4 = n_kps - 3;
+    let mut i = 0;
+    while i < len_s4 {
+        unsafe {
+            let a = vld1q_u32(p2.add(i));
+            let b = vld1q_u32(p2.add(i + 2));
+            vst1q_u32(p4.add(i), vminq_u32(a, b));
+        }
+        i += 4;
+    }
+    if w <= 8 {
+        let d = w - 4;
+        let mut i = 0;
+        while i < n_wins {
+            unsafe {
+                let a = vld1q_u32(p4.add(i));
+                let b = vld1q_u32(p4.add(i + d));
+                vst1q_u32(op.add(i), vminq_u32(a, b));
+            }
+            i += 4;
+        }
+    } else if w <= 12 {
+        let d = w - 4;
+        let mut i = 0;
+        while i < n_wins {
+            unsafe {
+                let a = vld1q_u32(p4.add(i));
+                let b = vld1q_u32(p4.add(i + 4));
+                let c = vld1q_u32(p4.add(i + d));
+                vst1q_u32(op.add(i), vminq_u32(vminq_u32(a, b), c));
+            }
+            i += 4;
+        }
+    } else {
+        let len_s8 = n_kps - 7;
+        let mut i = 0;
+        while i < len_s8 {
+            unsafe {
+                let a = vld1q_u32(p4.add(i));
+                let b = vld1q_u32(p4.add(i + 4));
+                vst1q_u32(p2.add(i), vminq_u32(a, b));
+            }
+            i += 4;
+        }
+        let d = w - 8;
+        let mut i = 0;
+        while i < n_wins {
+            unsafe {
+                let a = vld1q_u32(p2.add(i));
+                let b = vld1q_u32(p2.add(i + d));
+                vst1q_u32(op.add(i), vminq_u32(a, b));
+            }
+            i += 4;
+        }
+    }
+}
+
+/// ARM NEON block minimizer extractor (4-lane `vminq_u32` sliding min + `vceqq_u32` change/tie).
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn extract_block_minimizers_neon<const NEED_RIGHT: bool, const FWD_ONLY: bool>(
+    seq: &PackedSeq,
+    base_pos: usize,
+    start_idx: usize,
+    n_wins: usize,
+    kp: usize,
+    w: usize,
+    kp_mask: u64,
+    sc: &mut MinScratch,
+    emit_bm: &mut [u64; 5],
+) {
+    use core::arch::aarch64::*;
+
+    let n_kps = n_wins + w - 1;
+    let rc_base = 2 * (32 - kp);
+
+    let mut idx = start_idx;
+    while idx < n_kps {
+        let batch_n = (n_kps - idx).min(8);
+        let word = seq.load_32(base_pos + idx);
+        let rc = if FWD_ONLY {
+            0
+        } else {
+            !crate::seq::reverse_32_2bit(word)
+        };
+        for j in 0..batch_n {
+            let kf = (word >> (2 * j)) & kp_mask;
+            let (canon, kind) = if FWD_ONLY {
+                (kf, 0u8)
+            } else {
+                let kr = (rc >> (rc_base - 2 * j)) & kp_mask;
+                let knd = u8::from(kr < kf) | (u8::from(kf == kr) << 1);
+                (kf.min(kr), knd)
+            };
+            let s = minimizer_order_hash(canon);
+            let t = idx + j;
+            unsafe {
+                *sc.canon_kind.get_unchecked_mut(t) = canon | ((kind as u64) << 62);
+                *sc.packed_l.get_unchecked_mut(t) = (s << POS_BITS) | (t as u32);
+            }
+        }
+        idx += batch_n;
+    }
+
+    unsafe {
+        sliding_min_u32_neon(
+            &sc.packed_l,
+            &mut sc.s2,
+            &mut sc.s4,
+            &mut sc.out_l[1..],
+            n_wins,
+            w,
+        );
+    }
+    sc.out_l[0] = u32::MAX;
+
+    let v_pmask = vdupq_n_u32(POS_MASK);
+    if NEED_RIGHT {
+        let mut i = 0usize;
+        while i < n_kps {
+            unsafe {
+                let v = vld1q_u32(sc.packed_l.as_ptr().add(i));
+                vst1q_u32(sc.packed_r.as_mut_ptr().add(i), veorq_u32(v, v_pmask));
+            }
+            i += 4;
+        }
+        unsafe {
+            sliding_min_u32_neon(
+                &sc.packed_r,
+                &mut sc.s2,
+                &mut sc.s4,
+                &mut sc.out_r,
+                n_wins,
+                w,
+            );
+        }
+    }
+
+    let weights = unsafe { vld1q_u32([1u32, 2, 4, 8].as_ptr()) };
+    let mut i = 0usize;
+    while i < n_wins {
+        let valid_mask = if i + 4 <= n_wins {
+            0xFu32
+        } else {
+            (1u32 << (n_wins - i)) - 1
+        };
+        unsafe {
+            let cur = vld1q_u32(sc.out_l.as_ptr().add(1 + i));
+            let prev = vld1q_u32(sc.out_l.as_ptr().add(i));
+            let eq = vceqq_u32(cur, prev);
+            let mut changed = (!vaddvq_u32(vandq_u32(eq, weights))) & valid_mask;
+            while changed != 0 {
+                let b = changed.trailing_zeros() as usize;
+                changed &= changed - 1;
+                let pl = (*sc.out_l.get_unchecked(1 + i + b) & POS_MASK) as usize;
+                *emit_bm.get_unchecked_mut(pl >> 6) |= 1u64 << (pl & 63);
+            }
+            if NEED_RIGHT {
+                let cur_r = vld1q_u32(sc.out_r.as_ptr().add(i));
+                let eq_tie = vceqq_u32(veorq_u32(cur, v_pmask), cur_r);
+                let mut ties = (!vaddvq_u32(vandq_u32(eq_tie, weights))) & valid_mask;
+                while ties != 0 {
+                    let b = ties.trailing_zeros() as usize;
+                    ties &= ties - 1;
+                    let pr = ((*sc.out_r.get_unchecked(i + b) ^ POS_MASK) & POS_MASK) as usize;
+                    *emit_bm.get_unchecked_mut(pr >> 6) |= 1u64 << (pr & 63);
+                }
+            }
+        }
+        i += 4;
+    }
+}
+
 /// Extract canonical minimizers from `[start .. end)` of `seq` using block-wide branchless
-/// AVX2 (`vpminud` + `vpmuludq`) or portable binary-step sliding-window minimum.
+/// AVX-512 / AVX2 (`vpminud` + `vpmuludq`), ARM NEON (`vminq_u32`), or portable binary-step min.
 ///
 /// - When `EMIT_TIES == true` and `!FWD_ONLY` (reference dual-strand indexing): emits both
 ///   `p_left` and `p_right` per valid `k`-mer window (strictly increasing `pos`, zero duplicates),
@@ -714,6 +1281,8 @@ fn for_each_minimizer<const EMIT_TIES: bool, const FWD_ONLY: bool, F>(
     let kp_mask = (1u64 << (2 * kp)) - 1;
     let overlap = w - 1;
     #[cfg(target_arch = "x86_64")]
+    let use_avx512 = has_avx512f() && has_avx2();
+    #[cfg(target_arch = "x86_64")]
     let use_avx2 = has_avx2();
 
     let mut sc = MinScratch::new();
@@ -732,7 +1301,35 @@ fn for_each_minimizer<const EMIT_TIES: bool, const FWD_ONLY: bool, F>(
             let base_pos = rs + win_done;
 
             #[cfg(target_arch = "x86_64")]
-            if use_avx2 {
+            if use_avx512 {
+                unsafe {
+                    if EMIT_TIES && !FWD_ONLY {
+                        extract_block_minimizers_avx512::<true, FWD_ONLY>(
+                            seq,
+                            base_pos,
+                            carried,
+                            n_wins,
+                            kp,
+                            w,
+                            kp_mask,
+                            &mut sc,
+                            &mut emit_bm,
+                        );
+                    } else {
+                        extract_block_minimizers_avx512::<false, FWD_ONLY>(
+                            seq,
+                            base_pos,
+                            carried,
+                            n_wins,
+                            kp,
+                            w,
+                            kp_mask,
+                            &mut sc,
+                            &mut emit_bm,
+                        );
+                    }
+                }
+            } else if use_avx2 {
                 unsafe {
                     if EMIT_TIES && !FWD_ONLY {
                         extract_block_minimizers_avx2::<true, FWD_ONLY>(
@@ -785,7 +1382,35 @@ fn for_each_minimizer<const EMIT_TIES: bool, const FWD_ONLY: bool, F>(
                     &mut emit_bm,
                 );
             }
-            #[cfg(not(target_arch = "x86_64"))]
+            #[cfg(target_arch = "aarch64")]
+            unsafe {
+                if EMIT_TIES && !FWD_ONLY {
+                    extract_block_minimizers_neon::<true, FWD_ONLY>(
+                        seq,
+                        base_pos,
+                        carried,
+                        n_wins,
+                        kp,
+                        w,
+                        kp_mask,
+                        &mut sc,
+                        &mut emit_bm,
+                    );
+                } else {
+                    extract_block_minimizers_neon::<false, FWD_ONLY>(
+                        seq,
+                        base_pos,
+                        carried,
+                        n_wins,
+                        kp,
+                        w,
+                        kp_mask,
+                        &mut sc,
+                        &mut emit_bm,
+                    );
+                }
+            }
+            #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
             {
                 if EMIT_TIES && !FWD_ONLY {
                     extract_block_minimizers_portable::<true, FWD_ONLY>(
@@ -2725,6 +3350,17 @@ fn build_minimizer_typed<P: MinPackedPs>(
         None
     };
 
+    let pos_strand = P::into_ps_vec(pos_strand_raw);
+    crate::mem::advise_hugepage(&offsets);
+    crate::mem::advise_hugepage(&tags);
+    if let Some(ref b) = bloom {
+        crate::mem::advise_hugepage(&b.blocks);
+    }
+    match &pos_strand {
+        PosStrandVec::U32(v) => crate::mem::advise_hugepage(v),
+        PosStrandVec::U64(v) => crate::mem::advise_hugepage(v),
+    }
+
     Ok(MinimizerIndex {
         word_length,
         kp,
@@ -2738,7 +3374,7 @@ fn build_minimizer_typed<P: MinPackedPs>(
         hash_shift,
         offsets,
         tags,
-        pos_strand: P::into_ps_vec(pos_strand_raw),
+        pos_strand,
         bloom,
         overflow,
         dropped_kmer_bm,

@@ -7155,13 +7155,14 @@ static void pack_seq(
 }
 
 // Independent exact scalar bidirectional extender matching cuda_extend.cu (incl. N/SEQ_SEP/IUPAC)
-static bool oracle_survives_min_len(
+static bool oracle_survives_min_len_sim(
     const std::vector<uint8_t> &sx,
     const std::vector<uint8_t> &sy,
     size_t posX,
     size_t posY,
     int wl,
     uint32_t min_len,
+    float sim_th,
     int match_sc,
     int mm_pen,
     int ts_pen,
@@ -7233,7 +7234,29 @@ static bool oracle_survives_min_len(
     }
 
     uint32_t length = (uint32_t)(best_end - best_start);
-    return length > min_len; // cuda_extend.cu accepts iff length > min_len!
+    if (length <= min_len) return false;
+    if (sim_th > 0.0f) {
+        if (bscoreMax <= 0) return false;
+        float sim = (float)((double)bscoreMax * 100.0 /
+                            (double)((uint64_t)length * (uint64_t)match_sc));
+        return sim > sim_th;
+    }
+    return true; // cuda_extend.cu accepts iff length > min_len (and sim > sim_th)!
+}
+
+static bool oracle_survives_min_len(
+    const std::vector<uint8_t> &sx,
+    const std::vector<uint8_t> &sy,
+    size_t posX,
+    size_t posY,
+    int wl,
+    uint32_t min_len,
+    int match_sc,
+    int mm_pen,
+    int ts_pen,
+    int n_pen
+) {
+    return oracle_survives_min_len_sim(sx, sy, posX, posY, wl, min_len, 0.0f, match_sc, mm_pen, ts_pen, n_pen);
 }
 
 int main() {
@@ -7309,7 +7332,7 @@ int main() {
             10U, 2010U, 18, 32U, 4, 4, 4)));
         assert(!(gecko_clean_1sector_prereject<false, uint32_t>(
             bxb.data(), bxc.data(), bx.size(), byb.data(), byc.data(), by.size(),
-            (uint32_t)(bx.size() - 50), 2010U, 18, 32U, 4, 4, 4)));
+            (uint32_t)(bx.size() - 40), 2010U, 18, 32U, 4, 4, 4)));
         // Negative seed_fscore MUST return false (all mismatch seed at pos 1500)
         assert(!(gecko_clean_1sector_prereject<false, uint32_t>(
             bxb.data(), bxc.data(), bx.size(), byb.data(), byc.data(), by.size(),
@@ -7360,6 +7383,28 @@ int main() {
         if (prerej32) {
             // HARD INVARIANT: ZERO false rejections vs exact scalar oracle!
             bool survives = oracle_survives_min_len(sx, sy, px, py, wl, ml, match_sc, mm_pen, ts_pen, 4);
+            assert(!survives);
+        }
+
+        const float sim_ths[] = {0.0f, 40.0f, 55.0f, 65.0f};
+        float st = sim_ths[(trial / 10) & 3];
+        bool pr64_32 = has_ts
+            ? gecko_clean_64bp_prereject<true, uint32_t>(
+                  xb.data(), xc.data(), N, yb.data(), yc.data(), N,
+                  (uint32_t)px, (uint32_t)py, wl, ml, st, match_sc, mm_pen, ts_pen)
+            : gecko_clean_64bp_prereject<false, uint32_t>(
+                  xb.data(), xc.data(), N, yb.data(), yc.data(), N,
+                  (uint32_t)px, (uint32_t)py, wl, ml, st, match_sc, mm_pen, ts_pen);
+        bool pr64_64 = has_ts
+            ? gecko_clean_64bp_prereject<true, uint64_t>(
+                  xb.data(), xc.data(), N, yb.data(), yc.data(), N,
+                  (uint64_t)px, (uint64_t)py, wl, ml, st, match_sc, mm_pen, ts_pen)
+            : gecko_clean_64bp_prereject<false, uint64_t>(
+                  xb.data(), xc.data(), N, yb.data(), yc.data(), N,
+                  (uint64_t)px, (uint64_t)py, wl, ml, st, match_sc, mm_pen, ts_pen);
+        assert(pr64_32 == pr64_64);
+        if (pr64_32) {
+            bool survives = oracle_survives_min_len_sim(sx, sy, px, py, wl, ml, st, match_sc, mm_pen, ts_pen, 4);
             assert(!survives);
         }
     }

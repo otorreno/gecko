@@ -212,6 +212,50 @@ pub(crate) fn has_popcnt() -> bool {
     }
 }
 
+/// Runtime check for AVX-512F support.
+#[inline(always)]
+#[allow(dead_code)]
+pub(crate) fn has_avx512f() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        std::is_x86_feature_detected!("avx512f")
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        false
+    }
+}
+
+/// Runtime check for AVX-512F + AVX-512BW + AVX-512VL support (64-byte FASTA packing).
+#[inline(always)]
+#[allow(dead_code)]
+pub(crate) fn has_avx512bw() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        std::is_x86_feature_detected!("avx512f")
+            && std::is_x86_feature_detected!("avx512bw")
+            && std::is_x86_feature_detected!("avx512vl")
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        false
+    }
+}
+
+/// Runtime check for AVX-512 VPOPCNTDQ support (vectorized 64-bit popcount).
+#[inline(always)]
+#[allow(dead_code)]
+pub(crate) fn has_avx512_vpopcntdq() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        std::is_x86_feature_detected!("avx512vpopcntdq")
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        false
+    }
+}
+
 /// Extend a diagonal-sorted slice of [`Hit`]s in parallel across diagonal groups.
 ///
 /// Assumes `hits` is sorted by `(diag, pos_x)` and contains complete diagonals (never splits
@@ -332,6 +376,7 @@ struct BackwardResult {
 }
 
 /// Compute shared `special_runs` cursor (`runs[..c].end <= pos`).
+#[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
 #[inline(always)]
 fn sp_cursor_for(runs: &[(u64, u64)], pos: u64) -> usize {
     if runs.is_empty() {
@@ -1475,6 +1520,118 @@ impl WeightedByteStepLut {
 // Portable 2-bit extension (used on non-AVX2 CPUs for default +4/-4/-1 scoring)
 // ---------------------------------------------------------------------------
 
+/// Branchless ARM NEON 32-bp default-scoring (`+4/-4`) extension step via 4 x 8-lane `int16x8_t`
+/// Hillis-Steele prefix sums (`vextq_s16` + `vaddq_s16` + `vminvq_s16` + `vmaxvq_s16`).
+/// Returns `true` iff extension terminated (`fscore < 0`).
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+#[inline]
+#[allow(clippy::too_many_arguments)]
+unsafe fn neon_step_32_default<const REV: bool>(
+    mm32: u32,
+    fscore: &mut i64,
+    fscore_max: &mut i64,
+    n_identities: &mut u64,
+    max_identities: &mut u64,
+    x: &mut u64,
+    y: &mut u64,
+    x_max: &mut u64,
+    y_max: &mut u64,
+    rem: &mut u64,
+    safe: &mut u64,
+) -> bool {
+    use core::arch::aarch64::*;
+
+    let bit_weights: [u16; 8] = [1, 2, 4, 8, 16, 32, 64, 128];
+    let v_mask = unsafe { vld1q_u16(bit_weights.as_ptr()) };
+    let v_pos4 = vdupq_n_s16(4);
+    let v_neg4 = vdupq_n_s16(-4);
+    let v_zero = vdupq_n_s16(0);
+
+    for g in 0..4u32 {
+        let byte = ((mm32 >> (g * 8)) & 0xFF) as u16;
+        let is_mm = vtstq_u16(vdupq_n_u16(byte), v_mask);
+        let delta = vbslq_s16(is_mm, v_neg4, v_pos4);
+
+        let p1 = vaddq_s16(delta, vextq_s16::<7>(v_zero, delta));
+        let p2 = vaddq_s16(p1, vextq_s16::<6>(v_zero, p1));
+        let p4 = vaddq_s16(p2, vextq_s16::<4>(v_zero, p2));
+
+        let c_min = vminvq_s16(p4) as i64;
+        let base_off = (g * 8) as u64;
+
+        if *fscore + c_min < 0 {
+            let mut b = byte;
+            for s in 0..8u64 {
+                let cx = if REV {
+                    *x - (base_off + s)
+                } else {
+                    *x + base_off + s
+                };
+                let cy = if REV {
+                    *y - (base_off + s)
+                } else {
+                    *y + base_off + s
+                };
+                if (b & 1) == 0 {
+                    *fscore += 4;
+                    *n_identities += 1;
+                    if *fscore > *fscore_max {
+                        *fscore_max = *fscore;
+                        *x_max = cx;
+                        *y_max = cy;
+                        *max_identities = *n_identities;
+                    }
+                } else {
+                    *fscore -= 4;
+                    if *fscore < 0 {
+                        return true;
+                    }
+                }
+                b >>= 1;
+            }
+            return true;
+        }
+
+        let c_max = vmaxvq_s16(p4) as i64;
+        if *fscore + c_max > *fscore_max {
+            let eq = vceqq_s16(p4, vdupq_n_s16(c_max as i16));
+            let eq_mask = vaddvq_u16(vandq_u16(eq, v_mask));
+            let best_s = eq_mask.trailing_zeros() as u64;
+            let mm_before = (byte & ((1u16 << (best_s + 1)) - 1)).count_ones() as u64;
+            *fscore_max = *fscore + c_max;
+            *x_max = if REV {
+                *x - (base_off + best_s)
+            } else {
+                *x + base_off + best_s
+            };
+            *y_max = if REV {
+                *y - (base_off + best_s)
+            } else {
+                *y + base_off + best_s
+            };
+            *max_identities = *n_identities + (best_s + 1) - mm_before;
+        }
+
+        let c_sum = vgetq_lane_s16::<7>(p4) as i64;
+        *fscore += c_sum;
+        *n_identities += 8 - byte.count_ones() as u64;
+    }
+
+    *rem -= 32;
+    *safe -= 32;
+    if REV {
+        if *rem > 0 {
+            *x -= 32;
+            *y -= 32;
+        }
+    } else {
+        *x += 32;
+        *y += 32;
+    }
+    false
+}
+
 fn extend_forward_2bit_portable(
     seq_x: &PackedSeq,
     seq_y: &PackedSeq,
@@ -1584,33 +1741,64 @@ fn extend_forward_2bit_portable(
                 continue;
             }
 
-            // Step this 32-base chunk using `mm_even` directly (zero memory reads).
-            let mut bits = mm_even;
-            for _ in 0..32 {
-                if (bits & 1) == 0 {
-                    fscore += 4;
-                    n_identities += 1;
-                    if fscore > fscore_max {
-                        fscore_max = fscore;
-                        xfil_max = xfil;
-                        ycol_max = ycol;
-                        max_identities = n_identities;
-                    }
-                } else {
-                    fscore -= 4;
-                }
-                xfil += 1;
-                ycol += 1;
-                rem -= 1;
-                safe -= 1;
-                bits >>= 2;
-                if fscore < 0 {
+            #[cfg(target_arch = "aarch64")]
+            {
+                let mm32 = pack_even_bits_swar(mm_even);
+                if unsafe {
+                    neon_step_32_default::<false>(
+                        mm32,
+                        &mut fscore,
+                        &mut fscore_max,
+                        &mut n_identities,
+                        &mut max_identities,
+                        &mut xfil,
+                        &mut ycol,
+                        &mut xfil_max,
+                        &mut ycol_max,
+                        &mut rem,
+                        &mut safe,
+                    )
+                } {
                     return ForwardResult {
                         xfil_max,
                         ycol_max,
                         fscore_max,
                         max_identities,
                     };
+                }
+                continue;
+            }
+
+            // Step this 32-base chunk using `mm_even` directly (zero memory reads).
+            #[cfg(not(target_arch = "aarch64"))]
+            {
+                let mut bits = mm_even;
+                for _ in 0..32 {
+                    if (bits & 1) == 0 {
+                        fscore += 4;
+                        n_identities += 1;
+                        if fscore > fscore_max {
+                            fscore_max = fscore;
+                            xfil_max = xfil;
+                            ycol_max = ycol;
+                            max_identities = n_identities;
+                        }
+                    } else {
+                        fscore -= 4;
+                    }
+                    xfil += 1;
+                    ycol += 1;
+                    rem -= 1;
+                    safe -= 1;
+                    bits >>= 2;
+                    if fscore < 0 {
+                        return ForwardResult {
+                            xfil_max,
+                            ycol_max,
+                            fscore_max,
+                            max_identities,
+                        };
+                    }
                 }
             }
         }
@@ -1785,24 +1973,24 @@ fn extend_backward_2bit_portable(
                 continue;
             }
 
-            let mut bits = mm_even;
-            for _ in 0..32 {
-                if (bits & 1) == 0 {
-                    fscore += 4;
-                    n_identities += 1;
-                    if fscore > fscore_max {
-                        fscore_max = fscore;
-                        xfil_max2 = xfil2;
-                        ycol_max2 = ycol2;
-                        max_identities = n_identities;
-                    }
-                } else {
-                    fscore -= 4;
-                }
-                rem -= 1;
-                safe -= 1;
-                bits >>= 2;
-                if fscore < 0 || rem == 0 {
+            #[cfg(target_arch = "aarch64")]
+            {
+                let mm32 = pack_even_bits_swar(mm_even);
+                if unsafe {
+                    neon_step_32_default::<true>(
+                        mm32,
+                        &mut fscore,
+                        &mut fscore_max,
+                        &mut n_identities,
+                        &mut max_identities,
+                        &mut xfil2,
+                        &mut ycol2,
+                        &mut xfil_max2,
+                        &mut ycol_max2,
+                        &mut rem,
+                        &mut safe,
+                    )
+                } {
                     return BackwardResult {
                         xfil_max2,
                         ycol_max2,
@@ -1810,8 +1998,42 @@ fn extend_backward_2bit_portable(
                         max_identities,
                     };
                 }
-                xfil2 -= 1;
-                ycol2 -= 1;
+                if rem == 0 {
+                    break;
+                }
+                continue;
+            }
+
+            #[cfg(not(target_arch = "aarch64"))]
+            {
+                let mut bits = mm_even;
+                for _ in 0..32 {
+                    if (bits & 1) == 0 {
+                        fscore += 4;
+                        n_identities += 1;
+                        if fscore > fscore_max {
+                            fscore_max = fscore;
+                            xfil_max2 = xfil2;
+                            ycol_max2 = ycol2;
+                            max_identities = n_identities;
+                        }
+                    } else {
+                        fscore -= 4;
+                    }
+                    rem -= 1;
+                    safe -= 1;
+                    bits >>= 2;
+                    if fscore < 0 || rem == 0 {
+                        return BackwardResult {
+                            xfil_max2,
+                            ycol_max2,
+                            fscore_max,
+                            max_identities,
+                        };
+                    }
+                    xfil2 -= 1;
+                    ycol2 -= 1;
+                }
             }
         }
 

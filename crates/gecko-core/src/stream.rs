@@ -1131,6 +1131,9 @@ pub(crate) struct WeightedFastRejectOutcome {
     pub length: usize,
     pub score: u32,
     pub fwd_best: u32,
+    /// True iff `length <= min_len`, meaning `fwd_best` is a provably valley-safe noise skip.
+    /// False when rejected via `length > min_len && similarity <= min_sim` (caller must not update noise cache).
+    pub skip_safe: bool,
 }
 
 #[inline(always)]
@@ -1300,7 +1303,7 @@ fn step16_weighted<const REV: bool>(
 
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
-fn try_fast_short_reject_weighted_chunks<const CHUNKS: usize, const COLLECT_COV: bool>(
+pub(crate) fn try_fast_short_reject_weighted_auto<const COLLECT_COV: bool>(
     seq_x: &PackedSeq,
     seq_y: &PackedSeq,
     pos_x: u64,
@@ -1308,16 +1311,34 @@ fn try_fast_short_reject_weighted_chunks<const CHUNKS: usize, const COLLECT_COV:
     wl: u64,
     seed_score: i64,
     min_len: u64,
+    min_sim: f32,
     wlut: &WeightedByteStepLut,
 ) -> Option<WeightedFastRejectOutcome> {
+    if wlut.max_pen <= 0 || seed_score < 0 {
+        return None;
+    }
+    let nx = seq_x.len as u64;
+    let ny = seq_y.len as u64;
+    if seed_score >= 128 * wlut.max_pen
+        || pos_x < 64
+        || pos_y < 64
+        || pos_x + wl + 64 > nx
+        || pos_y + wl + 64 > ny
+        || seq_x.has_special_in_short_range((pos_x - 64) as usize, (pos_x + wl + 64) as usize)
+        || seq_y.has_special_in_short_range((pos_y - 64) as usize, (pos_y + wl + 64) as usize)
+    {
+        return None;
+    }
+
     let mut s = seed_score as i32;
     let mut s_max = s;
     let mut fwd_best = 0u32;
-
     let fx1 = (pos_x + wl) as usize;
     let fy1 = (pos_y + wl) as usize;
+
+    // Stage 1 forward: fast 64-bp window (2 words).
     let mut fwd_died = false;
-    for c in 0..CHUNKS {
+    for c in 0..2usize {
         let diff = seq_x.load_32(fx1 + 32 * c) ^ seq_y.load_32(fy1 + 32 * c);
         let base = (32 * c) as u32;
         if step16_weighted::<false>(diff as u32, &wlut.fwd, &mut s, &mut s_max, &mut fwd_best, base, wlut)
@@ -1335,18 +1356,56 @@ fn try_fast_short_reject_weighted_chunks<const CHUNKS: usize, const COLLECT_COV:
             break;
         }
     }
+
+    // Track whether the wider [-128, +wl+128) special-free guard has been verified.
+    let mut checked_128 = false;
+    let mut can_128 = false;
+
     if !fwd_died {
-        return None;
+        checked_128 = true;
+        can_128 = pos_x >= 128
+            && pos_y >= 128
+            && pos_x + wl + 128 <= nx
+            && pos_y + wl + 128 <= ny
+            && !seq_x
+                .has_special_in_short_range((pos_x - 128) as usize, (pos_x + wl + 128) as usize)
+            && !seq_y
+                .has_special_in_short_range((pos_y - 128) as usize, (pos_y + wl + 128) as usize);
+        if !can_128 {
+            return None;
+        }
+        // Stage 2 forward: lazily continue 64 -> 128 bp (chunks 2..4).
+        for c in 2..4usize {
+            let diff = seq_x.load_32(fx1 + 32 * c) ^ seq_y.load_32(fy1 + 32 * c);
+            let base = (32 * c) as u32;
+            if step16_weighted::<false>(diff as u32, &wlut.fwd, &mut s, &mut s_max, &mut fwd_best, base, wlut)
+                || step16_weighted::<false>(
+                    (diff >> 32) as u32,
+                    &wlut.fwd,
+                    &mut s,
+                    &mut s_max,
+                    &mut fwd_best,
+                    base + 16,
+                    wlut,
+                )
+            {
+                fwd_died = true;
+                break;
+            }
+        }
+        if !fwd_died {
+            return None;
+        }
     }
 
     let bx1 = (pos_x - 32) as usize;
     let by1 = (pos_y - 32) as usize;
-    let max_bwd = (32 * CHUNKS) as u64;
     let budget_bwd = min_len.saturating_sub(wl + fwd_best as u64);
 
-    if !COLLECT_COV && budget_bwd >= max_bwd {
+    // Fast death-only backward check when dying within 64 bp guarantees `length <= min_len`.
+    if !COLLECT_COV && budget_bwd >= 64 {
         let mut s_bwd = s_max;
-        for c in 0..CHUNKS {
+        for c in 0..2usize {
             let diff = seq_x.load_32(bx1 - 32 * c) ^ seq_y.load_32(by1 - 32 * c);
             if step16_weighted_death_only::<true>((diff >> 32) as u32, &wlut.rev, &mut s_bwd)
                 || step16_weighted_death_only::<true>(diff as u32, &wlut.rev, &mut s_bwd)
@@ -1355,16 +1414,49 @@ fn try_fast_short_reject_weighted_chunks<const CHUNKS: usize, const COLLECT_COV:
                     length: 0,
                     score: 0,
                     fwd_best,
+                    skip_safe: true,
                 });
             }
         }
-        return None;
+        if budget_bwd >= 128 {
+            if !checked_128 {
+                can_128 = pos_x >= 128
+                    && pos_y >= 128
+                    && pos_x + wl + 128 <= nx
+                    && pos_y + wl + 128 <= ny
+                    && !seq_x.has_special_in_short_range(
+                        (pos_x - 128) as usize,
+                        (pos_x + wl + 128) as usize,
+                    )
+                    && !seq_y.has_special_in_short_range(
+                        (pos_y - 128) as usize,
+                        (pos_y + wl + 128) as usize,
+                    );
+            }
+            if !can_128 {
+                return None;
+            }
+            for c in 2..4usize {
+                let diff = seq_x.load_32(bx1 - 32 * c) ^ seq_y.load_32(by1 - 32 * c);
+                if step16_weighted_death_only::<true>((diff >> 32) as u32, &wlut.rev, &mut s_bwd)
+                    || step16_weighted_death_only::<true>(diff as u32, &wlut.rev, &mut s_bwd)
+                {
+                    return Some(WeightedFastRejectOutcome {
+                        length: 0,
+                        score: 0,
+                        fwd_best,
+                        skip_safe: true,
+                    });
+                }
+            }
+            return None;
+        }
     }
 
     let diff0 = seq_x.load_32(bx1) ^ seq_y.load_32(by1);
     let hi0 = (diff0 >> 32) as u32;
     let lo0 = diff0 as u32;
-    if !COLLECT_COV && budget_bwd >= 16 {
+    if !COLLECT_COV && (16..64).contains(&budget_bwd) {
         let mut s_bwd = s_max;
         let died_hi = step16_weighted_death_only::<true>(hi0, &wlut.rev, &mut s_bwd);
         if died_hi
@@ -1374,6 +1466,7 @@ fn try_fast_short_reject_weighted_chunks<const CHUNKS: usize, const COLLECT_COV:
                 length: 0,
                 score: 0,
                 fwd_best,
+                skip_safe: true,
             });
         }
     }
@@ -1386,7 +1479,47 @@ fn try_fast_short_reject_weighted_chunks<const CHUNKS: usize, const COLLECT_COV:
     {
         bwd_died = true;
     } else {
-        for c in 1..CHUNKS {
+        let diff1 = seq_x.load_32(bx1 - 32) ^ seq_y.load_32(by1 - 32);
+        if step16_weighted::<true>(
+            (diff1 >> 32) as u32,
+            &wlut.rev,
+            &mut s,
+            &mut s_max,
+            &mut bwd_best,
+            32,
+            wlut,
+        ) || step16_weighted::<true>(
+            diff1 as u32,
+            &wlut.rev,
+            &mut s,
+            &mut s_max,
+            &mut bwd_best,
+            48,
+            wlut,
+        ) {
+            bwd_died = true;
+        }
+    }
+
+    if !bwd_died {
+        if !checked_128 {
+            can_128 = pos_x >= 128
+                && pos_y >= 128
+                && pos_x + wl + 128 <= nx
+                && pos_y + wl + 128 <= ny
+                && !seq_x.has_special_in_short_range(
+                    (pos_x - 128) as usize,
+                    (pos_x + wl + 128) as usize,
+                )
+                && !seq_y.has_special_in_short_range(
+                    (pos_y - 128) as usize,
+                    (pos_y + wl + 128) as usize,
+                );
+        }
+        if !can_128 {
+            return None;
+        }
+        for c in 2..4usize {
             let diff = seq_x.load_32(bx1 - 32 * c) ^ seq_y.load_32(by1 - 32 * c);
             let base = (32 * c) as u32;
             if step16_weighted::<true>(
@@ -1410,73 +1543,31 @@ fn try_fast_short_reject_weighted_chunks<const CHUNKS: usize, const COLLECT_COV:
                 break;
             }
         }
-    }
-    if !bwd_died {
-        return None;
+        if !bwd_died {
+            return None;
+        }
     }
 
     let length = wl + fwd_best as u64 + bwd_best as u64;
     if length > min_len {
-        return None;
+        let max_possible = (length as f64) * (wlut.point as f64);
+        let similarity = ((s_max as f64) * 100.0 / max_possible) as f32;
+        if similarity > min_sim {
+            return None;
+        }
+        return Some(WeightedFastRejectOutcome {
+            length: length as usize,
+            score: s_max as u32,
+            fwd_best: 0,
+            skip_safe: false,
+        });
     }
     Some(WeightedFastRejectOutcome {
         length: length as usize,
         score: s_max as u32,
         fwd_best,
+        skip_safe: true,
     })
-}
-
-/// Pure-scalar 64/128-bp bidirectional short-death fast-reject for transition-weighted &
-/// small-integer `is_2bit_fast()` scorings (zero AVX2, zero `_pext_u64`, zero bit-reversal).
-/// Inlined into `#[target_feature]` miss drainers so Regime C (`--transitions 1 --transition-penalty 1`)
-/// avoids 836M–2B non-inlined calls and hoists loop-invariant bounds/LUT checks.
-#[inline(always)]
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn try_fast_short_reject_weighted_auto<const COLLECT_COV: bool>(
-    seq_x: &PackedSeq,
-    seq_y: &PackedSeq,
-    pos_x: u64,
-    pos_y: u64,
-    wl: u64,
-    seed_score: i64,
-    min_len: u64,
-    wlut: &WeightedByteStepLut,
-) -> Option<WeightedFastRejectOutcome> {
-    if wlut.max_pen <= 0 || seed_score < 0 {
-        return None;
-    }
-    let nx = seq_x.len as u64;
-    let ny = seq_y.len as u64;
-    if min_len >= 160 {
-        if seed_score < 128 * wlut.max_pen
-            && pos_x >= 128
-            && pos_y >= 128
-            && pos_x + wl + 128 <= nx
-            && pos_y + wl + 128 <= ny
-            && !seq_x
-                .has_special_in_short_range((pos_x - 128) as usize, (pos_x + wl + 128) as usize)
-            && !seq_y
-                .has_special_in_short_range((pos_y - 128) as usize, (pos_y + wl + 128) as usize)
-        {
-            return try_fast_short_reject_weighted_chunks::<4, COLLECT_COV>(
-                seq_x, seq_y, pos_x, pos_y, wl, seed_score, min_len, wlut,
-            );
-        }
-        return None;
-    }
-    if seed_score < 64 * wlut.max_pen
-        && pos_x >= 64
-        && pos_y >= 64
-        && pos_x + wl + 64 <= nx
-        && pos_y + wl + 64 <= ny
-        && !seq_x.has_special_in_short_range((pos_x - 64) as usize, (pos_x + wl + 64) as usize)
-        && !seq_y.has_special_in_short_range((pos_y - 64) as usize, (pos_y + wl + 64) as usize)
-    {
-        return try_fast_short_reject_weighted_chunks::<2, COLLECT_COV>(
-            seq_x, seq_y, pos_x, pos_y, wl, seed_score, min_len, wlut,
-        );
-    }
-    None
 }
 
 /// UB-free dual-direction ±64-bp `seq_y.bits` L1/L2 (`_MM_HINT_T0`) cache-line prefetch.
@@ -1544,14 +1635,299 @@ fn all_seed_prefixes_nonneg(seed_diff: u64, wl: u64, scoring: Scoring) -> bool {
 // Typed `pos_strand` readers, batch items, Stage-3c miss items, and worker state
 // ---------------------------------------------------------------------------
 
+const PART_BATCH_CAP: usize = 131_072; // 131K probes -> ~4.5 MiB L3-resident scratch per worker
+const PART_GATHER_MAX_HITS: u64 = 4 << 20; // 4M hits (16 MiB u32) OOM guard
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DirectGatherStatus {
+    Empty,
+    Gathered,
+    FallbackDirect,
+}
+
+/// Reusable per-worker scratch buffers for L2/L3-partitioned `DirectCsr` probing (Pillar 3b).
+/// Lazily allocated only when `use_cpu_l2_part` triggers (zero memory overhead on small indices).
+struct DirectPartScratch {
+    /// Packed probe entries in original query scan order:
+    /// `bits 0..2 = q_kind`, `bits 2..20 = orig_idx`, `bits 20..46 = b_idx`, `bits 46..54 = part`.
+    raw_probes: Vec<u64>,
+    part_probes: Vec<u64>,
+    pos_x: Vec<u64>,
+    ranges: Vec<u64>,
+    dst_off: Vec<u32>,
+    gathered_u32: Vec<u32>,
+    gathered_u64: Vec<u64>,
+    counts: [u32; 256],
+}
+
+impl Default for DirectPartScratch {
+    fn default() -> Self {
+        Self {
+            raw_probes: Vec::new(),
+            part_probes: Vec::new(),
+            pos_x: Vec::new(),
+            ranges: Vec::new(),
+            dst_off: Vec::new(),
+            gathered_u32: Vec::new(),
+            gathered_u64: Vec::new(),
+            counts: [0u32; 256],
+        }
+    }
+}
+
+impl DirectPartScratch {
+    #[inline]
+    fn clear_batch(&mut self) {
+        self.raw_probes.clear();
+        self.pos_x.clear();
+        self.counts = [0u32; 256];
+    }
+
+    #[inline(always)]
+    fn push(&mut self, pos_x: u64, b_idx: u32, part: usize, q_kind: u8) {
+        let orig_idx = self.raw_probes.len();
+        debug_assert!(orig_idx < PART_BATCH_CAP);
+        debug_assert!(part < 256);
+        let packed = (q_kind as u64)
+            | ((orig_idx as u64) << 2)
+            | ((b_idx as u64) << 20)
+            | ((part as u64) << 46);
+        self.raw_probes.push(packed);
+        self.pos_x.push(pos_x);
+        unsafe {
+            *self.counts.get_unchecked_mut(part) += 1;
+        }
+    }
+
+    #[inline(always)]
+    fn len(&self) -> usize {
+        self.raw_probes.len()
+    }
+
+    #[inline(always)]
+    fn is_empty(&self) -> bool {
+        self.raw_probes.is_empty()
+    }
+
+    /// 3-pass L2/L3-partitioned `offsets` + `ps` gather into sequential `orig_idx` order.
+    /// Guarantees 100.000% identical hit ordering to unpartitioned streaming.
+    #[inline(never)]
+    unsafe fn gather<P: PsRead>(
+        &mut self,
+        offsets: &[u32],
+        ps_ptr: P,
+        max_rep: usize,
+    ) -> DirectGatherStatus {
+        let n = self.raw_probes.len();
+        if n == 0 {
+            return DirectGatherStatus::Empty;
+        }
+
+        // Step 1: 256-way radix scatter into `part_probes[0..n]`
+        let mut part_off = [0usize; 257];
+        let mut cursor = [0usize; 256];
+        let mut acc = 0usize;
+        for p in 0..256 {
+            part_off[p] = acc;
+            cursor[p] = acc;
+            acc += self.counts[p] as usize;
+        }
+        part_off[256] = acc;
+
+        self.part_probes.clear();
+        self.part_probes.reserve(n);
+        let raw_ptr = self.raw_probes.as_ptr();
+        let part_ptr = self.part_probes.as_mut_ptr();
+        for i in 0..n {
+            let entry = unsafe { *raw_ptr.add(i) };
+            let p = ((entry >> 46) & 0xFF) as usize;
+            let dst = unsafe {
+                let c = cursor.get_unchecked_mut(p);
+                let d = *c;
+                *c = d + 1;
+                d
+            };
+            unsafe { *part_ptr.add(dst) = entry };
+        }
+        // Safety: radix scatter wrote every index in `0..n` exactly once.
+        unsafe { self.part_probes.set_len(n) };
+
+        // Step 2: Partition-local `offsets` lookup (each partition <= 256 KiB -> L2-resident!)
+        self.ranges.clear();
+        self.ranges.reserve(n);
+        let off_ptr = offsets.as_ptr();
+        let ranges_ptr = self.ranges.as_mut_ptr();
+        const PF_DIST: usize = 16;
+
+        for p in 0..256 {
+            let p_lo = part_off[p];
+            let p_hi = part_off[p + 1];
+            if p_lo == p_hi {
+                continue;
+            }
+            let pf_init = (p_lo + PF_DIST).min(p_hi);
+            for i in p_lo..pf_init {
+                let b_idx = ((unsafe { *part_ptr.add(i) } >> 20) & 0x3FF_FFFF) as usize;
+                prefetch_t2(unsafe { off_ptr.add(b_idx) });
+            }
+            for i in p_lo..p_hi {
+                if i + PF_DIST < p_hi {
+                    let nb = ((unsafe { *part_ptr.add(i + PF_DIST) } >> 20) & 0x3FF_FFFF) as usize;
+                    prefetch_t2(unsafe { off_ptr.add(nb) });
+                }
+                let entry = unsafe { *part_ptr.add(i) };
+                let orig_idx = ((entry >> 2) & 0x3_FFFF) as usize;
+                let b_idx = ((entry >> 20) & 0x3FF_FFFF) as usize;
+                let lo = unsafe { *off_ptr.add(b_idx) };
+                let hi = unsafe { *off_ptr.add(b_idx + 1) };
+                unsafe {
+                    *ranges_ptr.add(orig_idx) = (lo as u64) | ((hi as u64) << 32);
+                }
+            }
+        }
+        // Safety: every `orig_idx` in `0..n` appeared exactly once across all partitions.
+        unsafe { self.ranges.set_len(n) };
+
+        // Step 3a: Prefix sum of exact output offsets in strictly original `orig_idx` order
+        self.dst_off.clear();
+        self.dst_off.reserve(n + 1);
+        let dst_off_ptr = self.dst_off.as_mut_ptr();
+        let mut total_hits = 0u64;
+        for orig_idx in 0..n {
+            unsafe { *dst_off_ptr.add(orig_idx) = total_hits as u32 };
+            let r = unsafe { *ranges_ptr.add(orig_idx) };
+            let lo = r as u32 as usize;
+            let hi = (r >> 32) as u32 as usize;
+            if lo < hi {
+                let total = hi - lo;
+                let cnt = if total <= max_rep {
+                    total
+                } else {
+                    let step = (total / max_rep).max(1);
+                    (total - 1) / step + 1
+                };
+                total_hits += cnt as u64;
+            }
+        }
+        unsafe { *dst_off_ptr.add(n) = total_hits as u32 };
+        // Safety: all `n + 1` slots were written above.
+        unsafe { self.dst_off.set_len(n + 1) };
+
+        if total_hits == 0 {
+            return DirectGatherStatus::Empty;
+        }
+        if total_hits > PART_GATHER_MAX_HITS {
+            return DirectGatherStatus::FallbackDirect;
+        }
+
+        // Step 3b: Partition-local `ps` gather (each partition <= 1-2 MiB -> L3-resident!)
+        let part_ptr = self.part_probes.as_ptr();
+        let ranges_ptr = self.ranges.as_ptr();
+        let dst_off_ptr = self.dst_off.as_ptr();
+        let g_vec = P::gather_vec(self);
+        g_vec.clear();
+        g_vec.reserve(total_hits as usize);
+        let g_ptr = g_vec.as_mut_ptr();
+
+        for p in 0..256 {
+            let p_lo = part_off[p];
+            let p_hi = part_off[p + 1];
+            if p_lo == p_hi {
+                continue;
+            }
+            let pf_init = (p_lo + PF_DIST).min(p_hi);
+            for i in p_lo..pf_init {
+                let orig = ((unsafe { *part_ptr.add(i) } >> 2) & 0x3_FFFF) as usize;
+                let r = unsafe { *ranges_ptr.add(orig) };
+                let lo = r as u32 as usize;
+                let hi = (r >> 32) as u32 as usize;
+                if lo < hi {
+                    unsafe { ps_ptr.prefetch_at(lo) };
+                }
+            }
+            for i in p_lo..p_hi {
+                if i + PF_DIST < p_hi {
+                    let norig = ((unsafe { *part_ptr.add(i + PF_DIST) } >> 2) & 0x3_FFFF) as usize;
+                    let nr = unsafe { *ranges_ptr.add(norig) };
+                    let nlo = nr as u32 as usize;
+                    let nhi = (nr >> 32) as u32 as usize;
+                    if nlo < nhi {
+                        unsafe { ps_ptr.prefetch_at(nlo) };
+                    }
+                }
+                let orig = ((unsafe { *part_ptr.add(i) } >> 2) & 0x3_FFFF) as usize;
+                let r = unsafe { *ranges_ptr.add(orig) };
+                let lo = r as u32 as usize;
+                let hi = (r >> 32) as u32 as usize;
+                if lo == hi {
+                    continue;
+                }
+                let total = hi - lo;
+                let mut dst = unsafe { *dst_off_ptr.add(orig) } as usize;
+                if total <= max_rep {
+                    for idx in lo..hi {
+                        unsafe { *g_ptr.add(dst) = ps_ptr.raw_at(idx) };
+                        dst += 1;
+                    }
+                } else {
+                    let step = (total / max_rep).max(1);
+                    let mut idx = lo;
+                    while idx < hi {
+                        unsafe { *g_ptr.add(dst) = ps_ptr.raw_at(idx) };
+                        dst += 1;
+                        idx += step;
+                    }
+                }
+            }
+        }
+        // Safety: every disjoint destination slice `[dst_off[orig]..dst_off[orig+1])` covering
+        // `0..total_hits` was written above.
+        unsafe { g_vec.set_len(total_hits as usize) };
+
+        DirectGatherStatus::Gathered
+    }
+}
+
+#[inline]
+fn use_cpu_l2_part(offsets_len: usize, has_unique_bm: bool, is_transitions: bool) -> bool {
+    if has_unique_bm {
+        return false;
+    }
+    if let Ok(v) = std::env::var("GECKO_CPU_L2_PART") {
+        let s = v.trim();
+        if s == "0" || s.eq_ignore_ascii_case("false") || s.eq_ignore_ascii_case("off") {
+            return false;
+        }
+        if s == "1" || s.eq_ignore_ascii_case("true") || s.eq_ignore_ascii_case("on") {
+            return true;
+        }
+    }
+    // Activate by default on high-density T=1 DirectCsr probing (13x probes/bp -> strong L2/L3
+    // cache-line reuse across 256 partitions) when `offsets` >= 16 MiB (e.g. w12s18 = 64 MiB).
+    // Low-density T=0 (1 probe/bp) stays on direct 64-wide prefetched streaming (override via
+    // `GECKO_CPU_L2_PART=1`).
+    is_transitions && offsets_len * std::mem::size_of::<u32>() >= 16 * 1024 * 1024
+}
+
 /// Typed `pos_strand` slice abstraction so `flush_hash` / `flush_direct` monomorphize once over
 /// `u32` vs `u64` instead of matching on [`PosStrandVec`] per raw hit.
 trait PsRead: Copy {
+    type Raw: Copy + Default;
+    unsafe fn raw_at(self, idx: usize) -> Self::Raw;
     unsafe fn unpack_at(self, idx: usize) -> (u64, u8);
     unsafe fn prefetch_at(self, idx: usize);
+    fn gather_vec(scratch: &mut DirectPartScratch) -> &mut Vec<Self::Raw>;
+    fn slice_as_ptr(scratch: &DirectPartScratch) -> Self;
 }
 
 impl PsRead for *const u32 {
+    type Raw = u32;
+
+    #[inline(always)]
+    unsafe fn raw_at(self, idx: usize) -> u32 {
+        unsafe { *self.add(idx) }
+    }
+
     #[inline(always)]
     unsafe fn unpack_at(self, idx: usize) -> (u64, u8) {
         let raw = unsafe { *self.add(idx) };
@@ -1562,9 +1938,26 @@ impl PsRead for *const u32 {
     unsafe fn prefetch_at(self, idx: usize) {
         prefetch_t2(unsafe { self.add(idx) });
     }
+
+    #[inline(always)]
+    fn gather_vec(scratch: &mut DirectPartScratch) -> &mut Vec<u32> {
+        &mut scratch.gathered_u32
+    }
+
+    #[inline(always)]
+    fn slice_as_ptr(scratch: &DirectPartScratch) -> *const u32 {
+        scratch.gathered_u32.as_ptr()
+    }
 }
 
 impl PsRead for *const u64 {
+    type Raw = u64;
+
+    #[inline(always)]
+    unsafe fn raw_at(self, idx: usize) -> u64 {
+        unsafe { *self.add(idx) }
+    }
+
     #[inline(always)]
     unsafe fn unpack_at(self, idx: usize) -> (u64, u8) {
         let raw = unsafe { *self.add(idx) };
@@ -1574,6 +1967,16 @@ impl PsRead for *const u64 {
     #[inline(always)]
     unsafe fn prefetch_at(self, idx: usize) {
         prefetch_t2(unsafe { self.add(idx) });
+    }
+
+    #[inline(always)]
+    fn gather_vec(scratch: &mut DirectPartScratch) -> &mut Vec<u64> {
+        &mut scratch.gathered_u64
+    }
+
+    #[inline(always)]
+    fn slice_as_ptr(scratch: &DirectPartScratch) -> *const u64 {
+        scratch.gathered_u64.as_ptr()
     }
 }
 
@@ -1637,6 +2040,7 @@ struct WorkerState<'a, C: DiagPairOps> {
     spaced_prefix_nonneg: bool,
     weighted_lut: Option<&'a WeightedByteStepLut>,
     skip_scratch: SkipScratch,
+    part_scratch: DirectPartScratch,
     last_chunk_end: usize,
     sp_x_cursor: usize,
     fragments: Vec<Fragment>,
@@ -1703,6 +2107,7 @@ impl<'a, C: DiagPairOps> WorkerState<'a, C> {
             spaced_prefix_nonneg,
             weighted_lut,
             skip_scratch: SkipScratch::default(),
+            part_scratch: DirectPartScratch::default(),
             last_chunk_end: 0,
             sp_x_cursor: 0,
             fragments: Vec::new(),
@@ -2504,6 +2909,143 @@ macro_rules! impl_stream_tier {
             let part_bucket_base = part_start << sub_bits;
             let mut batch = [QueryItem::default(); BATCH_SIZE];
             let mut batch_len = 0usize;
+            let use_l2_part = use_cpu_l2_part(offsets.len(), !unique_bm.is_empty(), false);
+            if use_l2_part {
+                state.part_scratch.clear_batch();
+            }
+
+            macro_rules! flush_part_direct_t0 {
+                () => {{
+                    let mut scratch = std::mem::take(&mut state.part_scratch);
+                    let n = scratch.len();
+                    let status = unsafe { scratch.gather(offsets, ps_ptr, max_rep) };
+                    match status {
+                        DirectGatherStatus::Empty => {}
+                        DirectGatherStatus::Gathered => {
+                            let g_ps = P::slice_as_ptr(&scratch);
+                            let dst_off = &scratch.dst_off;
+                            let mut i = 0usize;
+                            while i < n {
+                                let k = (n - i).min(BATCH_SIZE);
+                                for j in 0..k {
+                                    let idx = i + j;
+                                    let entry = unsafe { *scratch.raw_probes.get_unchecked(idx) };
+                                    unsafe {
+                                        *batch.get_unchecked_mut(j) = QueryItem {
+                                            pos_x: *scratch.pos_x.get_unchecked(idx),
+                                            b_idx: idx as u32,
+                                            tag: 0,
+                                            start: 0,
+                                            end: 0,
+                                            bloom_blk: 0,
+                                            q_kind: (entry & 3) as u8,
+                                        };
+                                    }
+                                }
+                                if state.two_hit_window == 0 {
+                                    unsafe {
+                                        $flush_direct::<FWD_ONLY, false, P, C>(
+                                            &mut batch[..k],
+                                            query,
+                                            reference,
+                                            rev_ref,
+                                            dst_off,
+                                            g_ps,
+                                            wl as u64,
+                                            seed_mask,
+                                            ny,
+                                            usize::MAX,
+                                            fwd_opts,
+                                            rev_opts,
+                                            state,
+                                        );
+                                    }
+                                } else {
+                                    unsafe {
+                                        $flush_direct::<FWD_ONLY, true, P, C>(
+                                            &mut batch[..k],
+                                            query,
+                                            reference,
+                                            rev_ref,
+                                            dst_off,
+                                            g_ps,
+                                            wl as u64,
+                                            seed_mask,
+                                            ny,
+                                            usize::MAX,
+                                            fwd_opts,
+                                            rev_opts,
+                                            state,
+                                        );
+                                    }
+                                }
+                                i += k;
+                            }
+                        }
+                        DirectGatherStatus::FallbackDirect => {
+                            let mut i = 0usize;
+                            while i < n {
+                                let k = (n - i).min(BATCH_SIZE);
+                                for j in 0..k {
+                                    let idx = i + j;
+                                    let entry = unsafe { *scratch.raw_probes.get_unchecked(idx) };
+                                    unsafe {
+                                        *batch.get_unchecked_mut(j) = QueryItem {
+                                            pos_x: *scratch.pos_x.get_unchecked(idx),
+                                            b_idx: ((entry >> 20) & 0x3FF_FFFF) as u32,
+                                            tag: 0,
+                                            start: 0,
+                                            end: 0,
+                                            bloom_blk: 0,
+                                            q_kind: (entry & 3) as u8,
+                                        };
+                                    }
+                                }
+                                if state.two_hit_window == 0 {
+                                    unsafe {
+                                        $flush_direct::<FWD_ONLY, false, P, C>(
+                                            &mut batch[..k],
+                                            query,
+                                            reference,
+                                            rev_ref,
+                                            offsets,
+                                            ps_ptr,
+                                            wl as u64,
+                                            seed_mask,
+                                            ny,
+                                            max_rep,
+                                            fwd_opts,
+                                            rev_opts,
+                                            state,
+                                        );
+                                    }
+                                } else {
+                                    unsafe {
+                                        $flush_direct::<FWD_ONLY, true, P, C>(
+                                            &mut batch[..k],
+                                            query,
+                                            reference,
+                                            rev_ref,
+                                            offsets,
+                                            ps_ptr,
+                                            wl as u64,
+                                            seed_mask,
+                                            ny,
+                                            max_rep,
+                                            fwd_opts,
+                                            rev_opts,
+                                            state,
+                                        );
+                                    }
+                                }
+                                i += k;
+                            }
+                        }
+                    }
+                    scratch.clear_batch();
+                    state.part_scratch = scratch;
+                }};
+            }
 
             seq_x.for_each_valid_run(chunk_start, scan_end, soft_mask, |rs, re| {
                 if re - rs < wl {
@@ -2592,65 +3134,77 @@ macro_rules! impl_stream_tier {
                         } else {
                             b_global
                         };
+                        let b_part = (b_bucket >> sub_bits) as usize;
                         let b_idx = b_bucket + (b_bucket >> sub_bits);
-                        unsafe {
-                            *batch.get_unchecked_mut(batch_len) = QueryItem {
-                                pos_x,
-                                b_idx,
-                                tag: 0,
-                                start: 0,
-                                end: 0,
-                                bloom_blk: 0,
-                                q_kind,
-                            };
-                        }
-                        batch_len += 1;
-                        if batch_len == BATCH_SIZE {
-                            if state.two_hit_window == 0 {
-                                unsafe {
-                                    $flush_direct::<FWD_ONLY, false, P, C>(
-                                        &mut batch[..BATCH_SIZE],
-                                        query,
-                                        reference,
-                                        rev_ref,
-                                        offsets,
-                                        ps_ptr,
-                                        wl as u64,
-                                        seed_mask,
-                                        ny,
-                                        max_rep,
-                                        fwd_opts,
-                                        rev_opts,
-                                        state,
-                                    );
-                                }
-                            } else {
-                                unsafe {
-                                    $flush_direct::<FWD_ONLY, true, P, C>(
-                                        &mut batch[..BATCH_SIZE],
-                                        query,
-                                        reference,
-                                        rev_ref,
-                                        offsets,
-                                        ps_ptr,
-                                        wl as u64,
-                                        seed_mask,
-                                        ny,
-                                        max_rep,
-                                        fwd_opts,
-                                        rev_opts,
-                                        state,
-                                    );
-                                }
+                        if use_l2_part {
+                            state.part_scratch.push(pos_x, b_idx, b_part, q_kind);
+                            if state.part_scratch.len() == PART_BATCH_CAP {
+                                flush_part_direct_t0!();
                             }
-                            batch_len = 0;
+                        } else {
+                            unsafe {
+                                *batch.get_unchecked_mut(batch_len) = QueryItem {
+                                    pos_x,
+                                    b_idx,
+                                    tag: 0,
+                                    start: 0,
+                                    end: 0,
+                                    bloom_blk: 0,
+                                    q_kind,
+                                };
+                            }
+                            batch_len += 1;
+                            if batch_len == BATCH_SIZE {
+                                if state.two_hit_window == 0 {
+                                    unsafe {
+                                        $flush_direct::<FWD_ONLY, false, P, C>(
+                                            &mut batch[..BATCH_SIZE],
+                                            query,
+                                            reference,
+                                            rev_ref,
+                                            offsets,
+                                            ps_ptr,
+                                            wl as u64,
+                                            seed_mask,
+                                            ny,
+                                            max_rep,
+                                            fwd_opts,
+                                            rev_opts,
+                                            state,
+                                        );
+                                    }
+                                } else {
+                                    unsafe {
+                                        $flush_direct::<FWD_ONLY, true, P, C>(
+                                            &mut batch[..BATCH_SIZE],
+                                            query,
+                                            reference,
+                                            rev_ref,
+                                            offsets,
+                                            ps_ptr,
+                                            wl as u64,
+                                            seed_mask,
+                                            ny,
+                                            max_rep,
+                                            fwd_opts,
+                                            rev_opts,
+                                            state,
+                                        );
+                                    }
+                                }
+                                batch_len = 0;
+                            }
                         }
                     }
                     idx += avail;
                 }
             });
 
-            if batch_len > 0 {
+            if use_l2_part {
+                if !state.part_scratch.is_empty() {
+                    flush_part_direct_t0!();
+                }
+            } else if batch_len > 0 {
                 if state.two_hit_window == 0 {
                     unsafe {
                         $flush_direct::<FWD_ONLY, false, P, C>(
@@ -3422,6 +3976,7 @@ macro_rules! impl_stream_tier {
                         wl,
                         seed_score,
                         min_len,
+                        opts.min_similarity,
                         wlut,
                     )
                 {
@@ -3431,24 +3986,26 @@ macro_rules! impl_stream_tier {
                         cov.record(rej.length as u64, sim);
                     }
                     state.fast_rejects += 1;
-                    let skip = if opts.spaced_seed {
-                        if state.spaced_prefix_nonneg
-                            && (COLLECT_COV || rej.fwd_best >= MIN_NOISE_SKIP_BP)
-                        {
-                            pos_x + rej.fwd_best as u64
+                    if rej.skip_safe {
+                        let skip = if opts.spaced_seed {
+                            if state.spaced_prefix_nonneg
+                                && (COLLECT_COV || rej.fwd_best >= MIN_NOISE_SKIP_BP)
+                            {
+                                pos_x + rej.fwd_best as u64
+                            } else {
+                                pos_x
+                            }
                         } else {
-                            pos_x
+                            pos_x + wl - 1 + rej.fwd_best as u64
+                        };
+                        if skip > pos_x {
+                            if !is_rev {
+                                state.fwd_cache.update_noise(diag, skip);
+                            } else {
+                                state.rev_cache.as_mut().unwrap().update_noise(diag, skip);
+                            }
+                            updated_diag_mask |= diag_bit;
                         }
-                    } else {
-                        pos_x + wl - 1 + rej.fwd_best as u64
-                    };
-                    if skip > pos_x {
-                        if !is_rev {
-                            state.fwd_cache.update_noise(diag, skip);
-                        } else {
-                            state.rev_cache.as_mut().unwrap().update_noise(diag, skip);
-                        }
-                        updated_diag_mask |= diag_bit;
                     }
                     continue;
                 }
@@ -4621,6 +5178,115 @@ macro_rules! impl_trans_tier {
             let mut cand_len = 0usize;
             let mut miss_buf = [MaybeUninit::<MissItem>::uninit(); MISS_BUF_CAP];
             let mut miss_len = 0usize;
+            let use_l2_part = use_cpu_l2_part(offsets.len(), false, true);
+            if use_l2_part {
+                state.part_scratch.clear_batch();
+            }
+
+            macro_rules! flush_part_direct_t1 {
+                () => {{
+                    let mut scratch = std::mem::take(&mut state.part_scratch);
+                    let n = scratch.len();
+                    let status = unsafe { scratch.gather(offsets, ps_ptr, max_rep) };
+                    match status {
+                        DirectGatherStatus::Empty => {}
+                        DirectGatherStatus::Gathered => {
+                            let g_ps = P::slice_as_ptr(&scratch);
+                            let dst_off = &scratch.dst_off;
+                            let mut i = 0usize;
+                            while i < n {
+                                let k = (n - i).min(BATCH_SIZE);
+                                for j in 0..k {
+                                    let idx = i + j;
+                                    let entry = unsafe { *scratch.raw_probes.get_unchecked(idx) };
+                                    unsafe {
+                                        *batch.get_unchecked_mut(j) = TransQueryItem {
+                                            pos_x: *scratch.pos_x.get_unchecked(idx),
+                                            b_idx: idx as u32,
+                                            tag: 0,
+                                            start: 0,
+                                            end: 0,
+                                            bloom_blk: 0,
+                                            q_kind: (entry & 3) as u8,
+                                            flip_shift: TRANS_FLIP_NONE,
+                                        };
+                                    }
+                                }
+                                unsafe {
+                                    $flush_trans_direct::<FWD_ONLY, P, C>(
+                                        &mut batch[..k],
+                                        false,
+                                        &mut cand_buf,
+                                        &mut cand_len,
+                                        &mut miss_buf,
+                                        &mut miss_len,
+                                        query,
+                                        reference,
+                                        rev_ref,
+                                        dst_off,
+                                        g_ps,
+                                        wl as u64,
+                                        seed_mask,
+                                        ny,
+                                        usize::MAX,
+                                        fwd_opts,
+                                        rev_opts,
+                                        state,
+                                    );
+                                }
+                                i += k;
+                            }
+                        }
+                        DirectGatherStatus::FallbackDirect => {
+                            let mut i = 0usize;
+                            while i < n {
+                                let k = (n - i).min(BATCH_SIZE);
+                                for j in 0..k {
+                                    let idx = i + j;
+                                    let entry = unsafe { *scratch.raw_probes.get_unchecked(idx) };
+                                    unsafe {
+                                        *batch.get_unchecked_mut(j) = TransQueryItem {
+                                            pos_x: *scratch.pos_x.get_unchecked(idx),
+                                            b_idx: ((entry >> 20) & 0x3FF_FFFF) as u32,
+                                            tag: 0,
+                                            start: 0,
+                                            end: 0,
+                                            bloom_blk: 0,
+                                            q_kind: (entry & 3) as u8,
+                                            flip_shift: TRANS_FLIP_NONE,
+                                        };
+                                    }
+                                }
+                                unsafe {
+                                    $flush_trans_direct::<FWD_ONLY, P, C>(
+                                        &mut batch[..k],
+                                        false,
+                                        &mut cand_buf,
+                                        &mut cand_len,
+                                        &mut miss_buf,
+                                        &mut miss_len,
+                                        query,
+                                        reference,
+                                        rev_ref,
+                                        offsets,
+                                        ps_ptr,
+                                        wl as u64,
+                                        seed_mask,
+                                        ny,
+                                        max_rep,
+                                        fwd_opts,
+                                        rev_opts,
+                                        state,
+                                    );
+                                }
+                                i += k;
+                            }
+                        }
+                    }
+                    scratch.clear_batch();
+                    state.part_scratch = scratch;
+                }};
+            }
 
             seq_x.for_each_valid_run(chunk_start, scan_end, soft_mask, |rs, re| {
                 if re - rs < wl {
@@ -4713,44 +5379,52 @@ macro_rules! impl_trans_tier {
                             } else {
                                 b_global
                             };
+                            let b_part = (b_bucket >> sub_bits) as usize;
                             let b_idx = b_bucket + (b_bucket >> sub_bits);
-                            unsafe {
-                                *batch.get_unchecked_mut(batch_len) = TransQueryItem {
-                                    pos_x,
-                                    b_idx,
-                                    tag: 0,
-                                    start: 0,
-                                    end: 0,
-                                    bloom_blk: 0,
-                                    q_kind,
-                                    flip_shift: TRANS_FLIP_NONE,
-                                };
-                            }
-                            batch_len += 1;
-                            if batch_len == BATCH_SIZE {
-                                unsafe {
-                                    $flush_trans_direct::<FWD_ONLY, P, C>(
-                                        &mut batch[..BATCH_SIZE],
-                                        false,
-                                        &mut cand_buf,
-                                        &mut cand_len,
-                                        &mut miss_buf,
-                                        &mut miss_len,
-                                        query,
-                                        reference,
-                                        rev_ref,
-                                        offsets,
-                                        ps_ptr,
-                                        wl as u64,
-                                        seed_mask,
-                                        ny,
-                                        max_rep,
-                                        fwd_opts,
-                                        rev_opts,
-                                        state,
-                                    );
+                            if use_l2_part {
+                                state.part_scratch.push(pos_x, b_idx, b_part, q_kind);
+                                if state.part_scratch.len() == PART_BATCH_CAP {
+                                    flush_part_direct_t1!();
                                 }
-                                batch_len = 0;
+                            } else {
+                                unsafe {
+                                    *batch.get_unchecked_mut(batch_len) = TransQueryItem {
+                                        pos_x,
+                                        b_idx,
+                                        tag: 0,
+                                        start: 0,
+                                        end: 0,
+                                        bloom_blk: 0,
+                                        q_kind,
+                                        flip_shift: TRANS_FLIP_NONE,
+                                    };
+                                }
+                                batch_len += 1;
+                                if batch_len == BATCH_SIZE {
+                                    unsafe {
+                                        $flush_trans_direct::<FWD_ONLY, P, C>(
+                                            &mut batch[..BATCH_SIZE],
+                                            false,
+                                            &mut cand_buf,
+                                            &mut cand_len,
+                                            &mut miss_buf,
+                                            &mut miss_len,
+                                            query,
+                                            reference,
+                                            rev_ref,
+                                            offsets,
+                                            ps_ptr,
+                                            wl as u64,
+                                            seed_mask,
+                                            ny,
+                                            max_rep,
+                                            fwd_opts,
+                                            rev_opts,
+                                            state,
+                                        );
+                                    }
+                                    batch_len = 0;
+                                }
                             }
                         }
                     }
@@ -4758,6 +5432,9 @@ macro_rules! impl_trans_tier {
                 }
             });
 
+            if use_l2_part && !state.part_scratch.is_empty() {
+                flush_part_direct_t1!();
+            }
             if batch_len > 0 || cand_len > 0 || miss_len > 0 {
                 unsafe {
                     $flush_trans_direct::<FWD_ONLY, P, C>(
@@ -5439,6 +6116,7 @@ macro_rules! impl_trans_tier {
                         wl,
                         seed_score,
                         min_len,
+                        opts.min_similarity,
                         wlut,
                     )
                 {
@@ -5448,11 +6126,13 @@ macro_rules! impl_trans_tier {
                         cov.record(rej.length as u64, sim);
                     }
                     state.fast_rejects += 1;
-                    if if COLLECT_COV {
-                        rej.fwd_best > 0
-                    } else {
-                        rej.fwd_best >= MIN_NOISE_SKIP_BP
-                    } {
+                    if rej.skip_safe
+                        && if COLLECT_COV {
+                            rej.fwd_best > 0
+                        } else {
+                            rej.fwd_best >= MIN_NOISE_SKIP_BP
+                        }
+                    {
                         let prefix_nonneg = seed_score >= 0
                             && all_seed_prefixes_nonneg(seed_diff, wl, opts.scoring);
                         let max_x = pos_x + rej.fwd_best as u64;
@@ -7110,11 +7790,12 @@ mod tests {
                 (wl_u, wl_u as i64 * scoring.match_score)
             };
 
+            let min_sim = 50.0f32;
             let r_cov = try_fast_short_reject_weighted_auto::<true>(
-                &gx.seq, &gy.seq, px, py, wl_u, seed_score, min_len, &wlut,
+                &gx.seq, &gy.seq, px, py, wl_u, seed_score, min_len, min_sim, &wlut,
             );
             let r_nocov = try_fast_short_reject_weighted_auto::<false>(
-                &gx.seq, &gy.seq, px, py, wl_u, seed_score, min_len, &wlut,
+                &gx.seq, &gy.seq, px, py, wl_u, seed_score, min_len, min_sim, &wlut,
             );
             assert_eq!(
                 r_cov.is_some(),
@@ -7124,13 +7805,14 @@ mod tests {
             if let (Some(rc), Some(rn)) = (r_cov, r_nocov) {
                 fast_rejected += 1;
                 assert_eq!(rc.fwd_best, rn.fwd_best);
+                assert_eq!(rc.skip_safe, rn.skip_safe);
                 let hit = Hit {
                     diag: px as i64 - py as i64,
                     pos_x: px,
                 };
                 let opts = ExtendOptions {
                     min_length: min_len,
-                    min_similarity: 50.0,
+                    min_similarity: min_sim,
                     word_length: wl,
                     fixed_length: true,
                     strand: 'f',
@@ -7148,12 +7830,19 @@ mod tests {
                     &mut cov_oracle,
                 );
                 assert!(oracle.fragment.is_none(), "fast-reject dropped accepted HSP trial={trial}");
-                assert!(!oracle.exceeded_min_len, "fast-reject exceeded min_len trial={trial}");
                 assert_eq!(
-                    px + wl_u - 1 + rc.fwd_best as u64,
-                    oracle.xfil_max,
-                    "fwd_best xfil_max mismatch trial={trial}"
+                    !oracle.exceeded_min_len, rc.skip_safe,
+                    "skip_safe must match !exceeded_min_len trial={trial}"
                 );
+                if rc.skip_safe {
+                    assert_eq!(
+                        px + wl_u - 1 + rc.fwd_best as u64,
+                        oracle.xfil_max,
+                        "fwd_best xfil_max mismatch trial={trial}"
+                    );
+                } else {
+                    assert_eq!(rc.fwd_best, 0, "unsafe skip must zero fwd_best trial={trial}");
+                }
                 let mut cov_fast = CoverageMatrix::new();
                 let max_possible = (rc.length as f64) * (scoring.match_score as f64);
                 let sim = ((rc.score as f64) * 100.0 / max_possible) as f32;

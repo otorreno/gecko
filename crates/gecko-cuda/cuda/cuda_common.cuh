@@ -1160,15 +1160,154 @@ GECKO_HD uint64_t gecko_choose_init_tile_bp(
     return tile;
 }
 
-/* W4-F10: 100% lossless 1-sector exact bidirectional clean pre-reject helper.
- * Returns true IFF:
- *  1) [posX - 32 .. posX + wl + 46) and [posY_s - 32 .. posY_s + wl + 46) are in-bounds AND
- *     100% special-free per the conservative 30 KiB coarse special_bm summary,
- *  2) exact seed_fscore >= 0,
- *  3) forward clean extension strictly reaches fscore < 0 within <= 46 bp,
- *  4) backward clean extension (starting at fscoreMax) strictly reaches bscore < 0 within <= 32 bp,
- *  5) exact ungapped HSP length (wl + fwd_best + bwd_best) <= min_len (strictly rejected by extend).
- * Zero stack, zero bit-reversal, dual host+device for 10k-trial ASan/UBSan parity testing. */
+/* W6-F1: 100% lossless 64-bp bidirectional clean pre-reject helper (popcnt seed + 64-bp fwd +
+ * 64-bp bwd + optional conservative FP32 similarity rejection).
+ * Returns true IFF the hit provably cannot produce an accepted HSP:
+ *  1) [posX - 64 .. posX + wl + 64) and [posY_s - 64 .. posY_s + wl + 64) are in-bounds AND
+ *     100% special-free per the conservative coarse special_bm summary,
+ *  2) exact seed_fscore >= 0 (computed via 1-cycle popcnt),
+ *  3) forward clean extension strictly reaches fscore < 0 within <= 64 bp,
+ *  4) backward clean extension (starting at fscoreMax) strictly reaches bscore < 0 within <= 64 bp,
+ *  5) exact length <= min_len, OR (sim_th > 0 && exact score strictly below sim_th - 0.05%).
+ * Zero stack, zero bit-reversal, zero FP64, dual host+device for ASan/UBSan parity testing. */
+GECKO_HD int gecko_popcnt64(uint64_t x) {
+#if defined(__CUDA_ARCH__)
+    return __popcll(x);
+#else
+    return __builtin_popcountll(x);
+#endif
+}
+
+template <bool HAS_TS_PEN, typename PosT>
+GECKO_HD bool gecko_clean_64bp_prereject(
+    const uint64_t *seqX_bits,
+    const uint32_t *seqX_coarse,
+    uint64_t seqX_len,
+    const uint64_t *seqY_s_bits,
+    const uint32_t *seqY_s_coarse,
+    uint64_t seqY_s_len,
+    PosT posX,
+    PosT posY_s,
+    int wl,
+    uint32_t min_len,
+    float sim_th,
+    int match_score,
+    int mismatch_penalty,
+    int transition_penalty
+) {
+    if (min_len < 32U || wl <= 0 || wl > 32) return false;
+    if ((uint64_t)posX < 32ULL || (uint64_t)posY_s < 32ULL) return false;
+    if ((uint64_t)posX + (uint64_t)wl + 32ULL > seqX_len ||
+        (uint64_t)posY_s + (uint64_t)wl + 32ULL > seqY_s_len) {
+        return false;
+    }
+
+    uint32_t max_bwd_chunks = ((uint64_t)posX >= 64ULL && (uint64_t)posY_s >= 64ULL) ? 2U : 1U;
+    uint32_t max_fwd_chunks = ((uint64_t)posX + (uint64_t)wl + 64ULL <= seqX_len &&
+                               (uint64_t)posY_s + (uint64_t)wl + 64ULL <= seqY_s_len) ? 2U : 1U;
+    uint32_t bwd_span = max_bwd_chunks << 5;
+    uint32_t fwd_span = max_fwd_chunks << 5;
+    uint32_t win_len = bwd_span + (uint32_t)wl + fwd_span; /* <= 160 <= 1024 */
+    if (!gecko_coarse_window_clean_le1024<PosT>(seqX_coarse, (PosT)(posX - (PosT)bwd_span), win_len) ||
+        !gecko_coarse_window_clean_le1024<PosT>(seqY_s_coarse, (PosT)(posY_s - (PosT)bwd_span), win_len)) {
+        return false;
+    }
+
+    /* Step 1: O(1) popcnt exact seed score over wl bases */
+    uint64_t span_mask = (wl == 32) ? ~0ULL : ((1ULL << (2 * wl)) - 1ULL);
+    uint64_t d_seed = (gecko_load_32_2bit<PosT>(seqX_bits, posX)
+                     ^ gecko_load_32_2bit<PosT>(seqY_s_bits, posY_s)) & span_mask;
+    int seed_fscore;
+    if constexpr (HAS_TS_PEN) {
+        int ts = gecko_popcnt64(((d_seed >> 1) & ~d_seed) & 0x5555555555555555ULL);
+        int tv = gecko_popcnt64(d_seed & 0x5555555555555555ULL);
+        int ident = wl - ts - tv;
+        seed_fscore = ident * match_score - ts * transition_penalty - tv * mismatch_penalty;
+    } else {
+        int mm = gecko_popcnt64((d_seed | (d_seed >> 1)) & 0x5555555555555555ULL);
+        int ident = wl - mm;
+        seed_fscore = ident * match_score - mm * mismatch_penalty;
+    }
+    if (seed_fscore < 0) return false;
+
+    /* Step 2: Forward clean extension up to 64 bp (1-2 x 32 bp) */
+    int fscore = seed_fscore;
+    int fscoreMax = seed_fscore;
+    uint32_t fwd_best = 0U;
+    bool fwd_died = false;
+    for (uint32_t chunk = 0U; chunk < max_fwd_chunks && !fwd_died; chunk++) {
+        uint32_t base_off = chunk << 5;
+        uint64_t df = gecko_load_32_2bit<PosT>(seqX_bits, (PosT)(posX + (PosT)(wl + (int)base_off)))
+                    ^ gecko_load_32_2bit<PosT>(seqY_s_bits, (PosT)(posY_s + (PosT)(wl + (int)base_off)));
+#if defined(__CUDA_ARCH__)
+        #pragma unroll 1
+#endif
+        for (uint32_t s = 0U; s < 32U; s++) {
+            uint32_t d = (uint32_t)(df & 3ULL);
+            df >>= 2;
+            if (d == 0U) {
+                fscore += match_score;
+                if (fscore > fscoreMax) {
+                    fscoreMax = fscore;
+                    fwd_best = base_off + s + 1U;
+                }
+            } else if constexpr (HAS_TS_PEN) {
+                fscore -= (d == 2U) ? transition_penalty : mismatch_penalty;
+                if (fscore < 0) { fwd_died = true; break; }
+            } else {
+                fscore -= mismatch_penalty;
+                if (fscore < 0) { fwd_died = true; break; }
+            }
+        }
+    }
+    if (!fwd_died) return false;
+    if (sim_th <= 0.0f && ((uint32_t)wl + fwd_best) > min_len) return false;
+
+    /* Step 3: Backward clean extension up to 64 bp (1-2 x 32 bp, MSB-first, zero bit-reversal) */
+    int bscore = fscoreMax;
+    int bscoreMax = fscoreMax;
+    uint32_t bwd_best = 0U;
+    bool bwd_died = false;
+    for (uint32_t chunk = 0U; chunk < max_bwd_chunks && !bwd_died; chunk++) {
+        uint32_t base_off = chunk << 5;
+        uint64_t db = gecko_load_32_2bit<PosT>(seqX_bits, (PosT)(posX - (PosT)(32U + base_off)))
+                    ^ gecko_load_32_2bit<PosT>(seqY_s_bits, (PosT)(posY_s - (PosT)(32U + base_off)));
+#if defined(__CUDA_ARCH__)
+        #pragma unroll 1
+#endif
+        for (uint32_t s = 0U; s < 32U; s++) {
+            uint32_t d = (uint32_t)(db >> 62);
+            db <<= 2;
+            if (d == 0U) {
+                bscore += match_score;
+                if (bscore > bscoreMax) {
+                    bscoreMax = bscore;
+                    bwd_best = base_off + s + 1U;
+                }
+            } else if constexpr (HAS_TS_PEN) {
+                bscore -= (d == 2U) ? transition_penalty : mismatch_penalty;
+                if (bscore < 0) { bwd_died = true; break; }
+            } else {
+                bscore -= mismatch_penalty;
+                if (bscore < 0) { bwd_died = true; break; }
+            }
+        }
+    }
+    if (!bwd_died) return false;
+
+    uint32_t length = (uint32_t)wl + fwd_best + bwd_best;
+    if (length <= min_len) return true;
+    if (sim_th > 0.0f) {
+        if (bscoreMax <= 0) return true;
+        float thresh = (sim_th > 0.05f) ? (sim_th - 0.05f) : 0.0f;
+        if (((float)bscoreMax * 100.0f) < thresh * ((float)length * (float)match_score)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/* Backwards-compatible wrapper for legacy 1-sector probe callers & host unit tests. */
 template <bool HAS_TS_PEN, typename PosT>
 GECKO_HD bool gecko_clean_1sector_prereject(
     const uint64_t *seqX_bits,
@@ -1185,125 +1324,11 @@ GECKO_HD bool gecko_clean_1sector_prereject(
     int mismatch_penalty,
     int transition_penalty
 ) {
-    if (min_len < 32U || wl <= 0 || wl > 32) return false;
-    if ((uint64_t)posX < 32ULL || (uint64_t)posY_s < 32ULL) return false;
-    if ((uint64_t)posX + (uint64_t)wl + 46ULL > seqX_len ||
-        (uint64_t)posY_s + (uint64_t)wl + 46ULL > seqY_s_len) {
-        return false;
-    }
-
-    uint32_t win_len = 78U + (uint32_t)wl; /* 32 + wl + 46 <= 110 <= 1024 */
-    if (!gecko_coarse_window_clean_le1024<PosT>(seqX_coarse, (PosT)(posX - (PosT)32), win_len) ||
-        !gecko_coarse_window_clean_le1024<PosT>(seqY_s_coarse, (PosT)(posY_s - (PosT)32), win_len)) {
-        return false;
-    }
-
-    /* Step 1: Exact seed score over wl bases */
-    uint64_t d_seed = gecko_load_32_2bit<PosT>(seqX_bits, posX)
-                    ^ gecko_load_32_2bit<PosT>(seqY_s_bits, posY_s);
-    int seed_fscore = 0;
-#if defined(__CUDA_ARCH__)
-    #pragma unroll 1
-#endif
-    for (int s = 0; s < wl; s++) {
-        uint32_t d = (uint32_t)(d_seed & 3ULL);
-        d_seed >>= 2;
-        if (d == 0U) {
-            seed_fscore += match_score;
-        } else if constexpr (HAS_TS_PEN) {
-            seed_fscore -= (d == 2U) ? transition_penalty : mismatch_penalty;
-        } else {
-            seed_fscore -= mismatch_penalty;
-        }
-    }
-    if (seed_fscore < 0) return false;
-
-    /* Step 2: Forward clean extension up to 46 bp (32 bp + optional 14 bp) */
-    int fscore = seed_fscore;
-    int fscoreMax = seed_fscore;
-    uint32_t fwd_best = 0U;
-    bool fwd_died = false;
-    {
-        uint64_t df0 = gecko_load_32_2bit<PosT>(seqX_bits, (PosT)(posX + (PosT)wl))
-                     ^ gecko_load_32_2bit<PosT>(seqY_s_bits, (PosT)(posY_s + (PosT)wl));
-#if defined(__CUDA_ARCH__)
-        #pragma unroll 1
-#endif
-        for (uint32_t s = 0U; s < 32U; s++) {
-            uint32_t d = (uint32_t)(df0 & 3ULL);
-            df0 >>= 2;
-            if (d == 0U) {
-                fscore += match_score;
-                if (fscore > fscoreMax) {
-                    fscoreMax = fscore;
-                    fwd_best = s + 1U;
-                }
-            } else if constexpr (HAS_TS_PEN) {
-                fscore -= (d == 2U) ? transition_penalty : mismatch_penalty;
-                if (fscore < 0) { fwd_died = true; break; }
-            } else {
-                fscore -= mismatch_penalty;
-                if (fscore < 0) { fwd_died = true; break; }
-            }
-        }
-    }
-    if (!fwd_died) {
-        uint64_t df1 = gecko_load_32_2bit<PosT>(seqX_bits, (PosT)(posX + (PosT)(wl + 32)))
-                     ^ gecko_load_32_2bit<PosT>(seqY_s_bits, (PosT)(posY_s + (PosT)(wl + 32)));
-#if defined(__CUDA_ARCH__)
-        #pragma unroll 1
-#endif
-        for (uint32_t s = 0U; s < 14U; s++) {
-            uint32_t d = (uint32_t)(df1 & 3ULL);
-            df1 >>= 2;
-            if (d == 0U) {
-                fscore += match_score;
-                if (fscore > fscoreMax) {
-                    fscoreMax = fscore;
-                    fwd_best = 32U + s + 1U;
-                }
-            } else if constexpr (HAS_TS_PEN) {
-                fscore -= (d == 2U) ? transition_penalty : mismatch_penalty;
-                if (fscore < 0) { fwd_died = true; break; }
-            } else {
-                fscore -= mismatch_penalty;
-                if (fscore < 0) { fwd_died = true; break; }
-            }
-        }
-    }
-    if (!fwd_died || ((uint32_t)wl + fwd_best) > min_len) return false;
-
-    /* Step 3: Backward clean extension up to 32 bp (MSB-first, zero bit-reversal) */
-    int bscore = fscoreMax;
-    int bscoreMax = fscoreMax;
-    uint32_t bwd_best = 0U;
-    bool bwd_died = false;
-    {
-        uint64_t db = gecko_load_32_2bit<PosT>(seqX_bits, (PosT)(posX - (PosT)32))
-                    ^ gecko_load_32_2bit<PosT>(seqY_s_bits, (PosT)(posY_s - (PosT)32));
-#if defined(__CUDA_ARCH__)
-        #pragma unroll 1
-#endif
-        for (uint32_t s = 0U; s < 32U; s++) {
-            uint32_t d = (uint32_t)(db >> 62);
-            db <<= 2;
-            if (d == 0U) {
-                bscore += match_score;
-                if (bscore > bscoreMax) {
-                    bscoreMax = bscore;
-                    bwd_best = s + 1U;
-                }
-            } else if constexpr (HAS_TS_PEN) {
-                bscore -= (d == 2U) ? transition_penalty : mismatch_penalty;
-                if (bscore < 0) { bwd_died = true; break; }
-            } else {
-                bscore -= mismatch_penalty;
-                if (bscore < 0) { bwd_died = true; break; }
-            }
-        }
-    }
-    if (!bwd_died) return false;
-    return ((uint32_t)wl + fwd_best + bwd_best) <= min_len;
+    return gecko_clean_64bp_prereject<HAS_TS_PEN, PosT>(
+        seqX_bits, seqX_coarse, seqX_len,
+        seqY_s_bits, seqY_s_coarse, seqY_s_len,
+        posX, posY_s, wl, min_len, 0.0f,
+        match_score, mismatch_penalty, transition_penalty);
 }
 
 /* Pack / unpack tile-relative hit keys (dual-compiled for GPU kernels & host parity tests) */
@@ -1688,6 +1713,7 @@ struct GeckoCudaProfile {
     double l2_scatter_ms = 0.0;
     double l2_probe_ms = 0.0;
     double mono_probe_ms = 0.0;
+    double prerej_ms = 0.0;
     double sort_hits_ms = 0.0;
     double two_hit_ms = 0.0;
     double extend_short_ms = 0.0;
@@ -1709,6 +1735,7 @@ struct GeckoCudaProfile {
     uint32_t num_tiles = 0U;
     uint32_t two_hit_window = 0U;
     uint64_t two_hit_dropped = 0ULL;
+    uint64_t prerej_dropped = 0ULL;
     uint64_t tile0_valid_q = 0ULL;
     uint64_t tile0_bypassed_q = 0ULL;
     uint64_t long_seeds = 0ULL;
@@ -1747,6 +1774,7 @@ struct GeckoCudaProfile {
         l2_scatter_ms = 0.0;
         l2_probe_ms = 0.0;
         mono_probe_ms = 0.0;
+        prerej_ms = 0.0;
         sort_hits_ms = 0.0;
         two_hit_ms = 0.0;
         extend_short_ms = 0.0;
@@ -1759,6 +1787,7 @@ struct GeckoCudaProfile {
         num_tiles = 0U;
         two_hit_window = 0U;
         two_hit_dropped = 0ULL;
+        prerej_dropped = 0ULL;
         tile0_valid_q = 0ULL;
         tile0_bypassed_q = 0ULL;
         long_seeds = 0ULL;
@@ -2114,6 +2143,7 @@ uint32_t gpu_query_tile_left_maximal(
     uint32_t two_hit_window,
     uint8_t max_transitions,
     uint32_t min_len,
+    float sim_th,
     int match_score,
     int mismatch_penalty,
     int transition_penalty,

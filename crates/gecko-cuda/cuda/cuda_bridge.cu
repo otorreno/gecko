@@ -1777,7 +1777,7 @@ static int run_query_and_extend_impl(
                 uint32_t n_hits = gpu_query_tile_left_maximal(
                     viewX, viewY, viewY_rc, *active_idx,
                     h->wl, h->seed_mask, h->compare_reverse, two_hit_window, max_transitions,
-                    min_len, match_score, mismatch_penalty, transition_penalty,
+                    min_len, sim_th, match_score, mismatch_penalty, transition_penalty,
                     tile_start, tile_end, key_layout,
                     l2_cache_budget, run_mode,
                     d_stats_buf,
@@ -1933,6 +1933,7 @@ static int run_query_and_extend_impl(
             "[gecko-cuda-profile] query_gpu total_ms=%.2f scratch_ms=%.2f upload_x_ms=%.2f "
             "fill_bm_x_ms=%.2f upload_x_ovl=%d slab_idx_ms=%.2f l2_pre_bypass_ms=%.2f "
             "l2_count_ms=%.2f l2_scatter_ms=%.2f l2_probe_ms=%.2f mono_probe_ms=%.2f "
+            "prerej_ms=%.2f prerej_drop=%llu "
             "sort_hits_ms=%.2f extend_short_ms=%.2f extend_long_ms=%.2f dedup_ms=%.2f d2h_ms=%.2f "
             "mode=%s P=%u slabs=%u tiles=%u tile0_bypass_pct=%.2f valid_q0=%llu "
             "bypass_q0=%llu raw_hits=%llu ext_hits=%llu long_seeds=%llu frags=%llu "
@@ -1941,7 +1942,8 @@ static int run_query_and_extend_impl(
             prof.fill_bm_x_ms, prof.upload_x_overlapped ? 1 : 0,
             prof.slab_rebuild_ms, prof.l2_pre_bypass_ms,
             prof.l2_count_ms, prof.l2_scatter_ms, prof.l2_probe_ms,
-            prof.mono_probe_ms, prof.sort_hits_ms,
+            prof.mono_probe_ms, prof.prerej_ms, (unsigned long long)prof.prerej_dropped,
+            prof.sort_hits_ms,
             prof.extend_short_ms, prof.extend_long_ms, prof.dedup_frags_ms, prof.d2h_frags_ms,
             query_mode_name(last_mode_for_prof, last_is_direct_for_prof),
             prof.l2_part_P, h->num_slabs, prof.num_tiles, bypass_pct,

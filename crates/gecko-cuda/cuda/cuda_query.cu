@@ -2427,6 +2427,82 @@ static __global__ void two_hit_filter_kernel(
     out_flags[i] = keep;
 }
 
+/* W6-F1: Dedicated post-probe / pre-sort lossless 64-bp bidirectional pre-reject kernel.
+ * Runs AFTER L2-partitioned probing (avoiding L2 conflict with idx_vals) and BEFORE CUB::SortKeys,
+ * compacting surviving hit keys into idle d_hits_sorted (0 B extra VRAM, 0 B stack, 0 spills). */
+template <bool HAS_TS_PEN, typename PosT>
+__launch_bounds__(256, 4)
+static __global__ void prereject_hits_kernel(
+    const uint64_t * __restrict__ in_hits,
+    uint32_t n_hits,
+    HitKeyLayout key_layout,
+    const uint64_t * __restrict__ sx_bits,
+    const uint32_t * __restrict__ sx_coarse,
+    uint64_t sx_len,
+    const uint64_t * __restrict__ sy_bits,
+    const uint32_t * __restrict__ sy_coarse,
+    const uint64_t * __restrict__ sy_rc_bits,
+    const uint32_t * __restrict__ sy_rc_coarse,
+    uint64_t sy_len,
+    int wl,
+    uint32_t min_len,
+    float sim_th,
+    int match_score,
+    int mismatch_penalty,
+    int transition_penalty,
+    uint64_t * __restrict__ out_hits,
+    uint32_t * __restrict__ out_count
+) {
+    __shared__ uint32_t s_warp_cnt[8];
+    __shared__ uint32_t s_cta_base;
+
+    uint32_t tid = threadIdx.x;
+    uint32_t warp = tid >> 5;
+    uint32_t lane = tid & 31U;
+    uint32_t idx = blockIdx.x * 256U + tid;
+
+    uint64_t key = 0ULL;
+    bool keep = false;
+    if (idx < n_hits) {
+        key = in_hits[idx];
+        uint32_t is_rev = 0U;
+        PosT posX = 0, posY_s = 0;
+        int64_t diag_unused = 0;
+        unpack_hit_key_tile<PosT>(key_layout, key, is_rev, posX, posY_s, diag_unused);
+        const uint64_t *dy_bits = is_rev ? sy_rc_bits : sy_bits;
+        const uint32_t *dy_coarse = is_rev ? sy_rc_coarse : sy_coarse;
+        keep = !gecko_clean_64bp_prereject<HAS_TS_PEN, PosT>(
+            sx_bits, sx_coarse, sx_len,
+            dy_bits, dy_coarse, sy_len,
+            posX, posY_s,
+            wl, min_len, sim_th,
+            match_score, mismatch_penalty, transition_penalty);
+    }
+
+    uint32_t mask = __ballot_sync(0xFFFFFFFFU, keep);
+    uint32_t lane_rank = (uint32_t)__popc(mask & ((1U << lane) - 1U));
+    if (lane == 0U) {
+        s_warp_cnt[warp] = (uint32_t)__popc(mask);
+    }
+    __syncthreads();
+
+    if (tid == 0U) {
+        uint32_t total = 0U;
+        #pragma unroll
+        for (uint32_t w = 0U; w < 8U; w++) {
+            uint32_t c = s_warp_cnt[w];
+            s_warp_cnt[w] = total;
+            total += c;
+        }
+        s_cta_base = (total > 0U) ? atomicAdd(out_count, total) : 0U;
+    }
+    __syncthreads();
+
+    if (keep) {
+        out_hits[s_cta_base + s_warp_cnt[warp] + lane_rank] = key;
+    }
+}
+
 template <typename ValT, typename PosT>
 static uint32_t gpu_query_tile_left_maximal_impl(
     const GpuSeqView &seqX,
@@ -2440,6 +2516,7 @@ static uint32_t gpu_query_tile_left_maximal_impl(
     uint32_t two_hit_window,
     uint8_t max_transitions,
     uint32_t min_len,
+    float sim_th,
     int match_score,
     int mismatch_penalty,
     int transition_penalty,
@@ -2870,10 +2947,64 @@ static uint32_t gpu_query_tile_left_maximal_impl(
     uint64_t *sorted_buf = d_hits;
     uint64_t *alt_buf = d_hits_sorted;
 
+    /* W6-F1: Dedicated post-probe / pre-sort lossless 64-bp clean pre-reject compaction.
+     * Runs after probing so idx_vals stays 100% L2-resident, then compacts survivors into idle
+     * d_hits_sorted before CUB::SortKeys (0 B extra VRAM, opt-out via GECKO_CUDA_POST_PREREJECT=0). */
+    const char *env_post_pr = getenv("GECKO_CUDA_POST_PREREJECT");
+    bool allow_post_prerej = (env_post_pr == nullptr || env_post_pr[0] != '0');
+    bool do_post_prerej = allow_post_prerej
+                       && !do_prereject
+                       && (is_spaced || max_transitions > 0U || wl <= 14)
+                       && (two_hit_window == 0U)
+                       && (min_len >= 32U)
+                       && (h_nhits >= 262144U);
+    if (do_post_prerej) {
+        CUDA_CHECK_VOID(cudaMemsetAsync(d_hit_count, 0, sizeof(uint32_t), stream));
+        uint32_t grid_pr = (h_nhits + 255U) / 256U;
+        {
+            CudaEventScope ev(prof, prof ? &prof->prerej_ms : nullptr, stream);
+            if (has_ts_pen) {
+                prereject_hits_kernel<true, PosT><<<grid_pr, 256, 0, stream>>>(
+                    d_hits, h_nhits, key_layout,
+                    seqX.bits, seqX.special_bm_coarse, seqX.len,
+                    seqY.bits, seqY.special_bm_coarse,
+                    seqY_rc.bits, seqY_rc.special_bm_coarse, seqY.len,
+                    wl, min_len, sim_th,
+                    match_score, mismatch_penalty, transition_penalty,
+                    d_hits_sorted, d_hit_count);
+            } else {
+                prereject_hits_kernel<false, PosT><<<grid_pr, 256, 0, stream>>>(
+                    d_hits, h_nhits, key_layout,
+                    seqX.bits, seqX.special_bm_coarse, seqX.len,
+                    seqY.bits, seqY.special_bm_coarse,
+                    seqY_rc.bits, seqY_rc.special_bm_coarse, seqY.len,
+                    wl, min_len, sim_th,
+                    match_score, mismatch_penalty, transition_penalty,
+                    d_hits_sorted, d_hit_count);
+            }
+            CUDA_CHECK_VOID(cudaGetLastError());
+        }
+        uint32_t h_kept = 0U;
+        CUDA_CHECK_VOID(cudaMemcpyAsync(&h_kept, d_hit_count, sizeof(uint32_t), cudaMemcpyDeviceToHost, stream));
+        CUDA_CHECK_VOID(cudaStreamSynchronize(stream));
+        uint32_t dropped = h_nhits - h_kept;
+        if (out_prerejected_hits) *out_prerejected_hits += (uint64_t)dropped;
+        if (prof && prof->enabled) prof->prerej_dropped += (uint64_t)dropped;
+        out_raw_leftmax = h_kept;
+        h_nhits = h_kept;
+        sorted_buf = d_hits_sorted;
+        alt_buf = d_hits;
+        if (h_nhits <= 1U) {
+            out_sorted_hits = sorted_buf;
+            out_alt_buf = alt_buf;
+            return h_nhits;
+        }
+    }
+
     /* F14 + W3-F11b: Tile-relative bit-bounded CUB DoubleBuffer SortKeys */
     if (h_nhits > 1U) {
         int end_bit = (int)key_layout.end_bit;
-        cub::DoubleBuffer<uint64_t> d_keys_buf(d_hits, d_hits_sorted);
+        cub::DoubleBuffer<uint64_t> d_keys_buf(sorted_buf, alt_buf);
         size_t sort_bytes = 0;
         cub::DeviceRadixSort::SortKeys(nullptr, sort_bytes, d_keys_buf, (int)h_nhits, 0, end_bit, stream);
         gpu_ensure_cub_temp(d_cub_temp, cub_temp_cap, sort_bytes);
@@ -2936,6 +3067,7 @@ uint32_t gpu_query_tile_left_maximal(
     uint32_t two_hit_window,
     uint8_t max_transitions,
     uint32_t min_len,
+    float sim_th,
     int match_score,
     int mismatch_penalty,
     int transition_penalty,
@@ -2967,7 +3099,7 @@ uint32_t gpu_query_tile_left_maximal(
     if (!idx.is_wide_vals && !use_wide_coords) {
         return gpu_query_tile_left_maximal_impl<uint32_t, uint32_t>(
             seqX, seqY, seqY_rc, idx, idx.d_vals, wl, seed_mask, compare_reverse,
-            two_hit_window, max_transitions, min_len, match_score, mismatch_penalty, transition_penalty,
+            two_hit_window, max_transitions, min_len, sim_th, match_score, mismatch_penalty, transition_penalty,
             tile_start, tile_end, key_layout, l2_cache_bytes, query_mode,
             d_stats_buf, d_hits, d_hits_sorted, d_out_frags, d_hit_count,
             d_cub_temp, cub_temp_cap, max_hits, out_raw_leftmax, out_overflowed,
@@ -2976,7 +3108,7 @@ uint32_t gpu_query_tile_left_maximal(
     } else if (!idx.is_wide_vals) {
         return gpu_query_tile_left_maximal_impl<uint32_t, uint64_t>(
             seqX, seqY, seqY_rc, idx, idx.d_vals, wl, seed_mask, compare_reverse,
-            two_hit_window, max_transitions, min_len, match_score, mismatch_penalty, transition_penalty,
+            two_hit_window, max_transitions, min_len, sim_th, match_score, mismatch_penalty, transition_penalty,
             tile_start, tile_end, key_layout, l2_cache_bytes, query_mode,
             d_stats_buf, d_hits, d_hits_sorted, d_out_frags, d_hit_count,
             d_cub_temp, cub_temp_cap, max_hits, out_raw_leftmax, out_overflowed,
@@ -2985,7 +3117,7 @@ uint32_t gpu_query_tile_left_maximal(
     } else {
         return gpu_query_tile_left_maximal_impl<uint64_t, uint64_t>(
             seqX, seqY, seqY_rc, idx, idx.d_vals64, wl, seed_mask, compare_reverse,
-            two_hit_window, max_transitions, min_len, match_score, mismatch_penalty, transition_penalty,
+            two_hit_window, max_transitions, min_len, sim_th, match_score, mismatch_penalty, transition_penalty,
             tile_start, tile_end, key_layout, l2_cache_bytes, query_mode,
             d_stats_buf, d_hits, d_hits_sorted, d_out_frags, d_hit_count,
             d_cub_temp, cub_temp_cap, max_hits, out_raw_leftmax, out_overflowed,

@@ -482,6 +482,7 @@ const PACK_LUT: [u8; 256] = {
 };
 
 /// Spread 32 bits of `x` into even bits (`0, 2, 4, ..., 62`) of a `u64` (portable Morton).
+#[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
 #[inline(always)]
 fn spread_32_to_even_64(x: u32) -> u64 {
     let mut v = x as u64;
@@ -520,6 +521,7 @@ unsafe fn interleave_2bit_16_bmi2(lo_mask: u16, hi_mask: u16) -> u32 {
         | core::arch::x86_64::_pdep_u32(hi_mask as u32, 0xAAAA_AAAA)
 }
 
+#[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
 #[inline(always)]
 fn interleave_2bit_32(lo_mask: u32, hi_mask: u32, use_bmi2: bool) -> u64 {
     #[cfg(target_arch = "x86_64")]
@@ -553,19 +555,24 @@ pub(crate) struct PackedSeqBuilder {
     soft_runs: Vec<(u64, u64)>,
     sep_pos: Vec<u64>,
     iupac: Vec<(u64, u8)>,
+    #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
+    use_avx512bw: bool,
+    #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
     use_avx2: bool,
+    #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
     use_bmi2: bool,
 }
 
 impl PackedSeqBuilder {
     pub fn with_capacity_bases(cap_bases: usize) -> Self {
         #[cfg(target_arch = "x86_64")]
-        let (use_avx2, use_bmi2) = (
+        let (use_avx512bw, use_avx2, use_bmi2) = (
+            crate::extend::has_avx512bw(),
             std::is_x86_feature_detected!("avx2"),
             std::is_x86_feature_detected!("bmi2"),
         );
         #[cfg(not(target_arch = "x86_64"))]
-        let (use_avx2, use_bmi2) = (false, false);
+        let (use_avx512bw, use_avx2, use_bmi2) = (false, false, false);
 
         Self {
             len: 0,
@@ -576,6 +583,7 @@ impl PackedSeqBuilder {
             soft_runs: Vec::new(),
             sep_pos: Vec::new(),
             iupac: Vec::new(),
+            use_avx512bw,
             use_avx2,
             use_bmi2,
         }
@@ -593,6 +601,7 @@ impl PackedSeqBuilder {
         self.len += 1;
     }
 
+    #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
     #[inline(always)]
     fn push_32_2bit(&mut self, word: u64) {
         if self.bit_pos == 0 {
@@ -665,15 +674,210 @@ impl PackedSeqBuilder {
     }
 
     /// Push a raw FASTA sequence line/slice, returning the number of nucleotide bases added
-    /// (excluding separators). Uses AVX2 (32 bp/step) + SSE2 (16 bp/step) on x86_64.
+    /// (excluding separators). Uses AVX-512BW (64 bp/step), AVX2 (32 bp/step) + SSE2 (16 bp/step)
+    /// on x86_64, or ARM NEON (16 bp/step) on aarch64.
     #[inline]
     pub fn push_fasta_bytes(&mut self, bytes: &[u8]) -> u64 {
+        #[cfg(target_arch = "x86_64")]
+        if self.use_avx512bw && bytes.len() >= 64 {
+            // Safety: `self.use_avx512bw` verified by runtime `avx512f + avx512bw + avx512vl`.
+            return unsafe { self.push_fasta_bytes_avx512(bytes) };
+        }
         #[cfg(target_arch = "x86_64")]
         if self.use_avx2 && bytes.len() >= 16 {
             // Safety: `self.use_avx2` verified by runtime `is_x86_feature_detected!("avx2")`.
             return unsafe { self.push_fasta_bytes_avx2(bytes) };
         }
+        #[cfg(target_arch = "aarch64")]
+        if bytes.len() >= 16 {
+            return unsafe { self.push_fasta_bytes_neon(bytes) };
+        }
         self.push_fasta_bytes_scalar(bytes)
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx2")]
+    unsafe fn push_fasta_bytes_avx512(&mut self, bytes: &[u8]) -> u64 {
+        use core::arch::x86_64::*;
+
+        let mut added = 0u64;
+        let mut i = 0usize;
+        let n = bytes.len();
+        let use_bmi2 = self.use_bmi2;
+
+        let va = _mm512_set1_epi8(b'A' as i8);
+        let vc = _mm512_set1_epi8(b'C' as i8);
+        let vg = _mm512_set1_epi8(b'G' as i8);
+        let vt = _mm512_set1_epi8(b'T' as i8);
+        let vn = _mm512_set1_epi8(b'N' as i8);
+        let v_upper_mask = _mm512_set1_epi8(0xDFu8 as i8);
+        let v_lower_bit = _mm512_set1_epi8(0x20);
+
+        while i + 64 <= n {
+            let v = unsafe { _mm512_loadu_si512(bytes.as_ptr().add(i) as *const __m512i) };
+            let eq_a = _mm512_cmpeq_epi8_mask(v, va);
+            let eq_c = _mm512_cmpeq_epi8_mask(v, vc);
+            let eq_g = _mm512_cmpeq_epi8_mask(v, vg);
+            let eq_t = _mm512_cmpeq_epi8_mask(v, vt);
+
+            if (eq_a | eq_c | eq_g | eq_t) == u64::MAX {
+                let lo = eq_c | eq_t;
+                let hi = eq_g | eq_t;
+                self.push_32_2bit(interleave_2bit_32(lo as u32, hi as u32, use_bmi2));
+                self.push_32_2bit(interleave_2bit_32(
+                    (lo >> 32) as u32,
+                    (hi >> 32) as u32,
+                    use_bmi2,
+                ));
+                added += 64;
+                i += 64;
+                continue;
+            }
+
+            let vu = _mm512_and_si512(v, v_upper_mask);
+            let ua = _mm512_cmpeq_epi8_mask(vu, va);
+            let uc = _mm512_cmpeq_epi8_mask(vu, vc);
+            let ug = _mm512_cmpeq_epi8_mask(vu, vg);
+            let ut = _mm512_cmpeq_epi8_mask(vu, vt);
+
+            if (ua | uc | ug | ut) == u64::MAX {
+                let base_pos = self.len as u64;
+                let lo = uc | ut;
+                let hi = ug | ut;
+                let lower = _mm512_cmpeq_epi8_mask(_mm512_and_si512(v, v_lower_bit), v_lower_bit);
+                if lower == u64::MAX {
+                    self.record_soft_range(base_pos, base_pos + 64);
+                } else if lower != 0 {
+                    let lo_m = lower as u32;
+                    let hi_m = (lower >> 32) as u32;
+                    if lo_m != 0 {
+                        self.record_soft_bitmask(base_pos, lo_m);
+                    }
+                    if hi_m != 0 {
+                        self.record_soft_bitmask(base_pos + 32, hi_m);
+                    }
+                }
+                self.push_32_2bit(interleave_2bit_32(lo as u32, hi as u32, use_bmi2));
+                self.push_32_2bit(interleave_2bit_32(
+                    (lo >> 32) as u32,
+                    (hi >> 32) as u32,
+                    use_bmi2,
+                ));
+                added += 64;
+                i += 64;
+                continue;
+            }
+
+            if _mm512_cmpeq_epi8_mask(vu, vn) == u64::MAX {
+                let base_pos = self.len as u64;
+                self.record_n_range(base_pos, base_pos + 64);
+                self.push_32_2bit(0);
+                self.push_32_2bit(0);
+                added += 64;
+                i += 64;
+                continue;
+            }
+
+            added += self.push_fasta_bytes_scalar(&bytes[i..i + 64]);
+            i += 64;
+        }
+
+        if i < n {
+            if n - i >= 16 {
+                added += unsafe { self.push_fasta_bytes_avx2(&bytes[i..]) };
+            } else {
+                added += self.push_fasta_bytes_scalar(&bytes[i..]);
+            }
+        }
+        added
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[target_feature(enable = "neon")]
+    unsafe fn push_fasta_bytes_neon(&mut self, bytes: &[u8]) -> u64 {
+        use core::arch::aarch64::*;
+
+        #[target_feature(enable = "neon")]
+        #[inline]
+        unsafe fn movemask_u8(v: uint8x16_t, weights: uint8x8_t) -> u16 {
+            let lo = vaddv_u8(vand_u8(vget_low_u8(v), weights)) as u16;
+            let hi = vaddv_u8(vand_u8(vget_high_u8(v), weights)) as u16;
+            lo | (hi << 8)
+        }
+
+        let mut added = 0u64;
+        let mut i = 0usize;
+        let n = bytes.len();
+
+        let va = vdupq_n_u8(b'A');
+        let vc = vdupq_n_u8(b'C');
+        let vg = vdupq_n_u8(b'G');
+        let vt = vdupq_n_u8(b'T');
+        let vn = vdupq_n_u8(b'N');
+        let v_upper_mask = vdupq_n_u8(0xDF);
+        let v_lower_bit = vdupq_n_u8(0x20);
+        let w_arr: [u8; 8] = [1, 2, 4, 8, 16, 32, 64, 128];
+        let weights = unsafe { vld1_u8(w_arr.as_ptr()) };
+
+        while i + 16 <= n {
+            let v = unsafe { vld1q_u8(bytes.as_ptr().add(i)) };
+            let eq_a = vceqq_u8(v, va);
+            let eq_c = vceqq_u8(v, vc);
+            let eq_g = vceqq_u8(v, vg);
+            let eq_t = vceqq_u8(v, vt);
+            let valid_up = vorrq_u8(vorrq_u8(eq_a, eq_c), vorrq_u8(eq_g, eq_t));
+
+            if vminvq_u8(valid_up) == 0xFF {
+                let lo = unsafe { movemask_u8(vorrq_u8(eq_c, eq_t), weights) };
+                let hi = unsafe { movemask_u8(vorrq_u8(eq_g, eq_t), weights) };
+                self.push_16_2bit(interleave_2bit_16(lo, hi, false));
+                added += 16;
+                i += 16;
+                continue;
+            }
+
+            let vu = vandq_u8(v, v_upper_mask);
+            let ua = vceqq_u8(vu, va);
+            let uc = vceqq_u8(vu, vc);
+            let ug = vceqq_u8(vu, vg);
+            let ut = vceqq_u8(vu, vt);
+            let valid_ci = vorrq_u8(vorrq_u8(ua, uc), vorrq_u8(ug, ut));
+
+            if vminvq_u8(valid_ci) == 0xFF {
+                let base_pos = self.len as u64;
+                let lo = unsafe { movemask_u8(vorrq_u8(uc, ut), weights) };
+                let hi = unsafe { movemask_u8(vorrq_u8(ug, ut), weights) };
+                let lower = unsafe {
+                    movemask_u8(vceqq_u8(vandq_u8(v, v_lower_bit), v_lower_bit), weights)
+                } as u32;
+                if lower == 0xFFFF {
+                    self.record_soft_range(base_pos, base_pos + 16);
+                } else if lower != 0 {
+                    self.record_soft_bitmask(base_pos, lower);
+                }
+                self.push_16_2bit(interleave_2bit_16(lo, hi, false));
+                added += 16;
+                i += 16;
+                continue;
+            }
+
+            if vminvq_u8(vceqq_u8(vu, vn)) == 0xFF {
+                let base_pos = self.len as u64;
+                self.record_n_range(base_pos, base_pos + 16);
+                self.push_16_2bit(0);
+                added += 16;
+                i += 16;
+                continue;
+            }
+
+            added += self.push_fasta_bytes_scalar(&bytes[i..i + 16]);
+            i += 16;
+        }
+
+        if i < n {
+            added += self.push_fasta_bytes_scalar(&bytes[i..]);
+        }
+        added
     }
 
     #[cfg(target_arch = "x86_64")]
@@ -909,6 +1113,7 @@ impl PackedSeqBuilder {
         let special_runs = build_special_runs(&self.n_runs, &self.sep_pos, &self.iupac);
         let special_block_bm = build_special_block_bm(self.len, &special_runs);
 
+        crate::mem::advise_hugepage(&self.bits);
         PackedSeq {
             len: self.len,
             bits: self.bits,
@@ -1045,6 +1250,16 @@ impl Genome {
         };
 
         if is_gz {
+            #[cfg(unix)]
+            {
+                const BGZF_PAR_THRESHOLD: usize = 512 * 1024;
+                if file_len >= BGZF_PAR_THRESHOLD
+                    && rayon::current_num_threads() > 1
+                    && let Some(blocks) = scan_bgzf_blocks(&file, file_len)
+                {
+                    return Self::from_bgzf_fasta_parallel(&file, &blocks, file_len, name, path);
+                }
+            }
             let reader = BufReader::with_capacity(4 << 20, file);
             let gz = MultiGzDecoder::new(reader);
             Self::from_fasta_reader_with_hint(
@@ -1064,6 +1279,316 @@ impl Genome {
             let reader = BufReader::with_capacity(4 << 20, file);
             Self::from_fasta_reader_with_hint(reader, name, path, file_len)
         }
+    }
+
+    #[cfg(unix)]
+    fn from_bgzf_fasta_parallel(
+        file: &File,
+        blocks: &[(u64, u32)],
+        file_len: usize,
+        name: String,
+        path: &Path,
+    ) -> Result<Self> {
+        use flate2::read::GzDecoder;
+        use rayon::prelude::*;
+        use std::os::unix::fs::FileExt;
+
+        struct BgzfChunkParsed {
+            seen_first_nl: bool,
+            leading_raw: Vec<u8>,
+            leading_seq: PackedSeqBuilder,
+            records: Vec<(String, String, PackedSeqBuilder)>,
+            trailing_raw: Vec<u8>,
+        }
+
+        let n_chunks = (rayon::current_num_threads() * 2)
+            .clamp(2, 32)
+            .min(blocks.len());
+        let blocks_per_chunk = blocks.len().div_ceil(n_chunks);
+        let chunk_slices: Vec<&[(u64, u32)]> = blocks.chunks(blocks_per_chunk).collect();
+
+        let parsed: Vec<BgzfChunkParsed> = chunk_slices
+            .par_iter()
+            .enumerate()
+            .map(|(ci, blk_slice)| -> Result<BgzfChunkParsed> {
+                let first_off = blk_slice[0].0;
+                let last = blk_slice[blk_slice.len() - 1];
+                let total_comp = ((last.0 + last.1 as u64) - first_off) as usize;
+                let mut comp_buf = vec![0u8; total_comp];
+                file.read_exact_at(&mut comp_buf, first_off)?;
+
+                let est_bases = total_comp.saturating_mul(3);
+                let mut seen_first_nl = ci == 0;
+                let mut leading_raw: Vec<u8> = Vec::new();
+                let mut leading_seq = PackedSeqBuilder::with_capacity_bases(0);
+                let mut records: Vec<(String, String, PackedSeqBuilder)> = Vec::new();
+                let mut carry: Vec<u8> = Vec::new();
+                let mut raw_blk: Vec<u8> = Vec::with_capacity(65_536);
+                let mut pred_w = 0usize;
+
+                for &(off, blen) in *blk_slice {
+                    let rel = (off - first_off) as usize;
+                    let slice = &comp_buf[rel..rel + blen as usize];
+                    raw_blk.clear();
+                    let mut dec = GzDecoder::new(slice);
+                    dec.read_to_end(&mut raw_blk)?;
+                    if raw_blk.is_empty() {
+                        continue;
+                    }
+
+                    let mut pos = 0usize;
+                    let len = raw_blk.len();
+
+                    if !seen_first_nl {
+                        if let Some(rel_nl) = raw_blk.iter().position(|&b| b == b'\n') {
+                            leading_raw.extend_from_slice(&raw_blk[..rel_nl]);
+                            seen_first_nl = true;
+                            pos = rel_nl + 1;
+                        } else {
+                            leading_raw.extend_from_slice(&raw_blk);
+                            continue;
+                        }
+                    }
+
+                    // Complete any carried partial line from the previous BGZF block.
+                    if !carry.is_empty() {
+                        if let Some(rel_nl) = raw_blk[pos..].iter().position(|&b| b == b'\n') {
+                            carry.extend_from_slice(&raw_blk[pos..pos + rel_nl]);
+                            let line_end = if carry.last() == Some(&b'\r') {
+                                carry.len() - 1
+                            } else {
+                                carry.len()
+                            };
+                            let line = &carry[..line_end];
+                            if !line.is_empty() {
+                                if line[0] == b'>' {
+                                    let header =
+                                        String::from_utf8_lossy(&line[1..]).trim_start().to_string();
+                                    let id = header
+                                        .split_whitespace()
+                                        .next()
+                                        .unwrap_or("")
+                                        .to_string();
+                                    records.push((
+                                        id,
+                                        header,
+                                        PackedSeqBuilder::with_capacity_bases(est_bases),
+                                    ));
+                                } else {
+                                    let target = if let Some((_, _, b)) = records.last_mut() {
+                                        b
+                                    } else {
+                                        if leading_seq.len == 0 {
+                                            leading_seq.bits.reserve(est_bases / 32 + 2);
+                                        }
+                                        &mut leading_seq
+                                    };
+                                    target.push_fasta_bytes(line);
+                                }
+                            }
+                            carry.clear();
+                            pos += rel_nl + 1;
+                        } else {
+                            carry.extend_from_slice(&raw_blk[pos..]);
+                            continue;
+                        }
+                    }
+
+                    // Process all complete lines in `raw_blk[pos..len]`.
+                    while pos < len {
+                        if pred_w > 0
+                            && pos + pred_w < len
+                            && raw_blk[pos + pred_w] == b'\n'
+                            && raw_blk[pos] != b'>'
+                        {
+                            let target = if let Some((_, _, b)) = records.last_mut() {
+                                b
+                            } else {
+                                if leading_seq.len == 0 {
+                                    leading_seq.bits.reserve(est_bases / 32 + 2);
+                                }
+                                &mut leading_seq
+                            };
+                            target.push_fasta_bytes(&raw_blk[pos..pos + pred_w]);
+                            pos += pred_w + 1;
+                            continue;
+                        }
+
+                        let Some(rel_nl) = raw_blk[pos..len].iter().position(|&b| b == b'\n')
+                        else {
+                            carry.extend_from_slice(&raw_blk[pos..len]);
+                            break;
+                        };
+                        let nl = pos + rel_nl;
+                        let has_cr = nl > pos && raw_blk[nl - 1] == b'\r';
+                        let line_end = if has_cr { nl - 1 } else { nl };
+                        let line = &raw_blk[pos..line_end];
+
+                        if !line.is_empty() {
+                            if line[0] == b'>' {
+                                let header =
+                                    String::from_utf8_lossy(&line[1..]).trim_start().to_string();
+                                let id = header.split_whitespace().next().unwrap_or("").to_string();
+                                records.push((
+                                    id,
+                                    header,
+                                    PackedSeqBuilder::with_capacity_bases(est_bases),
+                                ));
+                            } else {
+                                if !has_cr && line.len() >= 16 {
+                                    pred_w = line.len();
+                                }
+                                let target = if let Some((_, _, b)) = records.last_mut() {
+                                    b
+                                } else {
+                                    if leading_seq.len == 0 {
+                                        leading_seq.bits.reserve(est_bases / 32 + 2);
+                                    }
+                                    &mut leading_seq
+                                };
+                                target.push_fasta_bytes(line);
+                            }
+                        }
+                        pos = nl + 1;
+                    }
+                }
+
+                Ok(BgzfChunkParsed {
+                    seen_first_nl,
+                    leading_raw,
+                    leading_seq,
+                    records,
+                    trailing_raw: carry,
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+
+        let mut merged: Option<PackedSeqBuilder> = None;
+        let mut records: Vec<SeqRecord> = Vec::new();
+        let mut total_bases: u64 = 0;
+        let mut pending_line: Vec<u8> = Vec::new();
+        let est_total_words = file_len.saturating_mul(3) / 32 + 4;
+
+        let apply_line = |line_raw: &[u8],
+                          merged: &mut Option<PackedSeqBuilder>,
+                          records: &mut Vec<SeqRecord>,
+                          total_bases: &mut u64|
+         -> Result<()> {
+            let line_end = if line_raw.last() == Some(&b'\r') {
+                line_raw.len() - 1
+            } else {
+                line_raw.len()
+            };
+            let line = &line_raw[..line_end];
+            if line.is_empty() {
+                return Ok(());
+            }
+            if line[0] == b'>' {
+                let header = String::from_utf8_lossy(&line[1..]).trim_start().to_string();
+                let id = header.split_whitespace().next().unwrap_or("").to_string();
+                let start_with_sep = if let Some(m) = merged.as_mut() {
+                    m.push_sep();
+                    m.len as u64
+                } else {
+                    *merged = Some(PackedSeqBuilder::with_capacity_bases(
+                        est_total_words.saturating_mul(32),
+                    ));
+                    0
+                };
+                records.push(SeqRecord {
+                    id,
+                    header,
+                    start_with_sep,
+                    start_no_sep: *total_bases,
+                    len: 0,
+                });
+            } else {
+                let Some(m) = merged.as_mut() else {
+                    return Err(GeckoError::InvalidFasta {
+                        path: path.to_path_buf(),
+                        message: "sequence data encountered before first '>' header".into(),
+                    });
+                };
+                let added = m.push_fasta_bytes(line);
+                records.last_mut().unwrap().len += added;
+                *total_bases += added;
+            }
+            Ok(())
+        };
+
+        for (ci, chunk) in parsed.into_iter().enumerate() {
+            if !chunk.seen_first_nl {
+                pending_line.extend_from_slice(&chunk.leading_raw);
+                continue;
+            }
+            if ci > 0 {
+                pending_line.extend_from_slice(&chunk.leading_raw);
+                apply_line(&pending_line, &mut merged, &mut records, &mut total_bases)?;
+                pending_line.clear();
+            }
+            if chunk.leading_seq.len > 0 {
+                if records.is_empty() {
+                    return Err(GeckoError::InvalidFasta {
+                        path: path.to_path_buf(),
+                        message: "sequence data encountered before first '>' header".into(),
+                    });
+                }
+                let added = chunk.leading_seq.len as u64;
+                merged.as_mut().unwrap().append_builder(&chunk.leading_seq);
+                records.last_mut().unwrap().len += added;
+                total_bases += added;
+            }
+            for (id, header, mut rec_builder) in chunk.records {
+                if let Some(m) = merged.as_mut() {
+                    m.push_sep();
+                    let start_with_sep = m.len as u64;
+                    let added = rec_builder.len as u64;
+                    m.append_builder(&rec_builder);
+                    records.push(SeqRecord {
+                        id,
+                        header,
+                        start_with_sep,
+                        start_no_sep: total_bases,
+                        len: added,
+                    });
+                    total_bases += added;
+                } else {
+                    let extra_words = est_total_words.saturating_sub(rec_builder.bits.capacity());
+                    if extra_words > 0 {
+                        rec_builder.bits.reserve(extra_words);
+                    }
+                    let added = rec_builder.len as u64;
+                    merged = Some(rec_builder);
+                    records.push(SeqRecord {
+                        id,
+                        header,
+                        start_with_sep: 0,
+                        start_no_sep: 0,
+                        len: added,
+                    });
+                    total_bases += added;
+                }
+            }
+            pending_line.extend_from_slice(&chunk.trailing_raw);
+        }
+
+        if !pending_line.is_empty() {
+            apply_line(&pending_line, &mut merged, &mut records, &mut total_bases)?;
+        }
+
+        let Some(merged) = merged else {
+            return Err(GeckoError::InvalidFasta {
+                path: path.to_path_buf(),
+                message: "no FASTA records found".into(),
+            });
+        };
+
+        Ok(Self {
+            name,
+            seq: merged.finish(),
+            records,
+            total_bases,
+        })
     }
 
     #[cfg(unix)]
@@ -1629,6 +2154,91 @@ pub fn open_maybe_gz(path: &Path) -> Result<Box<dyn Read>> {
     }
 }
 
+/// Scan a gzip file via positional `pread` to verify whether the entire file is a valid
+/// concatenated BGZF (`bgzip`) stream, returning `(block_offset, block_len)` for all non-empty
+/// blocks (at least 2 required for parallel decompression). Returns `None` for regular `.gz`.
+#[cfg(unix)]
+fn scan_bgzf_blocks(file: &File, file_len: usize) -> Option<Vec<(u64, u32)>> {
+    use std::os::unix::fs::FileExt;
+
+    if file_len < 56 {
+        return None;
+    }
+    let mut blocks: Vec<(u64, u32)> = Vec::new();
+    let mut off = 0usize;
+    let mut hdr = [0u8; 64];
+
+    while off < file_len {
+        if file_len - off < 28 {
+            return None;
+        }
+        let to_read = hdr.len().min(file_len - off);
+        if file.read_exact_at(&mut hdr[..to_read], off as u64).is_err() {
+            return None;
+        }
+        // RFC 1952 + SAMtools BGZF header check: ID1=0x1f, ID2=0x8b, CM=8, FLG.FEXTRA=0x04
+        if hdr[0] != 0x1f || hdr[1] != 0x8b || hdr[2] != 0x08 || (hdr[3] & 0x04) == 0 {
+            return None;
+        }
+        let xlen = u16::from_le_bytes([hdr[10], hdr[11]]) as usize;
+        let extra_end = 12 + xlen;
+        if extra_end > file_len - off {
+            return None;
+        }
+        // Parse extra subfields (usually xlen == 6 fits directly in `hdr[..64]`).
+        let mut extra_buf: Vec<u8>;
+        let extra = if extra_end <= to_read {
+            &hdr[12..extra_end]
+        } else {
+            extra_buf = vec![0u8; xlen];
+            if file.read_exact_at(&mut extra_buf, (off + 12) as u64).is_err() {
+                return None;
+            }
+            &extra_buf[..]
+        };
+
+        let mut bsize: Option<u16> = None;
+        let mut p = 0usize;
+        while p + 4 <= extra.len() {
+            let si1 = extra[p];
+            let si2 = extra[p + 1];
+            let slen = u16::from_le_bytes([extra[p + 2], extra[p + 3]]) as usize;
+            if p + 4 + slen > extra.len() {
+                return None;
+            }
+            if si1 == b'B' && si2 == b'C' && slen == 2 {
+                bsize = Some(u16::from_le_bytes([extra[p + 4], extra[p + 5]]));
+                break;
+            }
+            p += 4 + slen;
+        }
+        let block_len = (bsize? as usize) + 1;
+        if block_len < 28 || off + block_len > file_len {
+            return None;
+        }
+
+        // Skip empty BGZF EOF marker blocks (ISIZE == 0) while still validating stream integrity.
+        let mut isize_bytes = [0u8; 4];
+        if file
+            .read_exact_at(&mut isize_bytes, (off + block_len - 4) as u64)
+            .is_err()
+        {
+            return None;
+        }
+        let isize = u32::from_le_bytes(isize_bytes);
+        if isize > 0 {
+            blocks.push((off as u64, block_len as u32));
+        }
+        off += block_len;
+    }
+
+    if blocks.len() >= 2 {
+        Some(blocks)
+    } else {
+        None
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1977,5 +2587,123 @@ mod tests {
                 assert_eq!(rc2.bits, g.seq.bits);
             }
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn parallel_bgzf_loader_matches_serial_bit_exact() {
+        use flate2::Compression;
+        use flate2::write::DeflateEncoder;
+        use std::io::Write;
+
+        // Build a synthetic multi-FASTA exercising mid-header, mid-CRLF, mid-sequence,
+        // soft-masked lowercase, N-runs, IUPAC, empty lines, and multi-block spans.
+        let mut fasta = Vec::new();
+        fasta.extend_from_slice(b">chr1 human chromosome 1 test\r\n");
+        let bases = b"ACGTacgtNNRYacgtACGT";
+        for line_i in 0..800 {
+            for col in 0..70 {
+                fasta.push(bases[(line_i * 7 + col * 3) % bases.len()]);
+            }
+            if line_i % 5 == 0 {
+                fasta.extend_from_slice(b"\r\n");
+            } else {
+                fasta.push(b'\n');
+            }
+        }
+        fasta.extend_from_slice(b"\n>chr2 second contig with long description header\n");
+        for line_i in 0..600 {
+            for col in 0..60 {
+                fasta.push(bases[(line_i * 11 + col * 5) % bases.len()]);
+            }
+            fasta.push(b'\n');
+        }
+        // Unwrapped line without trailing newline at EOF
+        fasta.extend_from_slice(b">chr3_tail_no_nl\nACGTacgtNNNNACGT");
+
+        // Encode into valid RFC/SAMtools BGZF blocks with awkward split sizes (3000..4500 B)
+        // so block boundaries cut directly through headers, CRLFs, and sequence lines!
+        let mut bgzf = Vec::new();
+        let mut crc_table = [0u32; 256];
+        for (i, slot) in crc_table.iter_mut().enumerate() {
+            let mut c = i as u32;
+            for _ in 0..8 {
+                c = if (c & 1) != 0 {
+                    0xEDB8_8320 ^ (c >> 1)
+                } else {
+                    c >> 1
+                };
+            }
+            *slot = c;
+        }
+        let crc32 = |data: &[u8]| -> u32 {
+            let mut c = 0xFFFF_FFFFu32;
+            for &b in data {
+                c = crc_table[((c ^ b as u32) & 0xFF) as usize] ^ (c >> 8);
+            }
+            !c
+        };
+        let mut push_bgzf_block = |chunk: &[u8]| {
+            let mut enc = DeflateEncoder::new(Vec::new(), Compression::fast());
+            enc.write_all(chunk).unwrap();
+            let cdata = enc.finish().unwrap();
+            let bsize = (18 + cdata.len() + 8 - 1) as u16;
+            bgzf.extend_from_slice(&[
+                0x1f, 0x8b, 0x08, 0x04, 0, 0, 0, 0, 0, 0xff, // standard gzip + FEXTRA
+                6, 0, // XLEN = 6
+                b'B', b'C', 2, 0, // SI1='B', SI2='C', SLEN=2
+            ]);
+            bgzf.extend_from_slice(&bsize.to_le_bytes());
+            bgzf.extend_from_slice(&cdata);
+            bgzf.extend_from_slice(&crc32(chunk).to_le_bytes());
+            bgzf.extend_from_slice(&(chunk.len() as u32).to_le_bytes());
+        };
+
+        let mut off = 0usize;
+        let split_sizes = [17usize, 3001, 4093, 2503, 5119, 3331]; // 17 splits right inside >chr1 header!
+        let mut si = 0usize;
+        while off < fasta.len() {
+            let take = split_sizes[si % split_sizes.len()].min(fasta.len() - off);
+            push_bgzf_block(&fasta[off..off + take]);
+            off += take;
+            si += 1;
+        }
+        push_bgzf_block(&[]); // standard 28-byte BGZF EOF marker
+
+        let tmp = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(tmp.path(), &bgzf).unwrap();
+
+        let file = File::open(tmp.path()).unwrap();
+        let blocks = scan_bgzf_blocks(&file, bgzf.len()).expect("must recognize valid BGZF");
+        assert!(blocks.len() >= 10);
+
+        let par = Genome::from_bgzf_fasta_parallel(
+            &file,
+            &blocks,
+            bgzf.len(),
+            "bgzf_test".into(),
+            tmp.path(),
+        )
+        .unwrap();
+
+        let serial = Genome::from_fasta_reader(
+            BufReader::new(MultiGzDecoder::new(BufReader::new(
+                File::open(tmp.path()).unwrap(),
+            ))),
+            "bgzf_test".into(),
+            tmp.path(),
+        )
+        .unwrap();
+
+        assert_eq!(par.total_bases, serial.total_bases);
+        assert_eq!(par.records, serial.records);
+        assert_eq!(par.seq.len, serial.seq.len);
+        assert_eq!(par.seq.bits, serial.seq.bits);
+        assert_eq!(par.seq.n_runs, serial.seq.n_runs);
+        assert_eq!(par.seq.soft_runs, serial.seq.soft_runs);
+        assert_eq!(par.seq.sep_pos, serial.seq.sep_pos);
+        assert_eq!(par.seq.iupac, serial.seq.iupac);
+        assert_eq!(par.seq.special_runs, serial.seq.special_runs);
+        assert_eq!(par.seq.special_block_bm, serial.seq.special_block_bm);
     }
 }

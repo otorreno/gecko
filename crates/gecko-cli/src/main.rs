@@ -655,6 +655,7 @@ fn cmd_compare(args: CompareArgs) -> Result<()> {
             mismatch_penalty: args.mismatch_penalty,
             transition_penalty: args.transition_penalty.unwrap_or(args.mismatch_penalty),
             n_penalty: args.n_penalty,
+            xdrop: None,
         },
         seeding_mode: args.seeding.into(),
         two_hit_window: args.two_hit,

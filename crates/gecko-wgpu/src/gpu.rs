@@ -54,7 +54,7 @@ struct ExtendParams {
     iupac_yrc_off: u32,
     iupac_yrc_len: u32,
     is_spaced: u32,
-    _pad1: u32,
+    xdrop: i32,
     _pad2: u32,
 }
 
@@ -705,7 +705,9 @@ impl WgpuContext {
                     iupac_yrc_off,
                     iupac_yrc_len,
                     is_spaced: u32::from(is_spaced),
-                    _pad1: 0,
+                    xdrop: scoring
+                        .xdrop
+                        .map_or(-1, |x| x.clamp(0, i32::MAX as i64) as i32),
                     _pad2: 0,
                 };
                 self.queue

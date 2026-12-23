@@ -174,6 +174,13 @@ impl CompareConfig {
                 self.scoring.n_penalty
             )));
         }
+        if let Some(x) = self.scoring.xdrop
+            && x < 0
+        {
+            return Err(GeckoError::InvalidParameter(format!(
+                "xdrop must be non-negative when set, got {x}"
+            )));
+        }
         if self.max_transitions > 1 {
             return Err(GeckoError::InvalidParameter(format!(
                 "max_transitions must be 0 or 1, got {}",

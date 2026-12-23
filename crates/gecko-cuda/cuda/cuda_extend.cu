@@ -92,6 +92,15 @@ static __device__ __forceinline__ int warp_inclusive_sum(int val, int lane) {
     return val;
 }
 
+static __device__ __forceinline__ int warp_inclusive_max(int val, int lane) {
+    #pragma unroll
+    for (int off = 1; off < 32; off <<= 1) {
+        int n = __shfl_up_sync(0xFFFFFFFFU, val, off);
+        if (lane >= off && n > val) val = n;
+    }
+    return val;
+}
+
 static __device__ __forceinline__ int warp_sum(int val) {
     #pragma unroll
     for (int off = 16; off > 0; off >>= 1) {
@@ -176,6 +185,7 @@ static __device__ __forceinline__ void extend_short_impl(
     int mismatch_penalty,
     int transition_penalty,
     int n_penalty,
+    int xdrop,
     uint64_t * __restrict__ long_seeds,
     uint32_t * __restrict__ long_count,
     GpuFrag * __restrict__ out_frags,
@@ -324,7 +334,8 @@ static __device__ __forceinline__ void extend_short_impl(
                         int64_t max_drop = (int64_t)ts * (int64_t)transition_penalty
                                          + (int64_t)tv * (int64_t)mismatch_penalty;
                         if ((int64_t)fscore >= max_drop &&
-                            (int64_t)fscore <= (int64_t)fscoreMax - (int64_t)matches * (int64_t)match_score) {
+                            (int64_t)fscore <= (int64_t)fscoreMax - (int64_t)matches * (int64_t)match_score &&
+                            (xdrop < 0 || ((int64_t)fscoreMax - (int64_t)fscore) <= (int64_t)xdrop - max_drop)) {
                             fscore += matches * match_score - (int)max_drop;
                             nIdent += matches;
                             continue;
@@ -332,8 +343,10 @@ static __device__ __forceinline__ void extend_short_impl(
                     } else {
                         int mm = __popcll((diff | (diff >> 1)) & 0x5555555555555555ULL);
                         int matches = 32 - mm;
-                        if ((int64_t)fscore >= (int64_t)mm * (int64_t)mismatch_penalty &&
-                            (int64_t)fscore <= (int64_t)fscoreMax - (int64_t)matches * (int64_t)match_score) {
+                        int64_t max_drop = (int64_t)mm * (int64_t)mismatch_penalty;
+                        if ((int64_t)fscore >= max_drop &&
+                            (int64_t)fscore <= (int64_t)fscoreMax - (int64_t)matches * (int64_t)match_score &&
+                            (xdrop < 0 || ((int64_t)fscoreMax - (int64_t)fscore) <= (int64_t)xdrop - max_drop)) {
                             fscore += matches * match_score - mm * mismatch_penalty;
                             nIdent += matches;
                             continue;
@@ -358,7 +371,7 @@ static __device__ __forceinline__ void extend_short_impl(
                         } else {
                             fscore -= mismatch_penalty;
                         }
-                        if (fscore < 0) {
+                        if (fscore < 0 || (xdrop >= 0 && ((int64_t)fscoreMax - (int64_t)fscore) > (int64_t)xdrop)) {
                             fwd_terminated = true;
                             break;
                         }
@@ -409,7 +422,7 @@ static __device__ __forceinline__ void extend_short_impl(
                                 }
                             }
                         }
-                        if (fscore < 0) {
+                        if (fscore < 0 || (xdrop >= 0 && ((int64_t)fscoreMax - (int64_t)fscore) > (int64_t)xdrop)) {
                             fwd_terminated = true;
                             break;
                         }
@@ -467,7 +480,8 @@ static __device__ __forceinline__ void extend_short_impl(
                             int64_t max_drop = (int64_t)ts * (int64_t)transition_penalty
                                              + (int64_t)tv * (int64_t)mismatch_penalty;
                             if ((int64_t)fscore >= max_drop &&
-                                (int64_t)fscore <= (int64_t)fscoreMax - (int64_t)matches * (int64_t)match_score) {
+                                (int64_t)fscore <= (int64_t)fscoreMax - (int64_t)matches * (int64_t)match_score &&
+                                (xdrop < 0 || ((int64_t)fscoreMax - (int64_t)fscore) <= (int64_t)xdrop - max_drop)) {
                                 fscore += matches * match_score - (int)max_drop;
                                 nIdent += matches;
                                 continue;
@@ -487,7 +501,7 @@ static __device__ __forceinline__ void extend_short_impl(
                                 } else {
                                     fscore -= (d == 2U) ? transition_penalty : mismatch_penalty;
                                 }
-                                if (fscore < 0) {
+                                if (fscore < 0 || (xdrop >= 0 && ((int64_t)fscoreMax - (int64_t)fscore) > (int64_t)xdrop)) {
                                     bwd_terminated = true;
                                     break;
                                 }
@@ -497,9 +511,11 @@ static __device__ __forceinline__ void extend_short_impl(
                             uint64_t mm_raw = (diff_raw | (diff_raw >> 1)) & 0x5555555555555555ULL;
                             int mm = __popcll(mm_raw);
                             int matches = 32 - mm;
+                            int64_t max_drop = (int64_t)mm * (int64_t)mismatch_penalty;
                             /* Order-independent Fast-path 2 popcnt decay (zero reversals!) */
-                            if ((int64_t)fscore >= (int64_t)mm * (int64_t)mismatch_penalty &&
-                                (int64_t)fscore <= (int64_t)fscoreMax - (int64_t)matches * (int64_t)match_score) {
+                            if ((int64_t)fscore >= max_drop &&
+                                (int64_t)fscore <= (int64_t)fscoreMax - (int64_t)matches * (int64_t)match_score &&
+                                (xdrop < 0 || ((int64_t)fscoreMax - (int64_t)fscore) <= (int64_t)xdrop - max_drop)) {
                                 fscore += matches * match_score - mm * mismatch_penalty;
                                 nIdent += matches;
                                 continue;
@@ -518,7 +534,7 @@ static __device__ __forceinline__ void extend_short_impl(
                                 } else {
                                     fscore -= mismatch_penalty;
                                 }
-                                if (fscore < 0) {
+                                if (fscore < 0 || (xdrop >= 0 && ((int64_t)fscoreMax - (int64_t)fscore) > (int64_t)xdrop)) {
                                     bwd_terminated = true;
                                     break;
                                 }
@@ -575,7 +591,7 @@ static __device__ __forceinline__ void extend_short_impl(
                                     }
                                 }
                             }
-                            if (fscore < 0) {
+                            if (fscore < 0 || (xdrop >= 0 && ((int64_t)fscoreMax - (int64_t)fscore) > (int64_t)xdrop)) {
                                 bwd_terminated = true;
                                 break;
                             }
@@ -633,7 +649,7 @@ static __device__ __forceinline__ void extend_short_impl(
                                 }
                             }
                         }
-                        if (fscore < 0) {
+                        if (fscore < 0 || (xdrop >= 0 && ((int64_t)fscoreMax - (int64_t)fscore) > (int64_t)xdrop)) {
                             bwd_terminated = true;
                             break;
                         }
@@ -857,6 +873,7 @@ static __device__ __forceinline__ void extend_long_warp_impl(
     int mismatch_penalty,
     int transition_penalty,
     int n_penalty,
+    int xdrop,
     GpuFrag * __restrict__ out_frags,
     uint32_t * __restrict__ frag_count,
     uint32_t max_frags
@@ -984,7 +1001,8 @@ static __device__ __forceinline__ void extend_long_warp_impl(
                             ? ((transition_penalty > mismatch_penalty) ? transition_penalty : mismatch_penalty)
                             : mismatch_penalty;
                         if ((int64_t)fscore >= 1024LL * (int64_t)max_pen &&
-                            (int64_t)fscore <= (int64_t)fscoreMax - 1024LL * (int64_t)match_score) {
+                            (int64_t)fscore <= (int64_t)fscoreMax - 1024LL * (int64_t)match_score &&
+                            (xdrop < 0 || ((int64_t)fscoreMax - (int64_t)fscore) <= (int64_t)xdrop - 1024LL * (int64_t)max_pen)) {
                             if constexpr (HAS_TS_PEN) {
                                 int l_ts = __popcll(((d64 >> 1) & ~d64) & 0x5555555555555555ULL);
                                 int l_tv = __popcll(d64 & 0x5555555555555555ULL);
@@ -1006,58 +1024,66 @@ static __device__ __forceinline__ void extend_long_warp_impl(
                             continue;
                         }
 
-                        /* W4-F8: True 1,024-bp parallel warp stepping (32 lanes x 32 bp in parallel) */
-                        int chunk_sum, chunk_matches, local_min_pref, local_max_pref;
-                        uint32_t local_max_packed;
-                        gecko_score_32bp_clean_chunk</*FORWARD=*/true, HAS_TS_PEN>(
-                            d64, match_score, mismatch_penalty, transition_penalty,
-                            chunk_sum, chunk_matches, local_min_pref, local_max_pref, local_max_packed);
+                        if (xdrop < 0) {
+                            /* W4-F8: True 1,024-bp parallel warp stepping (32 lanes x 32 bp in parallel) */
+                            int chunk_sum, chunk_matches, local_min_pref, local_max_pref;
+                            uint32_t local_max_packed;
+                            gecko_score_32bp_clean_chunk</*FORWARD=*/true, HAS_TS_PEN>(
+                                d64, match_score, mismatch_penalty, transition_penalty,
+                                chunk_sum, chunk_matches, local_min_pref, local_max_pref, local_max_packed);
 
-                        int incl_sum     = warp_inclusive_sum(chunk_sum, lane);
-                        int incl_matches = warp_inclusive_sum(chunk_matches, lane);
-                        int enter_score   = fscore + (incl_sum - chunk_sum);
-                        int enter_matches = nIdent + (incl_matches - chunk_matches);
+                            int incl_sum     = warp_inclusive_sum(chunk_sum, lane);
+                            int incl_matches = warp_inclusive_sum(chunk_matches, lane);
+                            int enter_score   = fscore + (incl_sum - chunk_sum);
+                            int enter_matches = nIdent + (incl_matches - chunk_matches);
 
-                        uint32_t neg_mask = __ballot_sync(0xFFFFFFFFU, enter_score + local_min_pref < 0);
-                        int active_lanes = neg_mask ? (__ffs(neg_mask) - 1) : 32;
+                            uint32_t neg_mask = __ballot_sync(0xFFFFFFFFU, enter_score + local_min_pref < 0);
+                            int active_lanes = neg_mask ? (__ffs(neg_mask) - 1) : 32;
 
-                        if (active_lanes > 0) {
-                            int cand_score = (lane < active_lanes) ? (enter_score + local_max_pref) : INT_MIN;
-                            int blk_max = warp_max(cand_score);
-                            if (blk_max > fscoreMax) {
-                                uint32_t max_mask = __ballot_sync(
-                                    0xFFFFFFFFU, (lane < active_lanes) && (cand_score == blk_max));
-                                int best_lane = __ffs(max_mask) - 1;
-                                uint32_t pk = __shfl_sync(0xFFFFFFFFU, local_max_packed, best_lane);
-                                int best_s   = (int)(pk & 31U);
-                                int best_m   = (int)(pk >> 5);
-                                int best_ent = __shfl_sync(0xFFFFFFFFU, enter_matches, best_lane);
-                                fscoreMax = blk_max;
-                                xfilmax = xfil + off + (SPosT)((best_lane << 5) + best_s);
-                                maxIdent = best_ent + best_m;
+                            if (active_lanes > 0) {
+                                int cand_score = (lane < active_lanes) ? (enter_score + local_max_pref) : INT_MIN;
+                                int blk_max = warp_max(cand_score);
+                                if (blk_max > fscoreMax) {
+                                    uint32_t max_mask = __ballot_sync(
+                                        0xFFFFFFFFU, (lane < active_lanes) && (cand_score == blk_max));
+                                    int best_lane = __ffs(max_mask) - 1;
+                                    uint32_t pk = __shfl_sync(0xFFFFFFFFU, local_max_packed, best_lane);
+                                    int best_s   = (int)(pk & 31U);
+                                    int best_m   = (int)(pk >> 5);
+                                    int best_ent = __shfl_sync(0xFFFFFFFFU, enter_matches, best_lane);
+                                    fscoreMax = blk_max;
+                                    xfilmax = xfil + off + (SPosT)((best_lane << 5) + best_s);
+                                    maxIdent = best_ent + best_m;
+                                }
                             }
-                        }
 
-                        if (neg_mask == 0U) {
-                            fscore += __shfl_sync(0xFFFFFFFFU, incl_sum, 31);
-                            nIdent += __shfl_sync(0xFFFFFFFFU, incl_matches, 31);
-                            off += (SPosT)1024;
-                            continue;
-                        }
+                            if (neg_mask == 0U) {
+                                fscore += __shfl_sync(0xFFFFFFFFU, incl_sum, 31);
+                                nIdent += __shfl_sync(0xFFFFFFFFU, incl_matches, 31);
+                                off += (SPosT)1024;
+                                continue;
+                            }
 
-                        /* Termination inside active_lanes (= neg_lane): runs AT MOST ONCE per forward pass */
-                        fscore = __shfl_sync(0xFFFFFFFFU, enter_score, active_lanes);
-                        nIdent = __shfl_sync(0xFFFFFFFFU, enter_matches, active_lanes);
-                        off += (SPosT)(active_lanes << 5);
-                        if (lane == 0) {
-                            wx = load_32_2bit(sx_bits, (PosT)(xfil + off));
-                            wy = load_32_2bit(dy_bits, (PosT)(ycol + off));
+                            /* Termination inside active_lanes (= neg_lane): runs AT MOST ONCE per forward pass */
+                            fscore = __shfl_sync(0xFFFFFFFFU, enter_score, active_lanes);
+                            nIdent = __shfl_sync(0xFFFFFFFFU, enter_matches, active_lanes);
+                            off += (SPosT)(active_lanes << 5);
+                            if (lane == 0) {
+                                wx = load_32_2bit(sx_bits, (PosT)(xfil + off));
+                                wy = load_32_2bit(dy_bits, (PosT)(ycol + off));
+                            }
+                            wx = __shfl_sync(0xFFFFFFFFU, wx, 0);
+                            wy = __shfl_sync(0xFFFFFFFFU, wy, 0);
+                            spx = 0U;
+                            spy = 0U;
+                            rem_chunk = rem_fwd - off;
+                        } else {
+                            /* X-drop exact mode: fall through to 32-lane warp prefix-max step (0 extra loads) */
+                            wx  = __shfl_sync(0xFFFFFFFFU, l_wx, 0);
+                            wy  = __shfl_sync(0xFFFFFFFFU, l_wy, 0);
+                            spx = 0U;
+                            spy = 0U;
                         }
-                        wx = __shfl_sync(0xFFFFFFFFU, wx, 0);
-                        wy = __shfl_sync(0xFFFFFFFFU, wy, 0);
-                        spx = 0U;
-                        spy = 0U;
-                        rem_chunk = rem_fwd - off;
                     } else {
                         /* Rare special base(s) in 1,024-bp window: broadcast lane 0 to 32-lane exact step */
                         wx  = __shfl_sync(0xFFFFFFFFU, l_wx,  0);
@@ -1118,8 +1144,12 @@ static __device__ __forceinline__ void extend_long_warp_impl(
                 int psum = warp_inclusive_sum(delta, lane);
                 int pmatch = warp_inclusive_sum(is_match, lane);
                 int score_here = fscore + psum;
+                int pmax = warp_inclusive_max(score_here, lane);
+                int running_max = (pmax > fscoreMax) ? pmax : fscoreMax;
+                bool died_here = (lane < sep_lane) && (score_here < 0 ||
+                    (xdrop >= 0 && ((int64_t)running_max - (int64_t)score_here) > (int64_t)xdrop));
 
-                uint32_t neg_mask = __ballot_sync(0xFFFFFFFFU, (lane < sep_lane) && (score_here < 0));
+                uint32_t neg_mask = __ballot_sync(0xFFFFFFFFU, died_here);
                 int neg_lane = neg_mask ? (__ffs(neg_mask) - 1) : 32;
                 int active_end = (sep_lane <= neg_lane) ? sep_lane : (neg_lane + 1);
 
@@ -1198,7 +1228,8 @@ static __device__ __forceinline__ void extend_long_warp_impl(
                                 ? ((transition_penalty > mismatch_penalty) ? transition_penalty : mismatch_penalty)
                                 : mismatch_penalty;
                             if ((int64_t)fscore >= 1024LL * (int64_t)max_pen &&
-                                (int64_t)fscore <= (int64_t)fscoreMax - 1024LL * (int64_t)match_score) {
+                                (int64_t)fscore <= (int64_t)fscoreMax - 1024LL * (int64_t)match_score &&
+                                (xdrop < 0 || ((int64_t)fscoreMax - (int64_t)fscore) <= (int64_t)xdrop - 1024LL * (int64_t)max_pen)) {
                                 if constexpr (HAS_TS_PEN) {
                                     int l_ts = __popcll(((d64 >> 1) & ~d64) & 0x5555555555555555ULL);
                                     int l_tv = __popcll(d64 & 0x5555555555555555ULL);
@@ -1220,60 +1251,68 @@ static __device__ __forceinline__ void extend_long_warp_impl(
                                 continue;
                             }
 
-                            /* W4-F8: True 1,024-bp parallel backward warp stepping (MSB-first, zero reversal!) */
-                            int chunk_sum, chunk_matches, local_min_pref, local_max_pref;
-                            uint32_t local_max_packed;
-                            gecko_score_32bp_clean_chunk</*FORWARD=*/false, HAS_TS_PEN>(
-                                d64, match_score, mismatch_penalty, transition_penalty,
-                                chunk_sum, chunk_matches, local_min_pref, local_max_pref, local_max_packed);
+                            if (xdrop < 0) {
+                                /* W4-F8: True 1,024-bp parallel backward warp stepping (MSB-first, zero reversal!) */
+                                int chunk_sum, chunk_matches, local_min_pref, local_max_pref;
+                                uint32_t local_max_packed;
+                                gecko_score_32bp_clean_chunk</*FORWARD=*/false, HAS_TS_PEN>(
+                                    d64, match_score, mismatch_penalty, transition_penalty,
+                                    chunk_sum, chunk_matches, local_min_pref, local_max_pref, local_max_packed);
 
-                            int incl_sum     = warp_inclusive_sum(chunk_sum, lane);
-                            int incl_matches = warp_inclusive_sum(chunk_matches, lane);
-                            int enter_score   = fscore + (incl_sum - chunk_sum);
-                            int enter_matches = nIdent + (incl_matches - chunk_matches);
+                                int incl_sum     = warp_inclusive_sum(chunk_sum, lane);
+                                int incl_matches = warp_inclusive_sum(chunk_matches, lane);
+                                int enter_score   = fscore + (incl_sum - chunk_sum);
+                                int enter_matches = nIdent + (incl_matches - chunk_matches);
 
-                            uint32_t neg_mask = __ballot_sync(0xFFFFFFFFU, enter_score + local_min_pref < 0);
-                            int active_lanes = neg_mask ? (__ffs(neg_mask) - 1) : 32;
+                                uint32_t neg_mask = __ballot_sync(0xFFFFFFFFU, enter_score + local_min_pref < 0);
+                                int active_lanes = neg_mask ? (__ffs(neg_mask) - 1) : 32;
 
-                            if (active_lanes > 0) {
-                                int cand_score = (lane < active_lanes) ? (enter_score + local_max_pref) : INT_MIN;
-                                int blk_max = warp_max(cand_score);
-                                if (blk_max > fscoreMax) {
-                                    uint32_t max_mask = __ballot_sync(
-                                        0xFFFFFFFFU, (lane < active_lanes) && (cand_score == blk_max));
-                                    int best_lane = __ffs(max_mask) - 1;
-                                    uint32_t pk = __shfl_sync(0xFFFFFFFFU, local_max_packed, best_lane);
-                                    int best_s   = (int)(pk & 31U);
-                                    int best_m   = (int)(pk >> 5);
-                                    int best_ent = __shfl_sync(0xFFFFFFFFU, enter_matches, best_lane);
-                                    fscoreMax = blk_max;
-                                    xfilmax2 = xfil2 - off - (SPosT)((best_lane << 5) + best_s);
-                                    maxIdent = best_ent + best_m;
+                                if (active_lanes > 0) {
+                                    int cand_score = (lane < active_lanes) ? (enter_score + local_max_pref) : INT_MIN;
+                                    int blk_max = warp_max(cand_score);
+                                    if (blk_max > fscoreMax) {
+                                        uint32_t max_mask = __ballot_sync(
+                                            0xFFFFFFFFU, (lane < active_lanes) && (cand_score == blk_max));
+                                        int best_lane = __ffs(max_mask) - 1;
+                                        uint32_t pk = __shfl_sync(0xFFFFFFFFU, local_max_packed, best_lane);
+                                        int best_s   = (int)(pk & 31U);
+                                        int best_m   = (int)(pk >> 5);
+                                        int best_ent = __shfl_sync(0xFFFFFFFFU, enter_matches, best_lane);
+                                        fscoreMax = blk_max;
+                                        xfilmax2 = xfil2 - off - (SPosT)((best_lane << 5) + best_s);
+                                        maxIdent = best_ent + best_m;
+                                    }
                                 }
-                            }
 
-                            if (neg_mask == 0U) {
-                                fscore += __shfl_sync(0xFFFFFFFFU, incl_sum, 31);
-                                nIdent += __shfl_sync(0xFFFFFFFFU, incl_matches, 31);
-                                off += (SPosT)1024;
-                                continue;
-                            }
+                                if (neg_mask == 0U) {
+                                    fscore += __shfl_sync(0xFFFFFFFFU, incl_sum, 31);
+                                    nIdent += __shfl_sync(0xFFFFFFFFU, incl_matches, 31);
+                                    off += (SPosT)1024;
+                                    continue;
+                                }
 
-                            /* Termination inside active_lanes (= neg_lane): runs AT MOST ONCE per backward pass */
-                            fscore = __shfl_sync(0xFFFFFFFFU, enter_score, active_lanes);
-                            nIdent = __shfl_sync(0xFFFFFFFFU, enter_matches, active_lanes);
-                            off += (SPosT)(active_lanes << 5);
-                            if (lane == 0) {
-                                PosT bx0 = (PosT)(xfil2 - off - (SPosT)31);
-                                PosT by0 = (PosT)(ycol2 - off - (SPosT)31);
-                                wx = load_32_2bit(sx_bits, bx0);
-                                wy = load_32_2bit(dy_bits, by0);
+                                /* Termination inside active_lanes (= neg_lane): runs AT MOST ONCE per backward pass */
+                                fscore = __shfl_sync(0xFFFFFFFFU, enter_score, active_lanes);
+                                nIdent = __shfl_sync(0xFFFFFFFFU, enter_matches, active_lanes);
+                                off += (SPosT)(active_lanes << 5);
+                                if (lane == 0) {
+                                    PosT bx0 = (PosT)(xfil2 - off - (SPosT)31);
+                                    PosT by0 = (PosT)(ycol2 - off - (SPosT)31);
+                                    wx = load_32_2bit(sx_bits, bx0);
+                                    wy = load_32_2bit(dy_bits, by0);
+                                }
+                                wx = __shfl_sync(0xFFFFFFFFU, wx, 0);
+                                wy = __shfl_sync(0xFFFFFFFFU, wy, 0);
+                                spx = 0U;
+                                spy = 0U;
+                                rem_chunk = rem_bwd - off;
+                            } else {
+                                /* X-drop exact mode: fall through to 32-lane warp prefix-max step (0 extra loads) */
+                                wx  = __shfl_sync(0xFFFFFFFFU, l_wx, 0);
+                                wy  = __shfl_sync(0xFFFFFFFFU, l_wy, 0);
+                                spx = 0U;
+                                spy = 0U;
                             }
-                            wx = __shfl_sync(0xFFFFFFFFU, wx, 0);
-                            wy = __shfl_sync(0xFFFFFFFFU, wy, 0);
-                            spx = 0U;
-                            spy = 0U;
-                            rem_chunk = rem_bwd - off;
                         } else {
                             /* Rare special base(s) in 1,024-bp window: broadcast lane 0 to 32-lane exact step */
                             wx  = __shfl_sync(0xFFFFFFFFU, l_wx,  0);
@@ -1366,8 +1405,12 @@ static __device__ __forceinline__ void extend_long_warp_impl(
                 int psum = warp_inclusive_sum(delta, lane);
                 int pmatch = warp_inclusive_sum(is_match, lane);
                 int score_here = fscore + psum;
+                int pmax = warp_inclusive_max(score_here, lane);
+                int running_max = (pmax > fscoreMax) ? pmax : fscoreMax;
+                bool died_here = (lane < sep_lane) && (score_here < 0 ||
+                    (xdrop >= 0 && ((int64_t)running_max - (int64_t)score_here) > (int64_t)xdrop));
 
-                uint32_t neg_mask = __ballot_sync(0xFFFFFFFFU, (lane < sep_lane) && (score_here < 0));
+                uint32_t neg_mask = __ballot_sync(0xFFFFFFFFU, died_here);
                 int neg_lane = neg_mask ? (__ffs(neg_mask) - 1) : 32;
                 int active_end = (sep_lane <= neg_lane) ? sep_lane : (neg_lane + 1);
 
@@ -1421,7 +1464,7 @@ static __device__ __forceinline__ void extend_long_warp_impl(
                 } else if (new_cov == covered_x && new_min < covered_min_x) {
                     covered_min_x = new_min;
                 }
-            } else if (!accepted_i && seed_cov_state == 2U && (!is_spaced || spaced_prefix_nonneg) &&
+            } else if (!accepted_i && xdrop < 0 && seed_cov_state == 2U && (!is_spaced || spaced_prefix_nonneg) &&
                        fwd_fscoreMax > 0 && (m + 1U < seg_len)) {
                 SPosT max_sp = is_spaced ? (xfilmax - (SPosT)(wl - 1)) : xfilmax;
                 SPosT next_x = (SPosT)(PosT)(key_layout.min_x + (hits[seg_start + m + 1U] & (uint64_t)key_layout.x_mask));
@@ -1459,13 +1502,13 @@ static __global__ __launch_bounds__(256, 4) void extend_short_kernel(
     const uint64_t * __restrict__ hits, uint32_t n_hits, HitKeyLayout key_layout,
     GpuSeqView seqX, GpuSeqView seqY, GpuSeqView seqY_rc,
     int wl, uint32_t seed_flags, uint32_t min_len, float sim_th,
-    int match_score, int mismatch_penalty, int n_penalty,
+    int match_score, int mismatch_penalty, int n_penalty, int xdrop,
     uint64_t * __restrict__ long_seeds, uint32_t * __restrict__ long_count,
     GpuFrag * __restrict__ out_frags, uint32_t * __restrict__ frag_count, uint32_t max_frags
 ) {
     extend_short_impl<uint32_t, int32_t, false>(
         hits, n_hits, key_layout, seqX, seqY, seqY_rc,
-        wl, seed_flags, min_len, sim_th, match_score, mismatch_penalty, mismatch_penalty, n_penalty,
+        wl, seed_flags, min_len, sim_th, match_score, mismatch_penalty, mismatch_penalty, n_penalty, xdrop,
         long_seeds, long_count, out_frags, frag_count, max_frags);
 }
 
@@ -1473,13 +1516,13 @@ static __global__ __launch_bounds__(256, 4) void extend_short_kernel_ts(
     const uint64_t * __restrict__ hits, uint32_t n_hits, HitKeyLayout key_layout,
     GpuSeqView seqX, GpuSeqView seqY, GpuSeqView seqY_rc,
     int wl, uint32_t seed_flags, uint32_t min_len, float sim_th,
-    int match_score, int mismatch_penalty, int transition_penalty, int n_penalty,
+    int match_score, int mismatch_penalty, int transition_penalty, int n_penalty, int xdrop,
     uint64_t * __restrict__ long_seeds, uint32_t * __restrict__ long_count,
     GpuFrag * __restrict__ out_frags, uint32_t * __restrict__ frag_count, uint32_t max_frags
 ) {
     extend_short_impl<uint32_t, int32_t, true>(
         hits, n_hits, key_layout, seqX, seqY, seqY_rc,
-        wl, seed_flags, min_len, sim_th, match_score, mismatch_penalty, transition_penalty, n_penalty,
+        wl, seed_flags, min_len, sim_th, match_score, mismatch_penalty, transition_penalty, n_penalty, xdrop,
         long_seeds, long_count, out_frags, frag_count, max_frags);
 }
 
@@ -1487,12 +1530,12 @@ static __global__ __launch_bounds__(256, 4) void extend_long_warp_kernel(
     const uint64_t * __restrict__ hits, const uint64_t * __restrict__ long_segs, uint32_t n_long,
     HitKeyLayout key_layout, GpuSeqView seqX, GpuSeqView seqY, GpuSeqView seqY_rc,
     int wl, uint32_t seed_flags, uint32_t min_len, float sim_th,
-    int match_score, int mismatch_penalty, int n_penalty,
+    int match_score, int mismatch_penalty, int n_penalty, int xdrop,
     GpuFrag * __restrict__ out_frags, uint32_t * __restrict__ frag_count, uint32_t max_frags
 ) {
     extend_long_warp_impl<uint32_t, int32_t, false>(
         hits, long_segs, n_long, key_layout, seqX, seqY, seqY_rc,
-        wl, seed_flags, min_len, sim_th, match_score, mismatch_penalty, mismatch_penalty, n_penalty,
+        wl, seed_flags, min_len, sim_th, match_score, mismatch_penalty, mismatch_penalty, n_penalty, xdrop,
         out_frags, frag_count, max_frags);
 }
 
@@ -1500,12 +1543,12 @@ static __global__ __launch_bounds__(256, 4) void extend_long_warp_kernel_ts(
     const uint64_t * __restrict__ hits, const uint64_t * __restrict__ long_segs, uint32_t n_long,
     HitKeyLayout key_layout, GpuSeqView seqX, GpuSeqView seqY, GpuSeqView seqY_rc,
     int wl, uint32_t seed_flags, uint32_t min_len, float sim_th,
-    int match_score, int mismatch_penalty, int transition_penalty, int n_penalty,
+    int match_score, int mismatch_penalty, int transition_penalty, int n_penalty, int xdrop,
     GpuFrag * __restrict__ out_frags, uint32_t * __restrict__ frag_count, uint32_t max_frags
 ) {
     extend_long_warp_impl<uint32_t, int32_t, true>(
         hits, long_segs, n_long, key_layout, seqX, seqY, seqY_rc,
-        wl, seed_flags, min_len, sim_th, match_score, mismatch_penalty, transition_penalty, n_penalty,
+        wl, seed_flags, min_len, sim_th, match_score, mismatch_penalty, transition_penalty, n_penalty, xdrop,
         out_frags, frag_count, max_frags);
 }
 
@@ -1514,13 +1557,13 @@ static __global__ __launch_bounds__(256, 2) void extend_short_kernel_u64(
     const uint64_t * __restrict__ hits, uint32_t n_hits, HitKeyLayout key_layout,
     GpuSeqView seqX, GpuSeqView seqY, GpuSeqView seqY_rc,
     int wl, uint32_t seed_flags, uint32_t min_len, float sim_th,
-    int match_score, int mismatch_penalty, int n_penalty,
+    int match_score, int mismatch_penalty, int n_penalty, int xdrop,
     uint64_t * __restrict__ long_seeds, uint32_t * __restrict__ long_count,
     GpuFrag * __restrict__ out_frags, uint32_t * __restrict__ frag_count, uint32_t max_frags
 ) {
     extend_short_impl<uint64_t, int64_t, false>(
         hits, n_hits, key_layout, seqX, seqY, seqY_rc,
-        wl, seed_flags, min_len, sim_th, match_score, mismatch_penalty, mismatch_penalty, n_penalty,
+        wl, seed_flags, min_len, sim_th, match_score, mismatch_penalty, mismatch_penalty, n_penalty, xdrop,
         long_seeds, long_count, out_frags, frag_count, max_frags);
 }
 
@@ -1528,13 +1571,13 @@ static __global__ __launch_bounds__(256, 2) void extend_short_kernel_u64_ts(
     const uint64_t * __restrict__ hits, uint32_t n_hits, HitKeyLayout key_layout,
     GpuSeqView seqX, GpuSeqView seqY, GpuSeqView seqY_rc,
     int wl, uint32_t seed_flags, uint32_t min_len, float sim_th,
-    int match_score, int mismatch_penalty, int transition_penalty, int n_penalty,
+    int match_score, int mismatch_penalty, int transition_penalty, int n_penalty, int xdrop,
     uint64_t * __restrict__ long_seeds, uint32_t * __restrict__ long_count,
     GpuFrag * __restrict__ out_frags, uint32_t * __restrict__ frag_count, uint32_t max_frags
 ) {
     extend_short_impl<uint64_t, int64_t, true>(
         hits, n_hits, key_layout, seqX, seqY, seqY_rc,
-        wl, seed_flags, min_len, sim_th, match_score, mismatch_penalty, transition_penalty, n_penalty,
+        wl, seed_flags, min_len, sim_th, match_score, mismatch_penalty, transition_penalty, n_penalty, xdrop,
         long_seeds, long_count, out_frags, frag_count, max_frags);
 }
 
@@ -1542,12 +1585,12 @@ static __global__ __launch_bounds__(256, 3) void extend_long_warp_kernel_u64(
     const uint64_t * __restrict__ hits, const uint64_t * __restrict__ long_segs, uint32_t n_long,
     HitKeyLayout key_layout, GpuSeqView seqX, GpuSeqView seqY, GpuSeqView seqY_rc,
     int wl, uint32_t seed_flags, uint32_t min_len, float sim_th,
-    int match_score, int mismatch_penalty, int n_penalty,
+    int match_score, int mismatch_penalty, int n_penalty, int xdrop,
     GpuFrag * __restrict__ out_frags, uint32_t * __restrict__ frag_count, uint32_t max_frags
 ) {
     extend_long_warp_impl<uint64_t, int64_t, false>(
         hits, long_segs, n_long, key_layout, seqX, seqY, seqY_rc,
-        wl, seed_flags, min_len, sim_th, match_score, mismatch_penalty, mismatch_penalty, n_penalty,
+        wl, seed_flags, min_len, sim_th, match_score, mismatch_penalty, mismatch_penalty, n_penalty, xdrop,
         out_frags, frag_count, max_frags);
 }
 
@@ -1555,12 +1598,12 @@ static __global__ __launch_bounds__(256, 3) void extend_long_warp_kernel_u64_ts(
     const uint64_t * __restrict__ hits, const uint64_t * __restrict__ long_segs, uint32_t n_long,
     HitKeyLayout key_layout, GpuSeqView seqX, GpuSeqView seqY, GpuSeqView seqY_rc,
     int wl, uint32_t seed_flags, uint32_t min_len, float sim_th,
-    int match_score, int mismatch_penalty, int transition_penalty, int n_penalty,
+    int match_score, int mismatch_penalty, int transition_penalty, int n_penalty, int xdrop,
     GpuFrag * __restrict__ out_frags, uint32_t * __restrict__ frag_count, uint32_t max_frags
 ) {
     extend_long_warp_impl<uint64_t, int64_t, true>(
         hits, long_segs, n_long, key_layout, seqX, seqY, seqY_rc,
-        wl, seed_flags, min_len, sim_th, match_score, mismatch_penalty, transition_penalty, n_penalty,
+        wl, seed_flags, min_len, sim_th, match_score, mismatch_penalty, transition_penalty, n_penalty, xdrop,
         out_frags, frag_count, max_frags);
 }
 
@@ -1579,6 +1622,7 @@ uint32_t gpu_extend_tile_two_tier(
     int mismatch_penalty,
     int transition_penalty,
     int n_penalty,
+    int xdrop,
     uint64_t *d_long_seeds,
     uint32_t *d_long_count,
     uint32_t hits_cap,
@@ -1606,24 +1650,24 @@ uint32_t gpu_extend_tile_two_tier(
             if (!has_ts) {
                 extend_short_kernel<<<grid, 256, 0, stream>>>(
                     d_filtered_hits, n_hits, key_layout, seqX, seqY, seqY_rc,
-                    wl, seed_flags, min_len, sim_th, match_score, mismatch_penalty, n_penalty,
+                    wl, seed_flags, min_len, sim_th, match_score, mismatch_penalty, n_penalty, xdrop,
                     d_long_seeds, d_long_count, d_out_frags, d_frag_count, max_frags);
             } else {
                 extend_short_kernel_ts<<<grid, 256, 0, stream>>>(
                     d_filtered_hits, n_hits, key_layout, seqX, seqY, seqY_rc,
-                    wl, seed_flags, min_len, sim_th, match_score, mismatch_penalty, transition_penalty, n_penalty,
+                    wl, seed_flags, min_len, sim_th, match_score, mismatch_penalty, transition_penalty, n_penalty, xdrop,
                     d_long_seeds, d_long_count, d_out_frags, d_frag_count, max_frags);
             }
         } else {
             if (!has_ts) {
                 extend_short_kernel_u64<<<grid, 256, 0, stream>>>(
                     d_filtered_hits, n_hits, key_layout, seqX, seqY, seqY_rc,
-                    wl, seed_flags, min_len, sim_th, match_score, mismatch_penalty, n_penalty,
+                    wl, seed_flags, min_len, sim_th, match_score, mismatch_penalty, n_penalty, xdrop,
                     d_long_seeds, d_long_count, d_out_frags, d_frag_count, max_frags);
             } else {
                 extend_short_kernel_u64_ts<<<grid, 256, 0, stream>>>(
                     d_filtered_hits, n_hits, key_layout, seqX, seqY, seqY_rc,
-                    wl, seed_flags, min_len, sim_th, match_score, mismatch_penalty, transition_penalty, n_penalty,
+                    wl, seed_flags, min_len, sim_th, match_score, mismatch_penalty, transition_penalty, n_penalty, xdrop,
                     d_long_seeds, d_long_count, d_out_frags, d_frag_count, max_frags);
             }
         }
@@ -1665,24 +1709,24 @@ uint32_t gpu_extend_tile_two_tier(
             if (!has_ts) {
                 extend_long_warp_kernel<<<grid, warps_per_block * 32U, 0, stream>>>(
                     d_filtered_hits, active_long_segs, active_nlong, key_layout, seqX, seqY, seqY_rc,
-                    wl, seed_flags, min_len, sim_th, match_score, mismatch_penalty, n_penalty,
+                    wl, seed_flags, min_len, sim_th, match_score, mismatch_penalty, n_penalty, xdrop,
                     d_out_frags, d_frag_count, max_frags);
             } else {
                 extend_long_warp_kernel_ts<<<grid, warps_per_block * 32U, 0, stream>>>(
                     d_filtered_hits, active_long_segs, active_nlong, key_layout, seqX, seqY, seqY_rc,
-                    wl, seed_flags, min_len, sim_th, match_score, mismatch_penalty, transition_penalty, n_penalty,
+                    wl, seed_flags, min_len, sim_th, match_score, mismatch_penalty, transition_penalty, n_penalty, xdrop,
                     d_out_frags, d_frag_count, max_frags);
             }
         } else {
             if (!has_ts) {
                 extend_long_warp_kernel_u64<<<grid, warps_per_block * 32U, 0, stream>>>(
                     d_filtered_hits, active_long_segs, active_nlong, key_layout, seqX, seqY, seqY_rc,
-                    wl, seed_flags, min_len, sim_th, match_score, mismatch_penalty, n_penalty,
+                    wl, seed_flags, min_len, sim_th, match_score, mismatch_penalty, n_penalty, xdrop,
                     d_out_frags, d_frag_count, max_frags);
             } else {
                 extend_long_warp_kernel_u64_ts<<<grid, warps_per_block * 32U, 0, stream>>>(
                     d_filtered_hits, active_long_segs, active_nlong, key_layout, seqX, seqY, seqY_rc,
-                    wl, seed_flags, min_len, sim_th, match_score, mismatch_penalty, transition_penalty, n_penalty,
+                    wl, seed_flags, min_len, sim_th, match_score, mismatch_penalty, transition_penalty, n_penalty, xdrop,
                     d_out_frags, d_frag_count, max_frags);
             }
         }

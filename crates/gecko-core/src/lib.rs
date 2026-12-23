@@ -37,6 +37,6 @@ pub use spaced::SpacedSeed;
 pub use stream::compare_streaming_with_coverage;
 pub use synteny::{
     ContactRuptureSummary, CoordinateMap, DEFAULT_BREAKPOINT_WINDOW_BP, EventKind, MappedPoint,
-    StructuralEvent, SyntenyBlock, SyntenyConfig, SyntenyResult, centered_window, chain_synteny,
-    summarize_contact_rupture,
+    MultiMappedBin, StructuralEvent, SyntenyBlock, SyntenyConfig, SyntenyResult, TargetWindowSpec,
+    WarpAggregation, centered_window, chain_synteny, summarize_contact_rupture,
 };

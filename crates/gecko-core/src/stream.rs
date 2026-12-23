@@ -7660,6 +7660,7 @@ mod tests {
                 mismatch_penalty: 5,
                 transition_penalty: 1,
                 n_penalty: 1,
+                xdrop: None,
             },
             max_transitions: 0,
             ..Default::default()
@@ -7700,6 +7701,7 @@ mod tests {
                 mismatch_penalty: 5,
                 transition_penalty: 1,
                 n_penalty: 1,
+                xdrop: None,
             },
             max_transitions: 1,
             ..Default::default()
@@ -7721,11 +7723,11 @@ mod tests {
         use crate::seq::SEQ_SEP;
 
         let scorings = [
-            Scoring { match_score: 4, mismatch_penalty: 5, transition_penalty: 1, n_penalty: 1 },
-            Scoring { match_score: 4, mismatch_penalty: 4, transition_penalty: 0, n_penalty: 1 },
-            Scoring { match_score: 1, mismatch_penalty: 3, transition_penalty: 1, n_penalty: 0 },
-            Scoring { match_score: 10, mismatch_penalty: 15, transition_penalty: 5, n_penalty: 2 },
-            Scoring { match_score: 1023, mismatch_penalty: 1023, transition_penalty: 500, n_penalty: 100 },
+            Scoring { match_score: 4, mismatch_penalty: 5, transition_penalty: 1, n_penalty: 1, xdrop: None },
+            Scoring { match_score: 4, mismatch_penalty: 4, transition_penalty: 0, n_penalty: 1, xdrop: None },
+            Scoring { match_score: 1, mismatch_penalty: 3, transition_penalty: 1, n_penalty: 0, xdrop: None },
+            Scoring { match_score: 10, mismatch_penalty: 15, transition_penalty: 5, n_penalty: 2, xdrop: None },
+            Scoring { match_score: 1023, mismatch_penalty: 1023, transition_penalty: 500, n_penalty: 100, xdrop: None },
         ];
         let wls = [4usize, 8, 12, 16, 18, 24, 32];
         let min_lens = [30u64, 80, 159, 160, 161, 200, 288, 400];
@@ -7964,6 +7966,7 @@ mod tests {
             mismatch_penalty: 5,
             transition_penalty: 1,
             n_penalty: 1,
+            xdrop: None,
         };
 
         let cases: &[(u8, Scoring, bool, Option<u32>)] = &[
@@ -8186,7 +8189,7 @@ mod tests {
         ];
         let scorings = [
             Scoring::default(),
-            Scoring { match_score: 4, mismatch_penalty: 5, transition_penalty: 1, n_penalty: 1 },
+            Scoring { match_score: 4, mismatch_penalty: 5, transition_penalty: 1, n_penalty: 1, xdrop: None },
         ];
         let alphabet = *b"ACGT";
         let mut rng = 0xBEEF_CAFE_0123_4567u64;

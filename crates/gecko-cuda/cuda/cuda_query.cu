@@ -2520,6 +2520,7 @@ static uint32_t gpu_query_tile_left_maximal_impl(
     int match_score,
     int mismatch_penalty,
     int transition_penalty,
+    int xdrop,
     uint64_t tile_start,
     uint64_t tile_end,
     HitKeyLayout key_layout,
@@ -2566,6 +2567,7 @@ static uint32_t gpu_query_tile_left_maximal_impl(
     const char *env_pr = getenv("GECKO_CUDA_PREREJECT");
     bool allow_prereject = (env_pr != nullptr && env_pr[0] == '1');
     bool do_prereject = allow_prereject
+                     && (xdrop < 0)
                      && idx.is_direct_csr
                      && (is_spaced || max_transitions > 0U)
                      && (two_hit_window == 0U)
@@ -2953,6 +2955,7 @@ static uint32_t gpu_query_tile_left_maximal_impl(
     const char *env_post_pr = getenv("GECKO_CUDA_POST_PREREJECT");
     bool allow_post_prerej = (env_post_pr == nullptr || env_post_pr[0] != '0');
     bool do_post_prerej = allow_post_prerej
+                       && (xdrop < 0)
                        && !do_prereject
                        && (is_spaced || max_transitions > 0U || wl <= 14)
                        && (two_hit_window == 0U)
@@ -3068,6 +3071,7 @@ uint32_t gpu_query_tile_left_maximal(
     int match_score,
     int mismatch_penalty,
     int transition_penalty,
+    int xdrop,
     uint64_t tile_start,
     uint64_t tile_end,
     HitKeyLayout key_layout,
@@ -3096,7 +3100,7 @@ uint32_t gpu_query_tile_left_maximal(
     if (!idx.is_wide_vals && !use_wide_coords) {
         return gpu_query_tile_left_maximal_impl<uint32_t, uint32_t>(
             seqX, seqY, seqY_rc, idx, idx.d_vals, wl, seed_mask, compare_reverse,
-            two_hit_window, max_transitions, min_len, sim_th, match_score, mismatch_penalty, transition_penalty,
+            two_hit_window, max_transitions, min_len, sim_th, match_score, mismatch_penalty, transition_penalty, xdrop,
             tile_start, tile_end, key_layout, l2_cache_bytes, query_mode,
             d_stats_buf, d_hits, d_hits_sorted, d_out_frags, d_hit_count,
             d_cub_temp, cub_temp_cap, max_hits, out_raw_leftmax, out_overflowed,
@@ -3105,7 +3109,7 @@ uint32_t gpu_query_tile_left_maximal(
     } else if (!idx.is_wide_vals) {
         return gpu_query_tile_left_maximal_impl<uint32_t, uint64_t>(
             seqX, seqY, seqY_rc, idx, idx.d_vals, wl, seed_mask, compare_reverse,
-            two_hit_window, max_transitions, min_len, sim_th, match_score, mismatch_penalty, transition_penalty,
+            two_hit_window, max_transitions, min_len, sim_th, match_score, mismatch_penalty, transition_penalty, xdrop,
             tile_start, tile_end, key_layout, l2_cache_bytes, query_mode,
             d_stats_buf, d_hits, d_hits_sorted, d_out_frags, d_hit_count,
             d_cub_temp, cub_temp_cap, max_hits, out_raw_leftmax, out_overflowed,
@@ -3114,7 +3118,7 @@ uint32_t gpu_query_tile_left_maximal(
     } else {
         return gpu_query_tile_left_maximal_impl<uint64_t, uint64_t>(
             seqX, seqY, seqY_rc, idx, idx.d_vals64, wl, seed_mask, compare_reverse,
-            two_hit_window, max_transitions, min_len, sim_th, match_score, mismatch_penalty, transition_penalty,
+            two_hit_window, max_transitions, min_len, sim_th, match_score, mismatch_penalty, transition_penalty, xdrop,
             tile_start, tile_end, key_layout, l2_cache_bytes, query_mode,
             d_stats_buf, d_hits, d_hits_sorted, d_out_frags, d_hit_count,
             d_cub_temp, cub_temp_cap, max_hits, out_raw_leftmax, out_overflowed,

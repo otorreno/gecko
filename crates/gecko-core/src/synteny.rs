@@ -841,8 +841,23 @@ fn detect_events(
                     left.t_start as i64 - right.t_end as i64
                 };
                 let indel = delta_q - dt;
-                if dt < -(config.overlap_tolerance as i64) || dt > config.max_collinear_jump as i64
-                {
+                if dt < -(config.overlap_tolerance as i64) {
+                    let ov_t = left
+                        .t_end
+                        .min(right.t_end)
+                        .saturating_sub(left.t_start.max(right.t_start));
+                    let backtrack = (-dt) as u64;
+                    if delta_q.unsigned_abs() <= config.max_gap_x && ov_t >= config.min_indel_bp {
+                        let sep_between_copies = backtrack.saturating_sub(ov_t);
+                        if sep_between_copies <= config.max_tandem_dist {
+                            (EventKind::TandemDuplication, dt, ov_t as i64)
+                        } else {
+                            (EventKind::DispersedDuplication, dt, ov_t as i64)
+                        }
+                    } else {
+                        (EventKind::IntraChromTranslocation, dt, indel)
+                    }
+                } else if dt > config.max_collinear_jump as i64 {
                     (EventKind::IntraChromTranslocation, dt, indel)
                 } else if indel <= -(config.min_indel_bp as i64) {
                     (EventKind::Deletion, dt, indel)
@@ -881,9 +896,25 @@ fn detect_events(
             next_id += 1;
         }
 
-        // 2. Classify secondary blocks as tandem, dispersed, or inter-chromosomal duplications.
+        // 2. Classify secondary blocks as tandem, dispersed, or inter-chromosomal duplications,
+        //    suppressing endogenous repeat/paralog hits whose target interval is already tiled by
+        //    primary orthologous blocks on the same target sequence.
         if let Some(secondaries) = secondary_by_x.get(&seq_x) {
+            let mut primary_target_intervals: HashMap<u64, Vec<(u64, u64)>> = HashMap::new();
+            for &p in primaries.iter() {
+                let ivs = primary_target_intervals.entry(p.seq_y).or_default();
+                insert_interval(ivs, p.t_start, p.t_end);
+            }
+
             for &sec in secondaries {
+                let t_span = sec.t_end.saturating_sub(sec.t_start).max(1);
+                let t_cov = primary_target_intervals
+                    .get(&sec.seq_y)
+                    .map_or(0, |ivs| covered_bases(ivs, sec.t_start, sec.t_end));
+                if (t_cov as f32 / t_span as f32) >= config.duplication_overlap_frac {
+                    continue;
+                }
+
                 let best_prim = primaries.iter().copied().max_by_key(|p| {
                     let ov = p
                         .q_end
@@ -967,6 +998,75 @@ pub struct MappedPoint {
     pub t_pos: u64,
     pub strand: char,
     pub block_id: u32,
+}
+
+/// Reduction operator applied when multiple query bins project onto the same target bin
+/// (e.g., tandem/dispersed duplications or sub-bin indels).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum WarpAggregation {
+    /// Arithmetic mean across colliding query bins (legacy default; suitable for ratios/intensities).
+    #[default]
+    Mean,
+    /// Sum across colliding query bins (preserves total read counts / copy dosage / contact mass).
+    Sum,
+    /// Maximum across colliding query bins (preserves peak signal / strongest chromatin contact).
+    Max,
+}
+
+/// Specification of one target genomic window in a multi-window/multi-chromosome projection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TargetWindowSpec {
+    /// Reference sequence index (`seq_y`).
+    pub seq_y: u64,
+    /// 0-based start coordinate of this target window on `seq_y`.
+    pub t_win_start: u64,
+    /// Number of fixed-size bins in this target window.
+    pub t_num_bins: usize,
+}
+
+/// Result of projecting a single query bin across multiple target chromosomes/windows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MultiMappedBin {
+    /// Index into the caller's `windows` slice, or `-1` if unmapped.
+    pub window_idx: i32,
+    /// Local bin index inside `windows[window_idx]`, or `-1` if unmapped.
+    pub local_bin: i32,
+    /// Global concatenated bin index across all target windows, or `-1` if unmapped.
+    pub global_bin: i32,
+    /// Alignment strand (`'+'`, `'-'`, or `'.'` when unmapped).
+    pub strand: char,
+}
+
+#[inline(always)]
+fn accumulate_bin(acc: &mut [f64], cnt: &mut [u32], dst: usize, val: f64, agg: WarpAggregation) {
+    let c = cnt[dst];
+    match agg {
+        WarpAggregation::Mean | WarpAggregation::Sum => {
+            acc[dst] += val;
+        }
+        WarpAggregation::Max => {
+            if c == 0 || val > acc[dst] {
+                acc[dst] = val;
+            }
+        }
+    }
+    cnt[dst] = c + 1;
+}
+
+fn finalize_bins(acc: &[f64], cnt: &[u32], agg: WarpAggregation) -> (Vec<f32>, Vec<u8>) {
+    let n = cnt.len();
+    let mut warped = vec![0.0f32; n];
+    let mut mask = vec![0u8; n];
+    for i in 0..n {
+        if cnt[i] > 0 {
+            warped[i] = match agg {
+                WarpAggregation::Mean => (acc[i] / cnt[i] as f64) as f32,
+                WarpAggregation::Sum | WarpAggregation::Max => acc[i] as f32,
+            };
+            mask[i] = 1;
+        }
+    }
+    (warped, mask)
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1151,6 +1251,9 @@ impl CoordinateMap {
         t_win_start: u64,
         t_num_bins: usize,
     ) -> Vec<i32> {
+        if bin_size == 0 {
+            return vec![-1i32; q_num_bins];
+        }
         let t_win_end = t_win_start.saturating_add((t_num_bins as u64).saturating_mul(bin_size));
         let half = bin_size / 2;
         let mut out = vec![-1i32; q_num_bins];
@@ -1170,6 +1273,95 @@ impl CoordinateMap {
         out
     }
 
+    /// Map each query bin center across multiple target chromosomes/windows (`windows`), preserving
+    /// partner chromosomes across inter-chromosomal translocations (`seq_y_A` and `seq_y_B`) and
+    /// recording per-bin alignment strand (`'+'` / `'-'`).
+    pub fn map_bins_multi(
+        &self,
+        q_num_bins: usize,
+        q_win_start: u64,
+        bin_size: u64,
+        windows: &[TargetWindowSpec],
+    ) -> Vec<MultiMappedBin> {
+        let unmapped = MultiMappedBin {
+            window_idx: -1,
+            local_bin: -1,
+            global_bin: -1,
+            strand: '.',
+        };
+        if bin_size == 0 || windows.is_empty() {
+            return vec![unmapped; q_num_bins];
+        }
+
+        let mut win_offsets = Vec::with_capacity(windows.len());
+        let mut win_ends = Vec::with_capacity(windows.len());
+        let mut acc = 0usize;
+        for w in windows {
+            win_offsets.push(acc);
+            acc = acc.saturating_add(w.t_num_bins);
+            win_ends.push(
+                w.t_win_start
+                    .saturating_add((w.t_num_bins as u64).saturating_mul(bin_size)),
+            );
+        }
+
+        let half = bin_size / 2;
+        let mut out = vec![unmapped; q_num_bins];
+        for (qi, slot) in out.iter_mut().enumerate() {
+            let q_center = q_win_start + (qi as u64) * bin_size + half;
+            if let Some(mp) = self.map_point(q_center) {
+                for (wi, w) in windows.iter().enumerate() {
+                    if mp.seq_y == w.seq_y && mp.t_pos >= w.t_win_start && mp.t_pos < win_ends[wi] {
+                        let local = ((mp.t_pos - w.t_win_start) / bin_size) as usize;
+                        if local < w.t_num_bins {
+                            *slot = MultiMappedBin {
+                                window_idx: wi as i32,
+                                local_bin: local as i32,
+                                global_bin: (win_offsets[wi] + local) as i32,
+                                strand: mp.strand,
+                            };
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// Warp a 1D signal track from rearranged query coordinates into target window coordinates
+    /// with configurable duplicate-bin aggregation (`Mean`, `Sum`, `Max`), returning
+    /// `(warped_values, mapped_mask, copy_multiplicity)`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn warp_1d_track_with_agg(
+        &self,
+        q_track: &[f32],
+        q_win_start: u64,
+        bin_size: u64,
+        t_seq: u64,
+        t_win_start: u64,
+        t_num_bins: usize,
+        agg: WarpAggregation,
+    ) -> (Vec<f32>, Vec<u8>, Vec<u32>) {
+        let bin_map = self.map_bins(
+            q_track.len(),
+            q_win_start,
+            bin_size,
+            t_seq,
+            t_win_start,
+            t_num_bins,
+        );
+        let mut acc = vec![0.0f64; t_num_bins];
+        let mut cnt = vec![0u32; t_num_bins];
+        for (qi, &ti) in bin_map.iter().enumerate() {
+            if ti >= 0 {
+                accumulate_bin(&mut acc, &mut cnt, ti as usize, q_track[qi] as f64, agg);
+            }
+        }
+        let (warped, mask) = finalize_bins(&acc, &cnt, agg);
+        (warped, mask, cnt)
+    }
+
     /// Warp a 1D signal track (e.g., RNA-seq, ATAC-seq, CAGE, splicing, methylation) from
     /// rearranged query window coordinates into target window coordinates.
     ///
@@ -1184,32 +1376,137 @@ impl CoordinateMap {
         t_win_start: u64,
         t_num_bins: usize,
     ) -> (Vec<f32>, Vec<u8>) {
-        let bin_map = self.map_bins(
-            q_track.len(),
+        let (warped, mask, _) = self.warp_1d_track_with_agg(
+            q_track,
             q_win_start,
             bin_size,
             t_seq,
             t_win_start,
             t_num_bins,
+            WarpAggregation::Mean,
         );
-        let mut sum = vec![0.0f64; t_num_bins];
-        let mut cnt = vec![0u32; t_num_bins];
-        for (qi, &ti) in bin_map.iter().enumerate() {
-            if ti >= 0 {
-                let u = ti as usize;
-                sum[u] += q_track[qi] as f64;
-                cnt[u] += 1;
-            }
-        }
-        let mut warped = vec![0.0f32; t_num_bins];
-        let mut mask = vec![0u8; t_num_bins];
-        for t in 0..t_num_bins {
-            if cnt[t] > 0 {
-                warped[t] = (sum[t] / cnt[t] as f64) as f32;
-                mask[t] = 1;
-            }
-        }
         (warped, mask)
+    }
+
+    /// Warp a paired stranded (`+` / `-`) 1D signal track (e.g., RNA-seq, CAGE, PRO-cap,
+    /// `SPLICE_SITES`, `DNASE`) from query coordinates into target coordinates, automatically
+    /// swapping `+ <-> -` across inverted (`'-'`) synteny blocks and reporting per-bin copy
+    /// multiplicity.
+    ///
+    /// When `minus_bp_roll` is `true` and `bin_size == 1`, reverse-strand hits apply a `+1 bp`
+    /// coordinate roll matching 1-bp staggered cleavage assays (e.g., AlphaGenome `DNASE`).
+    ///
+    /// Returns `(t_plus, t_minus, mapped_mask, copy_multiplicity)`.
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    pub fn warp_stranded_1d_tracks(
+        &self,
+        q_plus: &[f32],
+        q_minus: &[f32],
+        q_win_start: u64,
+        bin_size: u64,
+        t_seq: u64,
+        t_win_start: u64,
+        t_num_bins: usize,
+        agg: WarpAggregation,
+        minus_bp_roll: bool,
+    ) -> (Vec<f32>, Vec<f32>, Vec<u8>, Vec<u32>) {
+        assert_eq!(
+            q_plus.len(),
+            q_minus.len(),
+            "q_plus and q_minus must have identical lengths"
+        );
+        if bin_size == 0 || t_num_bins == 0 {
+            return (
+                vec![0.0f32; t_num_bins],
+                vec![0.0f32; t_num_bins],
+                vec![0u8; t_num_bins],
+                vec![0u32; t_num_bins],
+            );
+        }
+
+        let t_win_end = t_win_start.saturating_add((t_num_bins as u64).saturating_mul(bin_size));
+        let half = bin_size / 2;
+        let mut acc_p = vec![0.0f64; t_num_bins];
+        let mut acc_m = vec![0.0f64; t_num_bins];
+        let mut cnt_p = vec![0u32; t_num_bins];
+        let mut cnt_m = vec![0u32; t_num_bins];
+
+        for qi in 0..q_plus.len() {
+            let q_center = q_win_start + (qi as u64) * bin_size + half;
+            if let Some(mp) = self.map_point(q_center)
+                && mp.seq_y == t_seq
+            {
+                let t_pos = if mp.strand == '-' && minus_bp_roll && bin_size == 1 {
+                    mp.t_pos.saturating_add(1)
+                } else {
+                    mp.t_pos
+                };
+                if t_pos < t_win_start || t_pos >= t_win_end {
+                    continue;
+                }
+                let ti = ((t_pos - t_win_start) / bin_size) as usize;
+                if ti >= t_num_bins {
+                    continue;
+                }
+                let (vp, vm) = if mp.strand == '-' {
+                    (q_minus[qi] as f64, q_plus[qi] as f64)
+                } else {
+                    (q_plus[qi] as f64, q_minus[qi] as f64)
+                };
+                accumulate_bin(&mut acc_p, &mut cnt_p, ti, vp, agg);
+                accumulate_bin(&mut acc_m, &mut cnt_m, ti, vm, agg);
+            }
+        }
+
+        let (t_plus, mask) = finalize_bins(&acc_p, &cnt_p, agg);
+        let (t_minus, _) = finalize_bins(&acc_m, &cnt_m, agg);
+        (t_plus, t_minus, mask, cnt_p)
+    }
+
+    /// Warp a flat row-major `q_n x q_n` 2D contact map into a single target window `(t_n x t_n)`
+    /// with configurable duplicate-bin aggregation (`Mean`, `Sum`, `Max`), returning
+    /// `(warped_2d, mapped_mask_2d, multiplicity_2d, q_to_t_bin)`.
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    pub fn warp_2d_contact_map_with_agg(
+        &self,
+        q_contact: &[f32],
+        q_n: usize,
+        q_win_start: u64,
+        bin_size: u64,
+        t_seq: u64,
+        t_win_start: u64,
+        t_n: usize,
+        agg: WarpAggregation,
+    ) -> (Vec<f32>, Vec<u8>, Vec<u32>, Vec<i32>) {
+        assert_eq!(
+            q_contact.len(),
+            q_n * q_n,
+            "q_contact length must equal q_n * q_n"
+        );
+        let bin_map = self.map_bins(q_n, q_win_start, bin_size, t_seq, t_win_start, t_n);
+        let total = t_n * t_n;
+        let mut acc = vec![0.0f64; total];
+        let mut cnt = vec![0u32; total];
+
+        for qi in 0..q_n {
+            let ti = bin_map[qi];
+            if ti < 0 {
+                continue;
+            }
+            let ti_row = (ti as usize) * t_n;
+            let qi_row = qi * q_n;
+            for qj in 0..q_n {
+                let tj = bin_map[qj];
+                if tj < 0 {
+                    continue;
+                }
+                let dst = ti_row + (tj as usize);
+                accumulate_bin(&mut acc, &mut cnt, dst, q_contact[qi_row + qj] as f64, agg);
+            }
+        }
+
+        let (warped, mask) = finalize_bins(&acc, &cnt, agg);
+        (warped, mask, cnt, bin_map)
     }
 
     /// Warp a flat row-major `q_n x q_n` 2D contact map (e.g., AlphaGenome `CONTACT_MAPS` at
@@ -1227,43 +1524,64 @@ impl CoordinateMap {
         t_win_start: u64,
         t_n: usize,
     ) -> (Vec<f32>, Vec<u8>, Vec<i32>) {
+        let (warped, mask, _, bin_map) = self.warp_2d_contact_map_with_agg(
+            q_contact,
+            q_n,
+            q_win_start,
+            bin_size,
+            t_seq,
+            t_win_start,
+            t_n,
+            WarpAggregation::Mean,
+        );
+        (warped, mask, bin_map)
+    }
+
+    /// Warp a flat row-major `q_n x q_n` 2D contact map across multiple target chromosomes/windows
+    /// (`windows`), preserving both intra-chromosomal (`cis`) and inter-chromosomal (`trans`)
+    /// neo-contacts across translocation breakpoints in a concatenated `(total_t x total_t)` canvas.
+    ///
+    /// Returns `(warped_2d, mapped_mask_2d, multiplicity_2d, mapped_bins)`.
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    pub fn warp_2d_contact_map_multi(
+        &self,
+        q_contact: &[f32],
+        q_n: usize,
+        q_win_start: u64,
+        bin_size: u64,
+        windows: &[TargetWindowSpec],
+        agg: WarpAggregation,
+    ) -> (Vec<f32>, Vec<u8>, Vec<u32>, Vec<MultiMappedBin>) {
         assert_eq!(
             q_contact.len(),
             q_n * q_n,
             "q_contact length must equal q_n * q_n"
         );
-        let bin_map = self.map_bins(q_n, q_win_start, bin_size, t_seq, t_win_start, t_n);
-        let total = t_n * t_n;
-        let mut sum = vec![0.0f64; total];
+        let mapped = self.map_bins_multi(q_n, q_win_start, bin_size, windows);
+        let total_t: usize = windows.iter().map(|w| w.t_num_bins).sum();
+        let total = total_t * total_t;
+        let mut acc = vec![0.0f64; total];
         let mut cnt = vec![0u32; total];
 
         for qi in 0..q_n {
-            let ti = bin_map[qi];
+            let ti = mapped[qi].global_bin;
             if ti < 0 {
                 continue;
             }
-            let ti_row = (ti as usize) * t_n;
+            let ti_row = (ti as usize) * total_t;
             let qi_row = qi * q_n;
             for qj in 0..q_n {
-                let tj = bin_map[qj];
+                let tj = mapped[qj].global_bin;
                 if tj < 0 {
                     continue;
                 }
                 let dst = ti_row + (tj as usize);
-                sum[dst] += q_contact[qi_row + qj] as f64;
-                cnt[dst] += 1;
+                accumulate_bin(&mut acc, &mut cnt, dst, q_contact[qi_row + qj] as f64, agg);
             }
         }
 
-        let mut warped = vec![0.0f32; total];
-        let mut mask = vec![0u8; total];
-        for idx in 0..total {
-            if cnt[idx] > 0 {
-                warped[idx] = (sum[idx] / cnt[idx] as f64) as f32;
-                mask[idx] = 1;
-            }
-        }
-        (warped, mask, bin_map)
+        let (warped, mask) = finalize_bins(&acc, &cnt, agg);
+        (warped, mask, cnt, mapped)
     }
 }
 
@@ -1595,5 +1913,279 @@ mod tests {
             "expected backward block reorder B+A to classify as IntraChromTranslocation, got {:?}",
             syn_trans.events
         );
+    }
+
+    #[test]
+    fn bug2_classifies_patient_tandem_duplication_and_suppresses_endogenous_repeats() {
+        let a = pseudo_dna(1001, 4_000);
+        let b = pseudo_dna(2002, 5_000);
+        let c = pseudo_dna(3003, 4_000);
+
+        // 1. Patient tandem duplication A + B + B + C vs reference A + B + C:
+        let mut ref_seq = Vec::new();
+        ref_seq.extend_from_slice(&a);
+        ref_seq.extend_from_slice(&b);
+        ref_seq.extend_from_slice(&c);
+
+        let mut dup_qry = Vec::new();
+        dup_qry.extend_from_slice(&a);
+        dup_qry.extend_from_slice(&b);
+        dup_qry.extend_from_slice(&b);
+        dup_qry.extend_from_slice(&c);
+
+        let g_ref = Genome::from_records("ref", [("chr1", ref_seq.as_slice())]);
+        let g_dup = Genome::from_records("dup", [("chr1_dup", dup_qry.as_slice())]);
+        let cfg = CompareConfig {
+            min_length: 200,
+            min_similarity: 85.0,
+            word_length: 16,
+            scoring: crate::extend::Scoring {
+                xdrop: Some(400),
+                ..crate::extend::Scoring::default()
+            },
+            ..CompareConfig::default()
+        };
+        let res = compare_genomes(&g_dup, &g_ref, &cfg, None).unwrap();
+        let syn = chain_synteny(&res.fragments, &g_dup, &g_ref, &SyntenyConfig::default());
+        let dup_ev = syn
+            .events
+            .iter()
+            .find(|e| e.kind == EventKind::TandemDuplication)
+            .unwrap_or_else(|| {
+                panic!(
+                    "expected A+B+B+C to emit TandemDuplication, got {:?}",
+                    syn.events
+                )
+            });
+        assert!(
+            (dup_ev.net_indel - 5_000).abs() <= 20,
+            "expected duplicated net_indel ~ +5000, got {}",
+            dup_ev.net_indel
+        );
+        assert!(
+            !syn.events
+                .iter()
+                .any(|e| e.kind == EventKind::IntraChromTranslocation),
+            "tandem duplication must not be misclassified as IntraChromTranslocation: {:?}",
+            syn.events
+        );
+
+        // Verify Sum / Max / Mean aggregation and copy_multiplicity on the duplicated B segment.
+        let cmap = CoordinateMap::from_synteny(0, &syn, &res.fragments, &g_dup, &g_ref);
+        let bin_size = 1_000u64;
+        let q_bins = 18usize;
+        let t_bins = 13usize;
+        let mut q_track = vec![1.0f32; q_bins];
+        q_track[5] = 2.0; // copy 1 of B bin 1 -> ref bin 5
+        q_track[10] = 6.0; // copy 2 of B bin 1 -> ref bin 5
+        let (w_mean, _, mult) =
+            cmap.warp_1d_track_with_agg(&q_track, 0, bin_size, 0, 0, t_bins, WarpAggregation::Mean);
+        let (w_sum, _, _) =
+            cmap.warp_1d_track_with_agg(&q_track, 0, bin_size, 0, 0, t_bins, WarpAggregation::Sum);
+        let (w_max, _, _) =
+            cmap.warp_1d_track_with_agg(&q_track, 0, bin_size, 0, 0, t_bins, WarpAggregation::Max);
+        assert_eq!(mult[5], 2);
+        assert!((w_mean[5] - 4.0).abs() < 1e-5);
+        assert!((w_sum[5] - 8.0).abs() < 1e-5);
+        assert!((w_max[5] - 6.0).abs() < 1e-5);
+
+        // 2. Identical sequence containing an endogenous 3 kb segmental repeat (R + mid + R):
+        //    must emit ZERO false-positive duplication events.
+        let r = pseudo_dna(4004, 3_000);
+        let mid = pseudo_dna(5005, 6_000);
+        let mut endog = Vec::new();
+        endog.extend_from_slice(&a);
+        endog.extend_from_slice(&r);
+        endog.extend_from_slice(&mid);
+        endog.extend_from_slice(&r);
+        endog.extend_from_slice(&c);
+        let g_endog = Genome::from_records("endog", [("chr1_endog", endog.as_slice())]);
+        let res_self = compare_genomes(&g_endog, &g_endog, &cfg, None).unwrap();
+        let syn_self = chain_synteny(
+            &res_self.fragments,
+            &g_endog,
+            &g_endog,
+            &SyntenyConfig::default(),
+        );
+        assert!(
+            syn_self.events.is_empty(),
+            "clean self-comparison with endogenous 3 kb repeat must emit 0 events, got {:?}",
+            syn_self.events
+        );
+    }
+
+    #[test]
+    fn bug3_multi_window_warper_preserves_translocation_partner_arms_and_trans_contacts() {
+        let chr1_arm = pseudo_dna(6006, 6_000);
+        let chr2_arm = pseudo_dna(7007, 6_000);
+
+        // Fusion derivative chromosome: chr1_arm + chr2_arm
+        let mut der = Vec::with_capacity(12_000);
+        der.extend_from_slice(&chr1_arm);
+        der.extend_from_slice(&chr2_arm);
+
+        let g_ref = Genome::from_records(
+            "ref",
+            [("chr1", chr1_arm.as_slice()), ("chr2", chr2_arm.as_slice())],
+        );
+        let g_der = Genome::from_records("der", [("der1_2", der.as_slice())]);
+        let cfg = CompareConfig {
+            min_length: 200,
+            min_similarity: 85.0,
+            word_length: 16,
+            scoring: crate::extend::Scoring {
+                xdrop: Some(400),
+                ..crate::extend::Scoring::default()
+            },
+            ..CompareConfig::default()
+        };
+        let res = compare_genomes(&g_der, &g_ref, &cfg, None).unwrap();
+        let syn = chain_synteny(&res.fragments, &g_der, &g_ref, &SyntenyConfig::default());
+        let cmap = CoordinateMap::from_synteny(0, &syn, &res.fragments, &g_der, &g_ref);
+
+        let bin_size = 1_000u64;
+        let q_n = 12usize;
+        let windows = [
+            TargetWindowSpec {
+                seq_y: 0,
+                t_win_start: 0,
+                t_num_bins: 6,
+            },
+            TargetWindowSpec {
+                seq_y: 1,
+                t_win_start: 0,
+                t_num_bins: 6,
+            },
+        ];
+
+        // Put a cis contact on chr1 (1, 3), cis contact on chr2 (8, 10), and trans neo-contact (2, 9).
+        let mut q_contact = vec![0.0f32; q_n * q_n];
+        q_contact[q_n + 3] = 3.0;
+        q_contact[3 * q_n + 1] = 3.0;
+        q_contact[8 * q_n + 10] = 5.0;
+        q_contact[10 * q_n + 8] = 5.0;
+        q_contact[2 * q_n + 9] = 9.5;
+        q_contact[9 * q_n + 2] = 9.5;
+
+        let (warped, mask, mult, mapped) = cmap.warp_2d_contact_map_multi(
+            &q_contact,
+            q_n,
+            0,
+            bin_size,
+            &windows,
+            WarpAggregation::Sum,
+        );
+        assert_eq!(mapped.len(), 12);
+        assert!(mapped[..6].iter().all(|m| m.window_idx == 0 && m.strand == '+'));
+        assert!(mapped[6..].iter().all(|m| m.window_idx == 1 && m.strand == '+'));
+
+        let total_t = 12usize;
+        assert!((warped[total_t + 3] - 3.0).abs() < 1e-5);
+        assert!((warped[8 * total_t + 10] - 5.0).abs() < 1e-5);
+        // Trans neo-contact between chr1 bin 2 (global 2) and chr2 bin 3 (global 9) MUST survive!
+        assert!((warped[2 * total_t + 9] - 9.5).abs() < 1e-5);
+        assert_eq!(mask[2 * total_t + 9], 1);
+        assert_eq!(mult[2 * total_t + 9], 1);
+    }
+
+    #[test]
+    fn bug4_stranded_1d_warper_swaps_inverted_strands_and_supports_1bp_roll() {
+        let a = pseudo_dna(8008, 4_000);
+        let b = pseudo_dna(9009, 4_000);
+        let c = pseudo_dna(1010, 4_000);
+
+        let mut ref_seq = Vec::new();
+        ref_seq.extend_from_slice(&a);
+        ref_seq.extend_from_slice(&b);
+        ref_seq.extend_from_slice(&c);
+
+        let mut qry_seq = Vec::new();
+        qry_seq.extend_from_slice(&a);
+        qry_seq.extend_from_slice(&revcomp(&b));
+        qry_seq.extend_from_slice(&c);
+
+        let g_ref = Genome::from_records("ref", [("chr1", ref_seq.as_slice())]);
+        let g_qry = Genome::from_records("qry", [("chr1_inv", qry_seq.as_slice())]);
+        let cfg = CompareConfig {
+            min_length: 200,
+            min_similarity: 85.0,
+            word_length: 16,
+            scoring: crate::extend::Scoring {
+                xdrop: Some(400),
+                ..crate::extend::Scoring::default()
+            },
+            ..CompareConfig::default()
+        };
+        let res = compare_genomes(&g_qry, &g_ref, &cfg, None).unwrap();
+        let syn = chain_synteny(&res.fragments, &g_qry, &g_ref, &SyntenyConfig::default());
+        let cmap = CoordinateMap::from_synteny(0, &syn, &res.fragments, &g_qry, &g_ref);
+
+        let n_bins = 12usize;
+        let bin_size = 1_000u64;
+        let mut q_plus = vec![0.0f32; n_bins];
+        let mut q_minus = vec![0.0f32; n_bins];
+        // Forward flank A: bin 1 keeps + -> + and - -> -
+        q_plus[1] = 11.0;
+        q_minus[1] = 2.0;
+        // Inverted block B: query bin 4 maps to ref bin 7 on '-' strand -> MUST swap + <-> -!
+        q_plus[4] = 17.0;
+        q_minus[4] = 3.0;
+        // Forward flank C: bin 10 keeps + -> + and - -> -
+        q_plus[10] = 5.0;
+        q_minus[10] = 9.0;
+
+        let (t_plus, t_minus, mask, mult) = cmap.warp_stranded_1d_tracks(
+            &q_plus,
+            &q_minus,
+            0,
+            bin_size,
+            0,
+            0,
+            n_bins,
+            WarpAggregation::Mean,
+            false,
+        );
+        assert!(mask.iter().all(|&m| m == 1));
+        assert!(mult.iter().all(|&c| c == 1));
+        // Uninverted flanks preserved
+        assert!((t_plus[1] - 11.0).abs() < 1e-5 && (t_minus[1] - 2.0).abs() < 1e-5);
+        assert!((t_plus[10] - 5.0).abs() < 1e-5 && (t_minus[10] - 9.0).abs() < 1e-5);
+        // Inverted block swapped: q_plus[4]=17 -> t_minus[7], q_minus[4]=3 -> t_plus[7]!
+        assert!((t_plus[7] - 3.0).abs() < 1e-5 && (t_minus[7] - 17.0).abs() < 1e-5);
+
+        // 1-bp resolution check with minus_bp_roll=true well inside inverted block B [5_000, 5_020):
+        // query pos 5_005 (offset 1_005 inside B) maps on '-' strand to ref pos 7_999 - 1_005 = 6_994;
+        // with +1 bp roll -> ref pos 6_995!
+        let mp_5005 = cmap.map_point(5_005).expect("interior of B(-) must map");
+        assert_eq!(mp_5005.strand, '-');
+        assert_eq!(mp_5005.t_pos, 6_994);
+        let mut qp1 = vec![0.0f32; 20];
+        let qm1 = vec![0.0f32; 20];
+        qp1[5] = 42.0;
+        let (_, tm_noroll, _, _) = cmap.warp_stranded_1d_tracks(
+            &qp1,
+            &qm1,
+            5_000,
+            1,
+            0,
+            6_980,
+            20,
+            WarpAggregation::Sum,
+            false,
+        );
+        let (_, tm_roll, _, _) = cmap.warp_stranded_1d_tracks(
+            &qp1,
+            &qm1,
+            5_000,
+            1,
+            0,
+            6_980,
+            20,
+            WarpAggregation::Sum,
+            true,
+        );
+        // 6_994 - 6_980 = 14 (no roll), 6_995 - 6_980 = 15 (with +1 bp roll)
+        assert!((tm_noroll[14] - 42.0).abs() < 1e-5);
+        assert!((tm_roll[15] - 42.0).abs() < 1e-5);
     }
 }

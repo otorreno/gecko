@@ -30,7 +30,7 @@ struct ExtendParams {
     iupac_yrc_off: u32,
     iupac_yrc_len: u32,
     is_spaced: u32,
-    _pad1: u32,
+    xdrop: i32,
     _pad2: u32,
 };
 
@@ -185,6 +185,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let match_sc = params.match_score;
     let mm_pen = params.mismatch_penalty;
     let n_pen = params.n_penalty;
+    let xdrop = params.xdrop;
 
     let sp_x_off = params.sp_x_off;
     let sp_y_off = select(params.sp_y_off, params.sp_yrc_off, is_rev != 0u);
@@ -266,7 +267,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                         }
                     } else {
                         fscore = fscore - mm_pen;
-                        if (fscore < 0) {
+                        if (fscore < 0 || (xdrop >= 0 && (fscore_max - fscore) > xdrop)) {
                             terminated = true;
                             break;
                         }
@@ -323,7 +324,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                 fscore = fscore - mm_pen;
             }
         }
-        if (fscore < 0) {
+        if (fscore < 0 || (xdrop >= 0 && (fscore_max - fscore) > xdrop)) {
             break;
         }
         step = step + 1u;
@@ -374,7 +375,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                         }
                     } else {
                         fscore = fscore - mm_pen;
-                        if (fscore < 0) {
+                        if (fscore < 0 || (xdrop >= 0 && (fscore_max - fscore) > xdrop)) {
                             terminated = true;
                             break;
                         }
@@ -432,7 +433,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                 fscore = fscore - mm_pen;
             }
         }
-        if (fscore < 0) {
+        if (fscore < 0 || (xdrop >= 0 && (fscore_max - fscore) > xdrop)) {
             break;
         }
         bstep = bstep + 1u;

@@ -14,6 +14,11 @@ pub struct Scoring {
     /// transition-weighted divergent-genome scoring without penalizing the default AVX2 path.
     pub transition_penalty: i64,
     pub n_penalty: i64,
+    /// Optional BLAST/LASTZ-style ungapped X-drop termination threshold (`fscore_max - fscore > x`).
+    /// `None` preserves legacy GECKO `fscore < 0` termination (zero overhead on default AVX2/CUDA);
+    /// `Some(x)` stops extension once score falls more than `x` below the running peak so long
+    /// collinear flanks never bridge across balanced inversions or rearrangements.
+    pub xdrop: Option<i64>,
 }
 
 impl Default for Scoring {
@@ -23,6 +28,7 @@ impl Default for Scoring {
             mismatch_penalty: 4,
             transition_penalty: 4,
             n_penalty: 1,
+            xdrop: None,
         }
     }
 }
@@ -35,6 +41,7 @@ impl Scoring {
             && self.mismatch_penalty == 4
             && self.transition_penalty == 4
             && self.n_penalty == 1
+            && self.xdrop.is_none()
     }
 
     /// Whether purine/pyrimidine transitions use a distinct penalty from transversions.
@@ -43,7 +50,7 @@ impl Scoring {
         self.transition_penalty != self.mismatch_penalty
     }
 
-    /// Whether this scoring can use the lossless 2-bit AVX2 `i16` prefix-sum and 4-bp LUT fast
+    /// Whether this scoring can use the lossless 2-bit `i16` prefix-sum and 32-bp word fast
     /// paths (`32 * 1023 = 32736 < i16::MAX`, guaranteeing zero `i16` overflow over 32-bp chunks).
     #[inline(always)]
     pub(crate) fn is_2bit_fast(&self) -> bool {
@@ -51,6 +58,7 @@ impl Scoring {
             && (0..=1023).contains(&self.mismatch_penalty)
             && (0..=1023).contains(&self.transition_penalty)
             && self.n_penalty >= 0
+            && self.xdrop.is_none_or(|x| x >= 0)
     }
 }
 
@@ -280,8 +288,9 @@ pub fn extend_hits_parallel(
         return ExtendBatchOutput::default();
     }
 
-    let use_avx2 =
-        has_avx2() && (opts.scoring.is_default_gecko() || opts.scoring.is_2bit_fast());
+    let use_avx2 = has_avx2()
+        && opts.scoring.xdrop.is_none()
+        && (opts.scoring.is_default_gecko() || opts.scoring.is_2bit_fast());
     let use_bmi2 = has_bmi2();
 
     // Partition `hits` into coarse chunks aligned to diagonal boundaries so `rayon` threads
@@ -620,7 +629,11 @@ pub(crate) fn extend_single_hit_outcome(
         );
         let b = extend_backward_2bit_portable(seq_x_pack, seq_y_pack, pos_x, pos_y, f);
         (f, b)
-    } else if seed_score >= 0 && use_avx2 && opts.scoring.is_2bit_fast() {
+    } else if seed_score >= 0
+        && use_avx2
+        && opts.scoring.xdrop.is_none()
+        && opts.scoring.is_2bit_fast()
+    {
         #[cfg(target_arch = "x86_64")]
         unsafe {
             let cx = sp_cursor_for(&seq_x_pack.special_runs, pos_x);
@@ -890,7 +903,7 @@ pub(crate) unsafe fn extend_single_hit_with_seed_avx2_bmi2(
             extend_backward_2bit_avx2_bmi2(seq_x_pack, seq_y_pack, pos_x, pos_y, f, cx_x, cy)
         };
         (f, b)
-    } else if seed_score >= 0 && opts.scoring.is_2bit_fast() {
+    } else if seed_score >= 0 && opts.scoring.xdrop.is_none() && opts.scoring.is_2bit_fast() {
         let cy = sp_cursor_for(&seq_y_pack.special_runs, pos_y);
         let f = unsafe {
             extend_forward_2bit_weighted_avx2_bmi2(
@@ -918,6 +931,26 @@ pub(crate) unsafe fn extend_single_hit_with_seed_avx2_bmi2(
                 cy,
             )
         };
+        (f, b)
+    } else if seed_score >= 0 && opts.scoring.is_2bit_fast() {
+        let f = extend_forward_2bit_weighted_portable(
+            seq_x_pack,
+            seq_y_pack,
+            pos_x,
+            pos_y,
+            wl,
+            seed_ident,
+            seed_score,
+            opts.scoring,
+        );
+        let b = extend_backward_2bit_weighted_portable(
+            seq_x_pack,
+            seq_y_pack,
+            pos_x,
+            pos_y,
+            f,
+            opts.scoring,
+        );
         (f, b)
     } else {
         let f = extend_forward_scalar(
@@ -987,7 +1020,7 @@ pub(crate) unsafe fn extend_single_hit_with_seed_avx2_swar(
             extend_backward_2bit_avx2_swar(seq_x_pack, seq_y_pack, pos_x, pos_y, f, cx_x, cy)
         };
         (f, b)
-    } else if seed_score >= 0 && opts.scoring.is_2bit_fast() {
+    } else if seed_score >= 0 && opts.scoring.xdrop.is_none() && opts.scoring.is_2bit_fast() {
         let cy = sp_cursor_for(&seq_y_pack.special_runs, pos_y);
         let f = unsafe {
             extend_forward_2bit_weighted_avx2_swar(
@@ -1015,6 +1048,26 @@ pub(crate) unsafe fn extend_single_hit_with_seed_avx2_swar(
                 cy,
             )
         };
+        (f, b)
+    } else if seed_score >= 0 && opts.scoring.is_2bit_fast() {
+        let f = extend_forward_2bit_weighted_portable(
+            seq_x_pack,
+            seq_y_pack,
+            pos_x,
+            pos_y,
+            wl,
+            seed_ident,
+            seed_score,
+            opts.scoring,
+        );
+        let b = extend_backward_2bit_weighted_portable(
+            seq_x_pack,
+            seq_y_pack,
+            pos_x,
+            pos_y,
+            f,
+            opts.scoring,
+        );
         (f, b)
     } else {
         let f = extend_forward_scalar(
@@ -1068,6 +1121,7 @@ fn extend_forward_scalar(
     let mismatch = scoring.mismatch_penalty;
     let trans_pen = scoring.transition_penalty;
     let n_pen = scoring.n_penalty;
+    let xdrop = scoring.xdrop;
 
     let sp_x = &seq_x.special_runs;
     let sp_y = &seq_y.special_runs;
@@ -1099,7 +1153,7 @@ fn extend_forward_scalar(
                 xfil += 1;
                 ycol += 1;
                 rem -= 1;
-                if fscore < 0 {
+                if fscore < 0 || xdrop.is_some_and(|x| fscore_max - fscore > x) {
                     return ForwardResult {
                         xfil_max,
                         ycol_max,
@@ -1137,7 +1191,7 @@ fn extend_forward_scalar(
         xfil += 1;
         ycol += 1;
         rem -= 1;
-        if fscore < 0 {
+        if fscore < 0 || xdrop.is_some_and(|x| fscore_max - fscore > x) {
             break;
         }
     }
@@ -1170,6 +1224,7 @@ fn extend_backward_scalar(
     let mismatch = scoring.mismatch_penalty;
     let trans_pen = scoring.transition_penalty;
     let n_pen = scoring.n_penalty;
+    let xdrop = scoring.xdrop;
 
     if rem > 0 {
         let mut xfil2 = pos_x - 1;
@@ -1203,7 +1258,10 @@ fn extend_backward_scalar(
                         fscore -= mismatch;
                     }
                     rem -= 1;
-                    if fscore < 0 || rem == 0 {
+                    if fscore < 0
+                        || xdrop.is_some_and(|x| fscore_max - fscore > x)
+                        || rem == 0
+                    {
                         return BackwardResult {
                             xfil_max2,
                             ycol_max2,
@@ -1241,7 +1299,7 @@ fn extend_backward_scalar(
             }
 
             rem -= 1;
-            if fscore < 0 || rem == 0 {
+            if fscore < 0 || xdrop.is_some_and(|x| fscore_max - fscore > x) || rem == 0 {
                 break;
             }
             xfil2 -= 1;
@@ -1515,10 +1573,10 @@ impl WeightedByteStepLut {
         }
     }
 
-    /// Build `Some(Self)` iff `scoring` uses the weighted 2-bit fast tier (`!is_default_gecko() && is_2bit_fast()`).
+    /// Build `Some(Self)` iff `scoring` uses the weighted 2-bit fast tier (`!is_default_gecko() && is_2bit_fast() && xdrop.is_none()`).
     #[inline]
     pub(crate) fn for_weighted(scoring: Scoring) -> Option<Self> {
-        if !scoring.is_default_gecko() && scoring.is_2bit_fast() {
+        if !scoring.is_default_gecko() && scoring.is_2bit_fast() && scoring.xdrop.is_none() {
             Some(Self::new(scoring))
         } else {
             None
@@ -2689,6 +2747,7 @@ fn extend_forward_2bit_weighted_portable(
     let mismatch = scoring.mismatch_penalty;
     let trans_pen = scoring.transition_penalty;
     let n_pen = scoring.n_penalty;
+    let xdrop = scoring.xdrop;
     let max_gain_32 = 32 * point;
     let max_drop_32 = 32 * mismatch.max(trans_pen);
 
@@ -2711,8 +2770,20 @@ fn extend_forward_2bit_weighted_portable(
                     .min(sep_forward_dist(&seq_x.sep_pos, xfil))
                     .min(sep_forward_dist(&seq_y.sep_pos, ycol));
                 if step > 0 {
+                    if xdrop.is_some_and(|x| fscore_max - fscore > x) {
+                        break;
+                    }
                     if n_pen > 0 {
-                        if fscore < 0 || step > (fscore as u64) / (n_pen as u64) {
+                        let max_zero = if fscore < 0 {
+                            break;
+                        } else {
+                            (fscore as u64) / (n_pen as u64)
+                        };
+                        let max_xdrop = match xdrop {
+                            Some(x) => ((x - (fscore_max - fscore)) as u64) / (n_pen as u64),
+                            None => u64::MAX,
+                        };
+                        if step > max_zero.min(max_xdrop) {
                             break;
                         }
                         fscore -= (step as i64) * n_pen;
@@ -2747,7 +2818,7 @@ fn extend_forward_2bit_weighted_portable(
             xfil += 1;
             ycol += 1;
             rem -= 1;
-            if fscore < 0 {
+            if fscore < 0 || xdrop.is_some_and(|x| fscore_max - fscore > x) {
                 break;
             }
             continue;
@@ -2776,7 +2847,10 @@ fn extend_forward_2bit_weighted_portable(
             let ts = ts_even.count_ones() as i64;
             let tv = tv_even.count_ones() as i64;
             let matches = 32 - ts - tv;
-            if fscore >= max_drop_32 && fscore + max_gain_32 <= fscore_max {
+            if fscore >= max_drop_32
+                && fscore + max_gain_32 <= fscore_max
+                && xdrop.is_none_or(|x| fscore_max - fscore <= x - max_drop_32)
+            {
                 fscore += matches * point - ts * trans_pen - tv * mismatch;
                 n_identities += matches as u64;
                 xfil += 32;
@@ -2808,7 +2882,7 @@ fn extend_forward_2bit_weighted_portable(
                 rem -= 1;
                 safe -= 1;
                 d >>= 2;
-                if fscore < 0 {
+                if fscore < 0 || xdrop.is_some_and(|x| fscore_max - fscore > x) {
                     return ForwardResult {
                         xfil_max,
                         ycol_max,
@@ -2839,7 +2913,7 @@ fn extend_forward_2bit_weighted_portable(
             ycol += 1;
             rem -= 1;
             safe -= 1;
-            if fscore < 0 {
+            if fscore < 0 || xdrop.is_some_and(|x| fscore_max - fscore > x) {
                 return ForwardResult {
                     xfil_max,
                     ycol_max,
@@ -2887,6 +2961,7 @@ fn extend_backward_2bit_weighted_portable(
     let mismatch = scoring.mismatch_penalty;
     let trans_pen = scoring.transition_penalty;
     let n_pen = scoring.n_penalty;
+    let xdrop = scoring.xdrop;
     let max_gain_32 = 32 * point;
     let max_drop_32 = 32 * mismatch.max(trans_pen);
 
@@ -2912,8 +2987,20 @@ fn extend_backward_2bit_weighted_portable(
                     .min(sep_backward_dist(&seq_x.sep_pos, xfil2))
                     .min(sep_backward_dist(&seq_y.sep_pos, ycol2));
                 if step > 0 {
+                    if xdrop.is_some_and(|x| fscore_max - fscore > x) {
+                        break;
+                    }
                     if n_pen > 0 {
-                        if fscore < 0 || step > (fscore as u64) / (n_pen as u64) {
+                        let max_zero = if fscore < 0 {
+                            break;
+                        } else {
+                            (fscore as u64) / (n_pen as u64)
+                        };
+                        let max_xdrop = match xdrop {
+                            Some(x) => ((x - (fscore_max - fscore)) as u64) / (n_pen as u64),
+                            None => u64::MAX,
+                        };
+                        if step > max_zero.min(max_xdrop) {
                             break;
                         }
                         fscore -= (step as i64) * n_pen;
@@ -2949,7 +3036,7 @@ fn extend_backward_2bit_weighted_portable(
                 fscore -= mismatch;
             }
             rem -= 1;
-            if fscore < 0 || rem == 0 {
+            if fscore < 0 || xdrop.is_some_and(|x| fscore_max - fscore > x) || rem == 0 {
                 break;
             }
             xfil2 -= 1;
@@ -2988,7 +3075,10 @@ fn extend_backward_2bit_weighted_portable(
             let ts = ts_even.count_ones() as i64;
             let tv = tv_even.count_ones() as i64;
             let matches = 32 - ts - tv;
-            if fscore >= max_drop_32 && fscore + max_gain_32 <= fscore_max {
+            if fscore >= max_drop_32
+                && fscore + max_gain_32 <= fscore_max
+                && xdrop.is_none_or(|x| fscore_max - fscore <= x - max_drop_32)
+            {
                 fscore += matches * point - ts * trans_pen - tv * mismatch;
                 n_identities += matches as u64;
                 rem -= 32;
@@ -3027,7 +3117,7 @@ fn extend_backward_2bit_weighted_portable(
                 rem -= 1;
                 safe -= 1;
                 d <<= 2;
-                if fscore < 0 || rem == 0 {
+                if fscore < 0 || xdrop.is_some_and(|x| fscore_max - fscore > x) || rem == 0 {
                     return BackwardResult {
                         xfil_max2,
                         ycol_max2,
@@ -3058,7 +3148,7 @@ fn extend_backward_2bit_weighted_portable(
             }
             rem -= 1;
             safe -= 1;
-            if fscore < 0 || rem == 0 {
+            if fscore < 0 || xdrop.is_some_and(|x| fscore_max - fscore > x) || rem == 0 {
                 return BackwardResult {
                     xfil_max2,
                     ycol_max2,
@@ -3834,6 +3924,7 @@ fn exact_rejected_skip_impl<F: Fn(u64) -> u32>(
         || scoring.mismatch_penalty < 0
         || scoring.transition_penalty < 0
         || scoring.n_penalty < 0
+        || scoring.xdrop.is_some()
     {
         return pos_x;
     }
@@ -4440,6 +4531,7 @@ mod tests {
             mismatch_penalty: 8,
             transition_penalty: 8,
             n_penalty: 1,
+            xdrop: None,
         };
         let skip_harsh_good = exact_rejected_skip_checked(
             &g_good.seq,
@@ -4983,6 +5075,7 @@ mod tests {
                 mismatch_penalty: 4,
                 transition_penalty: 4,
                 n_penalty: 1,
+                xdrop: None,
             },
             collect_coverage: true,
             ..Default::default()
@@ -4993,6 +5086,7 @@ mod tests {
                 mismatch_penalty: 8,
                 transition_penalty: 8,
                 n_penalty: 2,
+                xdrop: None,
             },
             ..cfg_1x.clone()
         };
@@ -5162,16 +5256,16 @@ mod tests {
     #[test]
     fn weighted_2bit_portable_and_avx2_match_naive_oracle_10000_trials() {
         let scorings = [
-            Scoring { match_score: 4, mismatch_penalty: 5, transition_penalty: 1, n_penalty: 1 },
-            Scoring { match_score: 4, mismatch_penalty: 6, transition_penalty: 2, n_penalty: 1 },
-            Scoring { match_score: 1023, mismatch_penalty: 1023, transition_penalty: 511, n_penalty: 100 },
-            Scoring { match_score: 4, mismatch_penalty: 5, transition_penalty: 0, n_penalty: 1 },
-            Scoring { match_score: 1, mismatch_penalty: 0, transition_penalty: 0, n_penalty: 0 },
-            Scoring { match_score: 3, mismatch_penalty: 10, transition_penalty: 4, n_penalty: 0 },
-            Scoring { match_score: 4, mismatch_penalty: 5, transition_penalty: 1, n_penalty: 1_000_000 },
-            Scoring { match_score: 5, mismatch_penalty: 2, transition_penalty: 7, n_penalty: 2 },
-            Scoring { match_score: 8, mismatch_penalty: 8, transition_penalty: 8, n_penalty: 2 },
-            Scoring { match_score: 1024, mismatch_penalty: 1024, transition_penalty: 500, n_penalty: 1 },
+            Scoring { match_score: 4, mismatch_penalty: 5, transition_penalty: 1, n_penalty: 1, xdrop: None },
+            Scoring { match_score: 4, mismatch_penalty: 6, transition_penalty: 2, n_penalty: 1, xdrop: None },
+            Scoring { match_score: 1023, mismatch_penalty: 1023, transition_penalty: 511, n_penalty: 100, xdrop: None },
+            Scoring { match_score: 4, mismatch_penalty: 5, transition_penalty: 0, n_penalty: 1, xdrop: None },
+            Scoring { match_score: 1, mismatch_penalty: 0, transition_penalty: 0, n_penalty: 0, xdrop: None },
+            Scoring { match_score: 3, mismatch_penalty: 10, transition_penalty: 4, n_penalty: 0, xdrop: None },
+            Scoring { match_score: 4, mismatch_penalty: 5, transition_penalty: 1, n_penalty: 1_000_000, xdrop: None },
+            Scoring { match_score: 5, mismatch_penalty: 2, transition_penalty: 7, n_penalty: 2, xdrop: None },
+            Scoring { match_score: 8, mismatch_penalty: 8, transition_penalty: 8, n_penalty: 2, xdrop: None },
+            Scoring { match_score: 1024, mismatch_penalty: 1024, transition_penalty: 500, n_penalty: 1, xdrop: None },
         ];
         let wls = [1usize, 4, 8, 12, 16, 18, 24, 32];
         let alphabet = *b"ACGTacgt";
@@ -5384,9 +5478,9 @@ mod tests {
     #[test]
     fn weighted_byte_step_lut_matches_scalar_all_256_entries() {
         let scorings = [
-            Scoring { match_score: 4, mismatch_penalty: 5, transition_penalty: 1, n_penalty: 1 },
-            Scoring { match_score: 1023, mismatch_penalty: 1023, transition_penalty: 511, n_penalty: 100 },
-            Scoring { match_score: 4, mismatch_penalty: 5, transition_penalty: 0, n_penalty: 1 },
+            Scoring { match_score: 4, mismatch_penalty: 5, transition_penalty: 1, n_penalty: 1, xdrop: None },
+            Scoring { match_score: 1023, mismatch_penalty: 1023, transition_penalty: 511, n_penalty: 100, xdrop: None },
+            Scoring { match_score: 4, mismatch_penalty: 5, transition_penalty: 0, n_penalty: 1, xdrop: None },
             Scoring::default(),
         ];
         for scoring in scorings {
@@ -5429,10 +5523,10 @@ mod tests {
     #[test]
     fn weighted_2bit_corner_cases_n_runs_sep_iupac_rem_zero() {
         let scorings = [
-            Scoring { match_score: 4, mismatch_penalty: 5, transition_penalty: 1, n_penalty: 1 },
-            Scoring { match_score: 4, mismatch_penalty: 5, transition_penalty: 1, n_penalty: 0 },
-            Scoring { match_score: 4, mismatch_penalty: 5, transition_penalty: 1, n_penalty: 1_000_000 },
-            Scoring { match_score: 1023, mismatch_penalty: 1023, transition_penalty: 511, n_penalty: 100 },
+            Scoring { match_score: 4, mismatch_penalty: 5, transition_penalty: 1, n_penalty: 1, xdrop: None },
+            Scoring { match_score: 4, mismatch_penalty: 5, transition_penalty: 1, n_penalty: 0, xdrop: None },
+            Scoring { match_score: 4, mismatch_penalty: 5, transition_penalty: 1, n_penalty: 1_000_000, xdrop: None },
+            Scoring { match_score: 1023, mismatch_penalty: 1023, transition_penalty: 511, n_penalty: 100, xdrop: None },
         ];
         let check = |gx: &Genome, gy: &Genome, px: u64, py: u64, wl: u64, sc: Scoring| {
             let si = wl;
@@ -5519,9 +5613,9 @@ mod tests {
         ];
         let scorings = [
             Scoring::default(),
-            Scoring { match_score: 4, mismatch_penalty: 5, transition_penalty: 1, n_penalty: 1 },
-            Scoring { match_score: 4, mismatch_penalty: 4, transition_penalty: 2, n_penalty: 1 },
-            Scoring { match_score: 8, mismatch_penalty: 8, transition_penalty: 8, n_penalty: 2 },
+            Scoring { match_score: 4, mismatch_penalty: 5, transition_penalty: 1, n_penalty: 1, xdrop: None },
+            Scoring { match_score: 4, mismatch_penalty: 4, transition_penalty: 2, n_penalty: 1, xdrop: None },
+            Scoring { match_score: 8, mismatch_penalty: 8, transition_penalty: 8, n_penalty: 2, xdrop: None },
         ];
         let alphabet = *b"ACGT";
         let mut rng = 0x55AA_33CC_77EE_1199u64;
@@ -5845,9 +5939,9 @@ mod tests {
         let wls = [1usize, 8, 12, 16, 18, 20, 24, 32];
         let scorings = [
             Scoring::default(),
-            Scoring { match_score: 4, mismatch_penalty: 5, transition_penalty: 1, n_penalty: 1 },
-            Scoring { match_score: 1023, mismatch_penalty: 1023, transition_penalty: 511, n_penalty: 10 },
-            Scoring { match_score: 4, mismatch_penalty: 8, transition_penalty: 2, n_penalty: 0 },
+            Scoring { match_score: 4, mismatch_penalty: 5, transition_penalty: 1, n_penalty: 1, xdrop: None },
+            Scoring { match_score: 1023, mismatch_penalty: 1023, transition_penalty: 511, n_penalty: 10, xdrop: None },
+            Scoring { match_score: 4, mismatch_penalty: 8, transition_penalty: 2, n_penalty: 0, xdrop: None },
         ];
         let alphabet = *b"ACGT";
         let mut rng = 0x9988_7766_5544_3322u64;
@@ -5905,5 +5999,126 @@ mod tests {
             assert_eq!(got_nolut, exp, "no-LUT mismatch trial={trial} wl={wl} scoring={scoring:?}");
             assert_eq!(got_swar, exp, "SWAR mismatch trial={trial} wl={wl} scoring={scoring:?}");
         }
+    }
+
+    #[test]
+    fn xdrop_weighted_2bit_matches_scalar_oracle_2000_trials() {
+        let scorings = [
+            Scoring { match_score: 4, mismatch_penalty: 4, transition_penalty: 4, n_penalty: 1, xdrop: Some(0) },
+            Scoring { match_score: 4, mismatch_penalty: 4, transition_penalty: 4, n_penalty: 1, xdrop: Some(16) },
+            Scoring { match_score: 4, mismatch_penalty: 4, transition_penalty: 4, n_penalty: 1, xdrop: Some(400) },
+            Scoring { match_score: 4, mismatch_penalty: 5, transition_penalty: 1, n_penalty: 1, xdrop: Some(24) },
+            Scoring { match_score: 4, mismatch_penalty: 5, transition_penalty: 1, n_penalty: 0, xdrop: Some(32) },
+            Scoring { match_score: 4, mismatch_penalty: 5, transition_penalty: 1, n_penalty: 10, xdrop: Some(128) },
+        ];
+        let alphabet = *b"ACGT";
+        let mut rng = 0x1357_2468_ABCD_EF01u64;
+        let mut next = || {
+            rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            rng >> 32
+        };
+        for trial in 0..2_000usize {
+            let sc = scorings[trial % scorings.len()];
+            assert!(!sc.is_default_gecko());
+            assert!(sc.is_2bit_fast());
+            assert!(WeightedByteStepLut::for_weighted(sc).is_none());
+
+            let wl = [8u64, 12, 16][(trial / scorings.len()) % 3];
+            let len = 420usize;
+            let mut sx = vec![b'A'; len];
+            let mut sy = vec![b'A'; len];
+            let mm_pct = (next() as usize) % 60;
+            for i in 0..len {
+                let b = alphabet[(next() as usize) % 4];
+                sx[i] = b;
+                sy[i] = if (next() as usize) % 100 < mm_pct {
+                    alphabet[(next() as usize) % 4]
+                } else {
+                    b
+                };
+            }
+            let pos = 120 + ((next() as usize) % 80);
+            sy[pos..(pos + wl as usize)].copy_from_slice(&sx[pos..(pos + wl as usize)]);
+            if (next() & 3) == 0 {
+                let p = (next() as usize) % (len - 20);
+                let n = 1 + (next() as usize) % 18;
+                sx[p..p + n].fill(b'N');
+            }
+            if (next() & 7) == 0 {
+                let p = (next() as usize) % len;
+                if !(pos..pos + wl as usize).contains(&p) {
+                    sy[p] = if (next() & 1) == 0 { b'R' } else { SEQ_SEP };
+                }
+            }
+            let gx = Genome::from_records("x", [("x0", sx.as_slice())]);
+            let gy = Genome::from_records("y", [("y0", sy.as_slice())]);
+            let si = wl;
+            let ss = wl as i64 * sc.match_score;
+
+            let fs = extend_forward_scalar(&gx.seq, &gy.seq, pos as u64, pos as u64, wl, si, ss, sc);
+            let bs = extend_backward_scalar(&gx.seq, &gy.seq, pos as u64, pos as u64, fs, sc);
+            let fw = extend_forward_2bit_weighted_portable(&gx.seq, &gy.seq, pos as u64, pos as u64, wl, si, ss, sc);
+            let bw = extend_backward_2bit_weighted_portable(&gx.seq, &gy.seq, pos as u64, pos as u64, fw, sc);
+            assert_eq!(fw, fs, "forward xdrop mismatch trial={trial} sc={sc:?}");
+            assert_eq!(bw, bs, "backward xdrop mismatch trial={trial} sc={sc:?}");
+        }
+    }
+
+    #[test]
+    fn xdrop_recovers_all_three_blocks_of_balanced_inversion() {
+        use crate::pipeline::{CompareConfig, compare_genomes};
+        use crate::synteny::{SyntenyConfig, chain_synteny};
+
+        let alphabet = *b"ACGT";
+        let mut rng = 0xDEAD_BEEF_CAFE_1234u64;
+        let mut ref_seq = vec![0u8; 30_000];
+        for b in &mut ref_seq {
+            rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            *b = alphabet[((rng >> 32) & 3) as usize];
+        }
+        // Balanced inversion A (12 kb) + rc(B) (6 kb) + C (12 kb):
+        // Since min(|A|, |C|) = 12 kb > |B|/2 = 3 kb, legacy no-xdrop bridges A across rc(B) into C!
+        let mut alt_seq = ref_seq.clone();
+        let inv_start = 12_000usize;
+        let inv_end = 18_000usize;
+        for i in 0..(inv_end - inv_start) {
+            alt_seq[inv_start + i] = match ref_seq[inv_end - 1 - i] {
+                b'A' => b'T',
+                b'T' => b'A',
+                b'C' => b'G',
+                b'G' => b'C',
+                x => x,
+            };
+        }
+        let g_alt = Genome::from_records("alt", [("chr_alt", alt_seq.as_slice())]);
+        let g_ref = Genome::from_records("ref", [("chr_ref", ref_seq.as_slice())]);
+
+        let cfg = CompareConfig {
+            word_length: 16,
+            min_length: 100,
+            min_similarity: 70.0,
+            freq_limit: 1000,
+            soft_mask: false,
+            compare_reverse: true,
+            scoring: Scoring {
+                xdrop: Some(400),
+                ..Scoring::default()
+            },
+            ..Default::default()
+        };
+        let res = compare_genomes(&g_alt, &g_ref, &cfg, None).unwrap();
+        let syn = chain_synteny(&res.fragments, &g_alt, &g_ref, &SyntenyConfig::default());
+        let prim: Vec<_> = syn.blocks.iter().filter(|b| b.is_primary).collect();
+        assert_eq!(
+            prim.len(),
+            3,
+            "xdrop=400 must recover all 3 primary blocks [+, -, +] on balanced inversion, got {prim:?}"
+        );
+        assert_eq!(prim[0].strand, '+');
+        assert_eq!(prim[1].strand, '-');
+        assert_eq!(prim[2].strand, '+');
+        assert!(prim[0].q_start <= 10 && prim[0].q_end >= 11_990);
+        assert!(prim[1].q_start <= 12_010 && prim[1].q_end >= 17_990);
+        assert!(prim[2].q_start <= 18_010 && prim[2].q_end >= 29_990);
     }
 }

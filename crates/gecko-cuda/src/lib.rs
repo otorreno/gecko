@@ -588,8 +588,10 @@ mod ffi {
         pub seeding_mode: u8,
         pub max_transitions: u8,
         pub transition_penalty: i32,
+        pub xdrop: i32,
+        pub _pad_xdrop: u32,
     }
-    const _: () = assert!(std::mem::size_of::<GeckoCudaConfig>() == 48);
+    const _: () = assert!(std::mem::size_of::<GeckoCudaConfig>() == 56);
 
     impl GeckoCudaConfig {
         fn from_compare_config(config: &CompareConfig, min_len: u64) -> Self {
@@ -608,6 +610,11 @@ mod ffi {
                 seeding_mode: seeding_mode_to_u8(config.seeding_mode),
                 max_transitions: config.max_transitions,
                 transition_penalty: config.scoring.transition_penalty as i32,
+                xdrop: config
+                    .scoring
+                    .xdrop
+                    .map_or(-1, |x| x.clamp(0, i32::MAX as i64) as i32),
+                _pad_xdrop: 0,
             }
         }
     }
@@ -3361,7 +3368,7 @@ int main() {
     assert(bm[5] == 0U);
 
     // W3-M4 C-ABI layout & minimizer param parity checks
-    static_assert(sizeof(GeckoCudaConfig) == 48, "48B config");
+    static_assert(sizeof(GeckoCudaConfig) == 56, "56B config");
     static_assert(sizeof(GeckoCudaResult) == 56, "56B result");
     static_assert(sizeof(GeckoCudaScratchPoolStats) == 48, "48B pool stats");
     for (int wl = 4; wl <= 34; wl++) {

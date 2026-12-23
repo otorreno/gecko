@@ -1365,6 +1365,7 @@ static int run_query_and_extend_impl(
     int mismatch_penalty = cfg->mismatch_penalty;
     int transition_penalty = cfg->transition_penalty;
     int n_penalty = cfg->n_penalty;
+    int xdrop = cfg->xdrop;
     uint32_t two_hit_window = cfg->two_hit_window;
     uint8_t max_transitions = cfg->max_transitions;
 
@@ -1526,6 +1527,7 @@ static int run_query_and_extend_impl(
         : (h->is_spaced ? (gecko_popcount64(h->seed_mask) / 2U) : (uint32_t)h->wl);
     const char *env_pr = getenv("GECKO_CUDA_PREREJECT");
     bool prereject_active = (env_pr != nullptr && env_pr[0] == '1')
+                         && (xdrop < 0)
                          && (h->num_slabs == 1U)
                          && h->idx.is_direct_csr
                          && (h->is_spaced || max_transitions > 0U)
@@ -1625,7 +1627,7 @@ static int run_query_and_extend_impl(
             bool frag_overflow = false;
             uint32_t n_frags = gpu_extend_tile_two_tier(
                 tile_sorted_hits, n_hits, key_layout, viewX, viewY, viewY_rc,
-                h->wl, /*seed_flags=*/2U, min_len, sim_th, match_score, mismatch_penalty, transition_penalty, n_penalty,
+                h->wl, /*seed_flags=*/2U, min_len, sim_th, match_score, mismatch_penalty, transition_penalty, n_penalty, xdrop,
                 tile_long_seeds, d_long_count, hits_cap, scratch.d_cub_temp, scratch.cub_temp_cap,
                 d_out_frags, d_frag_count, frags_cap, frag_overflow, use_wide_coords, &prof, stream);
             if (frag_overflow && tlen > 1ULL) {
@@ -1773,7 +1775,7 @@ static int run_query_and_extend_impl(
                 uint32_t n_hits = gpu_query_tile_left_maximal(
                     viewX, viewY, viewY_rc, *active_idx,
                     h->wl, h->seed_mask, h->compare_reverse, two_hit_window, max_transitions,
-                    min_len, sim_th, match_score, mismatch_penalty, transition_penalty,
+                    min_len, sim_th, match_score, mismatch_penalty, transition_penalty, xdrop,
                     tile_start, tile_end, key_layout,
                     l2_cache_budget, run_mode,
                     d_stats_buf,
@@ -1830,7 +1832,7 @@ static int run_query_and_extend_impl(
                 uint32_t seed_flags = (inexact_seed ? 1U : 0U) | (sp_pref_nonneg ? 2U : 0U);
                 uint32_t n_frags = gpu_extend_tile_two_tier(
                     tile_sorted_hits, n_hits, key_layout, viewX, viewY, viewY_rc,
-                    h->wl, seed_flags, min_len, sim_th, match_score, mismatch_penalty, transition_penalty, n_penalty,
+                    h->wl, seed_flags, min_len, sim_th, match_score, mismatch_penalty, transition_penalty, n_penalty, xdrop,
                     tile_long_seeds, d_long_count, hits_cap, scratch.d_cub_temp, scratch.cub_temp_cap,
                     d_out_frags, d_frag_count, frags_cap, frag_overflow, use_wide_coords, &prof, stream);
                 if (frag_overflow && tlen > 1ULL) {

@@ -8,10 +8,10 @@ use gecko_core::formats::modern::resolve_local_coords;
 use gecko_core::{
     BatchQueryResult, CoSyntenyConfig, CoSyntenyTensors, CompareConfig, CompareResult,
     CoordinateMap, GeckoError, Genome, PreparedReference, Scoring, SeedingMode, SpacedSeed,
-    SpeciesRegistry, StructuralEvent, SyntenyBlock, SyntenyConfig,
-    build_multi_species_genome_from_records, chain_synteny, chain_synteny_by_species,
-    compare_genomes_with_coverage, compute_co_synteny_tensors, compute_diamond_insulation,
-    load_multi_species_genome_from_fastas, summarize_contact_rupture,
+    SpeciesRegistry, StructuralEvent, SyntenyBlock, SyntenyConfig, TargetWindowSpec,
+    WarpAggregation, build_multi_species_genome_from_records, chain_synteny,
+    chain_synteny_by_species, compare_genomes_with_coverage, compute_co_synteny_tensors,
+    compute_diamond_insulation, load_multi_species_genome_from_fastas, summarize_contact_rupture,
 };
 use numpy::{
     IntoPyArray, PyArray1, PyArray2, PyArrayMethods, PyReadonlyArray1, PyReadonlyArray2,
@@ -193,6 +193,7 @@ fn build_compare_config(
     two_hit: Option<u32>,
     memory_budget: usize,
     seeding: &str,
+    xdrop: Option<i64>,
 ) -> PyResult<CompareConfig> {
     let sp = match spaced_seed {
         Some(spec) => Some(SpacedSeed::parse(spec).map_err(to_py_err)?),
@@ -213,6 +214,7 @@ fn build_compare_config(
     if let Some(tp) = transition_penalty {
         scoring.transition_penalty = tp;
     }
+    scoring.xdrop = xdrop;
     let cfg = CompareConfig {
         min_length,
         min_similarity,
@@ -344,6 +346,35 @@ fn tensors_to_pydict<'py>(py: Python<'py>, t: CoSyntenyTensors) -> PyResult<Boun
     Ok(d)
 }
 
+fn parse_warp_agg(s: &str) -> PyResult<WarpAggregation> {
+    match s.to_ascii_lowercase().as_str() {
+        "mean" => Ok(WarpAggregation::Mean),
+        "sum" => Ok(WarpAggregation::Sum),
+        "max" => Ok(WarpAggregation::Max),
+        other => Err(PyValueError::new_err(format!(
+            "invalid warp aggregation '{other}' (expected 'mean', 'sum', or 'max')"
+        ))),
+    }
+}
+
+fn parse_target_windows(windows: &Bound<'_, PyAny>) -> PyResult<Vec<TargetWindowSpec>> {
+    let mut specs = Vec::new();
+    for item in windows.try_iter()? {
+        let item = item?;
+        if item.len()? != 3 {
+            return Err(PyValueError::new_err(
+                "each target window must be a 3-tuple (seq_y, t_win_start, t_num_bins)",
+            ));
+        }
+        specs.push(TargetWindowSpec {
+            seq_y: item.get_item(0)?.extract()?,
+            t_win_start: item.get_item(1)?.extract()?,
+            t_num_bins: item.get_item(2)?.extract()?,
+        });
+    }
+    Ok(specs)
+}
+
 /// Native piecewise linear coordinate warper for projecting 1D genomic tracks and 2D chromatin
 /// contact maps across structural rearrangements.
 #[pyclass(name = "CoordinateWarper")]
@@ -393,8 +424,42 @@ impl PyCoordinateWarper {
         m.into_pyarray(py)
     }
 
+    /// Map `q_num_bins` bin centers across multiple target chromosomes/windows
+    /// `[(seq_y, t_win_start, t_num_bins), ...]`, preserving translocation partner arms.
+    /// Returns dict with `window_idx`, `local_bin`, `global_bin` (`i32`), and `strand` (`u8`).
+    fn map_bins_multi<'py>(
+        &self,
+        py: Python<'py>,
+        q_num_bins: usize,
+        q_win_start: u64,
+        bin_size: u64,
+        windows: &Bound<'_, PyAny>,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        let specs = parse_target_windows(windows)?;
+        let mapped = self
+            .inner
+            .map_bins_multi(q_num_bins, q_win_start, bin_size, &specs);
+        let mut window_idx = Vec::with_capacity(mapped.len());
+        let mut local_bin = Vec::with_capacity(mapped.len());
+        let mut global_bin = Vec::with_capacity(mapped.len());
+        let mut strand = Vec::with_capacity(mapped.len());
+        for m in mapped {
+            window_idx.push(m.window_idx);
+            local_bin.push(m.local_bin);
+            global_bin.push(m.global_bin);
+            strand.push(m.strand as u8);
+        }
+        let d = PyDict::new(py);
+        d.set_item("window_idx", window_idx.into_pyarray(py))?;
+        d.set_item("local_bin", local_bin.into_pyarray(py))?;
+        d.set_item("global_bin", global_bin.into_pyarray(py))?;
+        d.set_item("strand", strand.into_pyarray(py))?;
+        Ok(d)
+    }
+
     /// Warp a 1D float32 track from query coordinates into target coordinates.
-    /// Returns `(warped_1d, mapped_mask_u8)`.
+    /// Supports `agg` in `{"mean", "sum", "max"}`. Returns `(warped_1d, mapped_mask_u8)`.
+    #[pyo3(signature = (q_track, q_win_start, bin_size, t_seq, t_win_start, t_num_bins, agg="mean"))]
     #[allow(clippy::too_many_arguments, clippy::type_complexity)]
     fn warp_1d_track<'py>(
         &self,
@@ -405,16 +470,86 @@ impl PyCoordinateWarper {
         t_seq: u64,
         t_win_start: u64,
         t_num_bins: usize,
+        agg: &str,
     ) -> PyResult<(Bound<'py, PyArray1<f32>>, Bound<'py, PyArray1<u8>>)> {
+        let agg_mode = parse_warp_agg(agg)?;
         let slice = q_track.as_slice().map_err(to_py_err)?;
-        let (warped, mask) =
-            self.inner
-                .warp_1d_track(slice, q_win_start, bin_size, t_seq, t_win_start, t_num_bins);
+        let (warped, mask, _) = self.inner.warp_1d_track_with_agg(
+            slice,
+            q_win_start,
+            bin_size,
+            t_seq,
+            t_win_start,
+            t_num_bins,
+            agg_mode,
+        );
         Ok((warped.into_pyarray(py), mask.into_pyarray(py)))
     }
 
+    /// Warp paired stranded (`+` / `-`) 1D float32 tracks from query coordinates into target
+    /// coordinates, automatically swapping `+ <-> -` across inverted (`'-'`) synteny blocks and
+    /// returning `(t_plus, t_minus, mapped_mask_u8, copy_multiplicity_u32)`.
+    #[pyo3(signature = (
+        q_plus,
+        q_minus,
+        q_win_start,
+        bin_size,
+        t_seq,
+        t_win_start,
+        t_num_bins,
+        agg="mean",
+        minus_bp_roll=false
+    ))]
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    fn warp_stranded_1d_tracks<'py>(
+        &self,
+        py: Python<'py>,
+        q_plus: PyReadonlyArray1<'py, f32>,
+        q_minus: PyReadonlyArray1<'py, f32>,
+        q_win_start: u64,
+        bin_size: u64,
+        t_seq: u64,
+        t_win_start: u64,
+        t_num_bins: usize,
+        agg: &str,
+        minus_bp_roll: bool,
+    ) -> PyResult<(
+        Bound<'py, PyArray1<f32>>,
+        Bound<'py, PyArray1<f32>>,
+        Bound<'py, PyArray1<u8>>,
+        Bound<'py, PyArray1<u32>>,
+    )> {
+        let agg_mode = parse_warp_agg(agg)?;
+        let p_slice = q_plus.as_slice().map_err(to_py_err)?;
+        let m_slice = q_minus.as_slice().map_err(to_py_err)?;
+        if p_slice.len() != m_slice.len() {
+            return Err(PyValueError::new_err(
+                "q_plus and q_minus must have identical lengths",
+            ));
+        }
+        let (tp, tm, mask, mult) = self.inner.warp_stranded_1d_tracks(
+            p_slice,
+            m_slice,
+            q_win_start,
+            bin_size,
+            t_seq,
+            t_win_start,
+            t_num_bins,
+            agg_mode,
+            minus_bp_roll,
+        );
+        Ok((
+            tp.into_pyarray(py),
+            tm.into_pyarray(py),
+            mask.into_pyarray(py),
+            mult.into_pyarray(py),
+        ))
+    }
+
     /// Warp a square 2D float32 contact map `(q_n, q_n)` from rearranged query coordinates into
-    /// target coordinates `(t_n, t_n)`. Returns `(warped_2d, mapped_mask_2d, q_to_t_bin)`.
+    /// target coordinates `(t_n, t_n)`. Supports `agg` in `{"mean", "sum", "max"}`.
+    /// Returns `(warped_2d, mapped_mask_2d, q_to_t_bin)`.
+    #[pyo3(signature = (q_contact, q_win_start, bin_size, t_seq, t_win_start, t_n, agg="mean"))]
     #[allow(clippy::too_many_arguments, clippy::type_complexity)]
     fn warp_2d_contact_map<'py>(
         &self,
@@ -425,11 +560,13 @@ impl PyCoordinateWarper {
         t_seq: u64,
         t_win_start: u64,
         t_n: usize,
+        agg: &str,
     ) -> PyResult<(
         Bound<'py, PyArray2<f32>>,
         Bound<'py, PyArray2<u8>>,
         Bound<'py, PyArray1<i32>>,
     )> {
+        let agg_mode = parse_warp_agg(agg)?;
         let shape = q_contact.shape();
         if shape.len() != 2 || shape[0] != shape[1] {
             return Err(PyValueError::new_err(
@@ -438,7 +575,7 @@ impl PyCoordinateWarper {
         }
         let q_n = shape[0];
         let slice = q_contact.as_slice().map_err(to_py_err)?;
-        let (warped, mask, bin_map) = self.inner.warp_2d_contact_map(
+        let (warped, mask, _, bin_map) = self.inner.warp_2d_contact_map_with_agg(
             slice,
             q_n,
             q_win_start,
@@ -446,6 +583,7 @@ impl PyCoordinateWarper {
             t_seq,
             t_win_start,
             t_n,
+            agg_mode,
         );
         let w2 = PyArray1::from_vec(py, warped)
             .reshape([t_n, t_n])
@@ -454,6 +592,75 @@ impl PyCoordinateWarper {
             .reshape([t_n, t_n])
             .map_err(to_py_err)?;
         Ok((w2, m2, bin_map.into_pyarray(py)))
+    }
+
+    /// Warp a square 2D float32 contact map `(q_n, q_n)` across multiple target chromosomes/windows
+    /// `[(seq_y, t_win_start, t_num_bins), ...]`, preserving both cis and trans contacts.
+    /// Returns dict with `warped`, `mapped_mask`, `multiplicity`, `window_idx`, `local_bin`,
+    /// `global_bin`, and `strand`.
+    #[pyo3(signature = (q_contact, q_win_start, bin_size, windows, agg="mean"))]
+    fn warp_2d_contact_map_multi<'py>(
+        &self,
+        py: Python<'py>,
+        q_contact: PyReadonlyArray2<'py, f32>,
+        q_win_start: u64,
+        bin_size: u64,
+        windows: &Bound<'_, PyAny>,
+        agg: &str,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        let agg_mode = parse_warp_agg(agg)?;
+        let specs = parse_target_windows(windows)?;
+        let shape = q_contact.shape();
+        if shape.len() != 2 || shape[0] != shape[1] {
+            return Err(PyValueError::new_err(
+                "q_contact must be a square 2D float32 array (q_n, q_n)",
+            ));
+        }
+        let q_n = shape[0];
+        let slice = q_contact.as_slice().map_err(to_py_err)?;
+        let total_t: usize = specs.iter().map(|w| w.t_num_bins).sum();
+        let (warped, mask, mult, mapped) = self.inner.warp_2d_contact_map_multi(
+            slice,
+            q_n,
+            q_win_start,
+            bin_size,
+            &specs,
+            agg_mode,
+        );
+        let mut window_idx = Vec::with_capacity(mapped.len());
+        let mut local_bin = Vec::with_capacity(mapped.len());
+        let mut global_bin = Vec::with_capacity(mapped.len());
+        let mut strand = Vec::with_capacity(mapped.len());
+        for m in mapped {
+            window_idx.push(m.window_idx);
+            local_bin.push(m.local_bin);
+            global_bin.push(m.global_bin);
+            strand.push(m.strand as u8);
+        }
+        let d = PyDict::new(py);
+        d.set_item(
+            "warped",
+            PyArray1::from_vec(py, warped)
+                .reshape([total_t, total_t])
+                .map_err(to_py_err)?,
+        )?;
+        d.set_item(
+            "mapped_mask",
+            PyArray1::from_vec(py, mask)
+                .reshape([total_t, total_t])
+                .map_err(to_py_err)?,
+        )?;
+        d.set_item(
+            "multiplicity",
+            PyArray1::from_vec(py, mult)
+                .reshape([total_t, total_t])
+                .map_err(to_py_err)?,
+        )?;
+        d.set_item("window_idx", window_idx.into_pyarray(py))?;
+        d.set_item("local_bin", local_bin.into_pyarray(py))?;
+        d.set_item("global_bin", global_bin.into_pyarray(py))?;
+        d.set_item("strand", strand.into_pyarray(py))?;
+        Ok(d)
     }
 }
 
@@ -775,7 +982,8 @@ impl PyPreparedReference {
         memory_budget=2_147_483_648,
         seeding="auto",
         backend="auto",
-        allow_software_gpu=false
+        allow_software_gpu=false,
+        xdrop=None
     ))]
     #[allow(clippy::too_many_arguments)]
     fn from_species_records(
@@ -797,6 +1005,7 @@ impl PyPreparedReference {
         seeding: &str,
         backend: &str,
         allow_software_gpu: bool,
+        xdrop: Option<i64>,
     ) -> PyResult<Self> {
         let req = RequestedBackend::parse(backend)?;
         let cfg = build_compare_config(
@@ -813,6 +1022,7 @@ impl PyPreparedReference {
             two_hit,
             memory_budget,
             seeding,
+            xdrop,
         )?;
 
         let mut parsed: Vec<(String, String, Vec<u8>, f32)> = Vec::new();
@@ -870,7 +1080,8 @@ impl PyPreparedReference {
         memory_budget=2_147_483_648,
         seeding="auto",
         backend="auto",
-        allow_software_gpu=false
+        allow_software_gpu=false,
+        xdrop=None
     ))]
     #[allow(clippy::too_many_arguments)]
     fn from_species_fastas(
@@ -892,6 +1103,7 @@ impl PyPreparedReference {
         seeding: &str,
         backend: &str,
         allow_software_gpu: bool,
+        xdrop: Option<i64>,
     ) -> PyResult<Self> {
         let req = RequestedBackend::parse(backend)?;
         let cfg = build_compare_config(
@@ -908,6 +1120,7 @@ impl PyPreparedReference {
             two_hit,
             memory_budget,
             seeding,
+            xdrop,
         )?;
 
         let mut parsed: Vec<(String, PathBuf, f32)> = Vec::new();
@@ -1285,7 +1498,8 @@ impl PyPreparedReference {
     min_indel_bp=500,
     breakpoint_window_size=1_048_576,
     backend="auto",
-    allow_software_gpu=false
+    allow_software_gpu=false,
+    xdrop=400
 ))]
 #[allow(clippy::too_many_arguments)]
 fn compare_and_chain<'py>(
@@ -1311,6 +1525,7 @@ fn compare_and_chain<'py>(
     breakpoint_window_size: u64,
     backend: &str,
     allow_software_gpu: bool,
+    xdrop: Option<i64>,
 ) -> PyResult<Bound<'py, PyDict>> {
     let req = RequestedBackend::parse(backend)?;
     let cmp_cfg = build_compare_config(
@@ -1327,6 +1542,7 @@ fn compare_and_chain<'py>(
         two_hit,
         2 * 1024 * 1024 * 1024,
         "auto",
+        xdrop,
     )?;
     let syn_cfg = SyntenyConfig {
         max_gap_x,

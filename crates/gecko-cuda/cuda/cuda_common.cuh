@@ -98,24 +98,26 @@ enum GeckoCudaSeedingMode : uint8_t {
 };
 
 /* Unified C-ABI config struct shared between Rust (lib.rs) and C++ (cuda_bridge.cu).
- * Strict 8-byte aligned 48-byte layout with zero implicit padding. */
+ * Strict 8-byte aligned 56-byte layout with zero implicit padding. */
 struct GeckoCudaConfig {
-    uint64_t seed_mask;        /* off  0: 0 for contiguous, else 2-bit spaced mask */
-    uint32_t freq_limit;       /* off  8: max ref occs per strand (0 = drop all, UINT32_MAX = unlimited) */
-    uint32_t min_len;          /* off 12: min HSP length in bp (used by query_and_extend) */
-    uint32_t two_hit_window;   /* off 16: 0 = disabled, > 0 = inclusive two-hit window bp */
-    float    sim_th;           /* off 20: min similarity % [0..100] */
-    int32_t  wl;               /* off 24: seed word length / span in [8..32] */
-    int32_t  match_score;      /* off 28: > 0 */
-    int32_t  mismatch_penalty; /* off 32: >= 0 */
-    int32_t  n_penalty;        /* off 36: >= 0 */
+    uint64_t seed_mask;          /* off  0: 0 for contiguous, else 2-bit spaced mask */
+    uint32_t freq_limit;         /* off  8: max ref occs per strand (0 = drop all, UINT32_MAX = unlimited) */
+    uint32_t min_len;            /* off 12: min HSP length in bp (used by query_and_extend) */
+    uint32_t two_hit_window;     /* off 16: 0 = disabled, > 0 = inclusive two-hit window bp */
+    float    sim_th;             /* off 20: min similarity % [0..100] */
+    int32_t  wl;                 /* off 24: seed word length / span in [8..32] */
+    int32_t  match_score;        /* off 28: > 0 */
+    int32_t  mismatch_penalty;   /* off 32: >= 0 */
+    int32_t  n_penalty;          /* off 36: >= 0 */
     uint8_t  soft_mask;          /* off 40: 0 or 1 */
     uint8_t  compare_reverse;    /* off 41: 0 or 1 */
     uint8_t  seeding_mode;       /* off 42: 0=Exact, 1=Minimizer, 2=Auto */
     uint8_t  max_transitions;    /* off 43: 0 = exact seed, 1 = 1-transition-tolerant seed */
     int32_t  transition_penalty; /* off 44: >= 0 (defaults to mismatch_penalty) */
+    int32_t  xdrop;              /* off 48: < 0 = disabled (legacy fscore < 0), >= 0 = max drop from peak */
+    uint32_t _pad_xdrop;         /* off 52: explicit tail pad to 8-byte alignment */
 };
-static_assert(sizeof(GeckoCudaConfig) == 48, "GeckoCudaConfig must be exactly 48 bytes");
+static_assert(sizeof(GeckoCudaConfig) == 56, "GeckoCudaConfig must be exactly 56 bytes");
 
 /* Persistent CudaScratchPool telemetry counters (48 bytes, zero implicit padding) */
 struct GeckoCudaScratchPoolStats {
@@ -2148,6 +2150,7 @@ uint32_t gpu_query_tile_left_maximal(
     int match_score,
     int mismatch_penalty,
     int transition_penalty,
+    int xdrop,
     uint64_t tile_start,
     uint64_t tile_end,
     HitKeyLayout key_layout,
@@ -2242,6 +2245,7 @@ uint32_t gpu_extend_tile_two_tier(
     int mismatch_penalty,
     int transition_penalty,
     int n_penalty,
+    int xdrop,
     uint64_t *d_long_seeds,
     uint32_t *d_long_count,
     uint32_t hits_cap,

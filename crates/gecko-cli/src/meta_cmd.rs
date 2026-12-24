@@ -173,6 +173,11 @@ pub struct MetaArgs {
     #[arg(long, num_args = 0..=1, default_missing_value = "40", value_name = "WINDOW")]
     pub two_hit: Option<u32>,
 
+    /// Maximum transitions (A<->G, C<->T) tolerated inside a seed hit (0 = exact [default, zero
+    /// overhead]; 1 = LASTZ/KegAlign T=1 transition-tolerant seed probing for divergent strains).
+    #[arg(long, default_value_t = 0, value_parser = clap::value_parser!(u8).range(0..=1))]
+    pub transitions: u8,
+
     /// Skip reference k-mers occurring more than this many times per strand.
     #[arg(long, default_value_t = 1000)]
     pub freq_limit: u64,
@@ -218,9 +223,13 @@ pub struct MetaArgs {
     #[arg(long, default_value_t = 4)]
     pub match_score: i64,
 
-    /// Mismatch penalty (positive integer subtracted on mismatch).
+    /// Mismatch / transversion penalty (positive integer subtracted on mismatch).
     #[arg(long, default_value_t = 4)]
     pub mismatch_penalty: i64,
+
+    /// Optional purine/pyrimidine transition (A<->G, C<->T) penalty (defaults to --mismatch-penalty).
+    #[arg(long)]
+    pub transition_penalty: Option<i64>,
 
     /// Penalty for aligning an 'N' or ambiguous base.
     #[arg(long, default_value_t = 1)]
@@ -279,10 +288,12 @@ pub fn run_meta(args: MetaArgs) -> Result<()> {
             scoring: Scoring {
                 match_score: args.match_score,
                 mismatch_penalty: args.mismatch_penalty,
+                transition_penalty: args.transition_penalty.unwrap_or(args.mismatch_penalty),
                 n_penalty: args.n_penalty,
             },
             seeding_mode: args.seeding.into(),
             two_hit_window: args.two_hit,
+            max_transitions: args.transitions,
             collect_coverage,
         },
         min_read_coverage: args.min_read_cov,
@@ -325,10 +336,13 @@ pub fn run_meta(args: MetaArgs) -> Result<()> {
     let mut sample_results: Vec<MetaSampleResult> = Vec::with_capacity(read_files.len());
 
     // 3. Stream ALL metagenome samples in bounded batches through the prepared reference session.
-    //    A single persistent producer thread continuously decompresses and 2-bit-packs batches
-    //    across sample boundaries into a bounded `sync_channel(1)` while the main thread runs
-    //    GPU/CPU alignment, accumulation, and output writing — eliminating both intra-sample
-    //    and inter-sample cold-start stalls while capping in-flight RAM to <= 3 small batches.
+    //    - Producer thread continuously decompresses and 2-bit-packs batches across sample
+    //      boundaries into a bounded `sync_channel(1)`.
+    //    - On CUDA, a dedicated 3-stage pipeline overlaps Reader || GPU `query_raw` || Host
+    //      `finalize` + `ingest_batch` + output writing so the GPU never stalls waiting on
+    //      host fragment dedup or abundance aggregation.
+    //    - On CPU/WGPU, a 2-stage pipeline overlaps Reader || Main thread without extra worker
+    //      thread contention.
     enum StreamEvent {
         Batch {
             sample_idx: usize,
@@ -338,6 +352,68 @@ pub fn run_meta(args: MetaArgs) -> Result<()> {
             sample_idx: usize,
         },
     }
+
+    let finish_sample = |sample_idx: usize,
+                         active: &mut Option<(usize, Instant, MetaSampleAccumulator, f64)>,
+                         next_sample_start: &mut Instant,
+                         sample_results: &mut Vec<MetaSampleResult>|
+     -> Result<()> {
+        let read_path = &read_files[sample_idx];
+        let (_, t_sample, acc, query_secs) = active.take().unwrap_or_else(|| {
+            let sample_name = file_stem_name(read_path);
+            (
+                sample_idx,
+                *next_sample_start,
+                MetaSampleAccumulator::new(&sample_name, &meta_ref),
+                0.0f64,
+            )
+        });
+
+        let res = acc.finish(&meta_ref);
+        let sample_s = t_sample.elapsed().as_secs_f64();
+        let reads_per_s = if sample_s > 0.0 {
+            (res.reads_analyzed as f64) / sample_s
+        } else {
+            0.0
+        };
+        let mapped_pct = if res.reads_analyzed > 0 {
+            (res.mapped_reads as f64) * 100.0 / (res.reads_analyzed as f64)
+        } else {
+            0.0
+        };
+        let detected_taxa = res
+            .profiles
+            .iter()
+            .filter(|p| p.assigned_reads > 0.0)
+            .count();
+
+        eprintln!(
+            "[metagecko] Sample '{}': {}/{} reads mapped ({:.2}%, unique={}, multi={}), {} taxa detected, {} batches | {:.3}s ({:.0} reads/s, compute={:.3}s)",
+            res.sample_name,
+            res.mapped_reads,
+            res.reads_analyzed,
+            mapped_pct,
+            res.unique_mapped_reads,
+            res.multi_mapped_reads,
+            detected_taxa,
+            res.batches_processed,
+            sample_s,
+            reads_per_s,
+            query_secs
+        );
+
+        write_sample_outputs(
+            &args.outdir,
+            read_path,
+            &meta_ref,
+            &res,
+            &meta_cfg,
+            &formats,
+        )?;
+        sample_results.push(res);
+        *next_sample_start = Instant::now();
+        Ok(())
+    };
 
     std::thread::scope(|scope| -> Result<()> {
         let (tx, rx) = std::sync::mpsc::sync_channel::<Result<StreamEvent>>(1);
@@ -391,81 +467,152 @@ pub fn run_meta(args: MetaArgs) -> Result<()> {
         let mut active: Option<(usize, Instant, MetaSampleAccumulator, f64)> = None;
         let mut next_sample_start = Instant::now();
 
-        for event_res in rx {
-            match event_res? {
-                StreamEvent::Batch { sample_idx, batch } => {
-                    let (_, _, acc, query_secs) = active.get_or_insert_with(|| {
-                        let sample_name = file_stem_name(&read_files[sample_idx]);
-                        (
-                            sample_idx,
-                            next_sample_start,
-                            MetaSampleAccumulator::new(&sample_name, &meta_ref),
-                            0.0f64,
-                        )
-                    });
-                    let t_q = Instant::now();
-                    let cmp = session.query_batch(&batch.genome, &meta_cfg.compare)?;
-                    *query_secs += t_q.elapsed().as_secs_f64();
-                    acc.ingest_batch(&batch, &meta_ref, cmp, &meta_cfg);
-                }
-                StreamEvent::SampleEnd { sample_idx } => {
-                    let read_path = &read_files[sample_idx];
-                    let (_, t_sample, acc, query_secs) = active.take().unwrap_or_else(|| {
-                        let sample_name = file_stem_name(read_path);
-                        (
-                            sample_idx,
-                            next_sample_start,
-                            MetaSampleAccumulator::new(&sample_name, &meta_ref),
-                            0.0f64,
-                        )
-                    });
-
-                    let res = acc.finish(&meta_ref);
-                    let sample_s = t_sample.elapsed().as_secs_f64();
-                    let reads_per_s = if sample_s > 0.0 {
-                        (res.reads_analyzed as f64) / sample_s
-                    } else {
-                        0.0
-                    };
-                    let mapped_pct = if res.reads_analyzed > 0 {
-                        (res.mapped_reads as f64) * 100.0 / (res.reads_analyzed as f64)
-                    } else {
-                        0.0
-                    };
-                    let detected_taxa = res
-                        .profiles
-                        .iter()
-                        .filter(|p| p.assigned_reads > 0.0)
-                        .count();
-
-                    eprintln!(
-                        "[metagecko] Sample '{}': {}/{} reads mapped ({:.2}%, unique={}, multi={}), {} taxa detected, {} batches | {:.3}s ({:.0} reads/s, compute={:.3}s)",
-                        res.sample_name,
-                        res.mapped_reads,
-                        res.reads_analyzed,
-                        mapped_pct,
-                        res.unique_mapped_reads,
-                        res.multi_mapped_reads,
-                        detected_taxa,
-                        res.batches_processed,
-                        sample_s,
-                        reads_per_s,
-                        query_secs
-                    );
-
-                    write_sample_outputs(
-                        &args.outdir,
-                        read_path,
-                        &meta_ref,
-                        &res,
-                        &meta_cfg,
-                        &formats,
-                    )?;
-                    sample_results.push(res);
-                    next_sample_start = Instant::now();
+        let run_2stage = |rx: std::sync::mpsc::Receiver<Result<StreamEvent>>,
+                          session: &mut PreparedRefSession<'_>,
+                          active: &mut Option<(usize, Instant, MetaSampleAccumulator, f64)>,
+                          next_sample_start: &mut Instant,
+                          sample_results: &mut Vec<MetaSampleResult>|
+         -> Result<()> {
+            for event_res in rx {
+                match event_res? {
+                    StreamEvent::Batch { sample_idx, batch } => {
+                        let (_, _, acc, query_secs) = active.get_or_insert_with(|| {
+                            let sample_name = file_stem_name(&read_files[sample_idx]);
+                            (
+                                sample_idx,
+                                *next_sample_start,
+                                MetaSampleAccumulator::new(&sample_name, &meta_ref),
+                                0.0f64,
+                            )
+                        });
+                        let t_q = Instant::now();
+                        let cmp = session.query_batch(&batch.genome, &meta_cfg.compare)?;
+                        *query_secs += t_q.elapsed().as_secs_f64();
+                        acc.ingest_batch(&batch, &meta_ref, cmp, &meta_cfg);
+                    }
+                    StreamEvent::SampleEnd { sample_idx } => {
+                        finish_sample(sample_idx, active, next_sample_start, sample_results)?;
+                    }
                 }
             }
+            Ok(())
+        };
+
+        #[cfg(feature = "cuda")]
+        match &mut session {
+            PreparedRefSession::Cuda {
+                session: cuda_ref, ..
+            } => {
+                enum GpuEvent {
+                    Batch {
+                        sample_idx: usize,
+                        batch: Box<gecko_core::seq::ReadBatch>,
+                        raw: gecko_cuda::RawCudaResult,
+                        gpu_secs: f64,
+                    },
+                    SampleEnd {
+                        sample_idx: usize,
+                    },
+                }
+
+                let cuda_ref = cuda_ref.as_mut();
+                let (tx_gpu, rx_gpu) = std::sync::mpsc::sync_channel::<Result<GpuEvent>>(1);
+                let cmp_cfg = &meta_cfg.compare;
+                let gpu_handle = scope.spawn(move || {
+                    for event_res in rx {
+                        match event_res {
+                            Ok(StreamEvent::Batch { sample_idx, batch }) => {
+                                let t_q = Instant::now();
+                                match cuda_ref.query_raw(&batch.genome, cmp_cfg) {
+                                    Ok(raw) => {
+                                        let gpu_secs = t_q.elapsed().as_secs_f64();
+                                        if tx_gpu
+                                            .send(Ok(GpuEvent::Batch {
+                                                sample_idx,
+                                                batch,
+                                                raw,
+                                                gpu_secs,
+                                            }))
+                                            .is_err()
+                                        {
+                                            return;
+                                        }
+                                    }
+                                    Err(e) => {
+                                        let _ = tx_gpu.send(Err(e.into()));
+                                        return;
+                                    }
+                                }
+                            }
+                            Ok(StreamEvent::SampleEnd { sample_idx }) => {
+                                if tx_gpu.send(Ok(GpuEvent::SampleEnd { sample_idx })).is_err() {
+                                    return;
+                                }
+                            }
+                            Err(e) => {
+                                let _ = tx_gpu.send(Err(e));
+                                return;
+                            }
+                        }
+                    }
+                });
+
+                for event_res in rx_gpu {
+                    match event_res? {
+                        GpuEvent::Batch {
+                            sample_idx,
+                            batch,
+                            raw,
+                            gpu_secs,
+                        } => {
+                            let (_, _, acc, query_secs) = active.get_or_insert_with(|| {
+                                let sample_name = file_stem_name(&read_files[sample_idx]);
+                                (
+                                    sample_idx,
+                                    next_sample_start,
+                                    MetaSampleAccumulator::new(&sample_name, &meta_ref),
+                                    0.0f64,
+                                )
+                            });
+                            let cmp =
+                                raw.finalize(&batch.genome, &meta_ref.genome, &meta_cfg.compare);
+                            *query_secs += gpu_secs;
+                            acc.ingest_batch(&batch, &meta_ref, cmp, &meta_cfg);
+                        }
+                        GpuEvent::SampleEnd { sample_idx } => {
+                            finish_sample(
+                                sample_idx,
+                                &mut active,
+                                &mut next_sample_start,
+                                &mut sample_results,
+                            )?;
+                        }
+                    }
+                }
+
+                gpu_handle
+                    .join()
+                    .map_err(|_| anyhow::anyhow!("CUDA batch query thread panicked"))?;
+            }
+            other => {
+                run_2stage(
+                    rx,
+                    other,
+                    &mut active,
+                    &mut next_sample_start,
+                    &mut sample_results,
+                )?;
+            }
         }
+
+        #[cfg(not(feature = "cuda"))]
+        run_2stage(
+            rx,
+            &mut session,
+            &mut active,
+            &mut next_sample_start,
+            &mut sample_results,
+        )?;
 
         reader_handle
             .join()

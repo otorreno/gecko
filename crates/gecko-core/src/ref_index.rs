@@ -5,6 +5,9 @@ use rayon::prelude::*;
 
 use crate::error::{GeckoError, Result};
 use crate::seq::{Genome, PackedSeq, reverse_32_2bit};
+#[cfg(target_arch = "x86_64")]
+use crate::spaced::compact_spaced_key_bmi2;
+use crate::spaced::SpacedPextPlan;
 
 const NUM_PARTITIONS: usize = 256;
 const MAX_HASH_COARSE_PARTITIONS: usize = 1024;
@@ -96,34 +99,74 @@ fn is_palindrome_key(canon: u64, wl: usize, seed_mask: u64) -> bool {
 
 /// Fast setup check: an odd-length contiguous k-mer (or odd spaced seed whose center position
 /// `(wl - 1) / 2` is a care `'1'` base) can never equal its reverse complement.
+#[cfg(test)]
 #[inline(always)]
 fn can_key_be_palindrome(wl: usize, spaced_mask: Option<u64>) -> bool {
     (wl & 1) == 0 || spaced_mask.is_some_and(|sm| ((sm >> (wl - 1)) & 3) == 0)
 }
 
-/// Software prefetch into L2 cache (`_MM_HINT_T1` on x86_64) for L3-resident Bloom blocks
-/// without evicting L1d active-diagonal ring or batch stack buffers.
+/// Software prefetch into L1d/L2 cache (`_MM_HINT_T0` on x86_64) for imminent rolling `seq_y`
+/// loads (`i + 8` lookahead inside miss drainers, saturating LFBs without overflow).
+#[inline(always)]
+pub(crate) fn prefetch_t0<T>(ptr: *const T) {
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        core::arch::x86_64::_mm_prefetch(ptr as *const i8, core::arch::x86_64::_MM_HINT_T0);
+    }
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        core::arch::asm!(
+            "prfm pldl1keep, [{p}]",
+            p = in(reg) ptr,
+            options(nostack, preserves_flags, readonly)
+        );
+    }
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    {
+        let _ = ptr;
+    }
+}
+
+/// Software prefetch into L2 cache (`_MM_HINT_T1` on x86_64, `prfm pldl2keep` on aarch64) for
+/// L3-resident Bloom blocks without evicting L1d active-diagonal ring or batch stack buffers.
 #[inline(always)]
 pub(crate) fn prefetch_t1<T>(ptr: *const T) {
     #[cfg(target_arch = "x86_64")]
     unsafe {
         core::arch::x86_64::_mm_prefetch(ptr as *const i8, core::arch::x86_64::_MM_HINT_T1);
     }
-    #[cfg(not(target_arch = "x86_64"))]
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        core::arch::asm!(
+            "prfm pldl2keep, [{p}]",
+            p = in(reg) ptr,
+            options(nostack, preserves_flags, readonly)
+        );
+    }
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
     {
         let _ = ptr;
     }
 }
 
-/// Software prefetch into L3/L2 cache (`_MM_HINT_T2` on x86_64, matching C `__builtin_prefetch(..., 0, 1)`
-/// so 64-wide random index prefetches do not evict hot diagonal-cache lines from L1d/L2).
+/// Software prefetch into L3/L2 cache (`_MM_HINT_T2` on x86_64, `prfm pldl3keep` on aarch64,
+/// matching C `__builtin_prefetch(..., 0, 1)` so 64-wide random index prefetches do not evict
+/// hot diagonal-cache lines from L1d/L2).
 #[inline(always)]
 pub(crate) fn prefetch_t2<T>(ptr: *const T) {
     #[cfg(target_arch = "x86_64")]
     unsafe {
         core::arch::x86_64::_mm_prefetch(ptr as *const i8, core::arch::x86_64::_MM_HINT_T2);
     }
-    #[cfg(not(target_arch = "x86_64"))]
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        core::arch::asm!(
+            "prfm pldl3keep, [{p}]",
+            p = in(reg) ptr,
+            options(nostack, preserves_flags, readonly)
+        );
+    }
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
     {
         let _ = ptr;
     }
@@ -369,6 +412,7 @@ pub(crate) enum RefIndexKind {
     /// sentinel slot (`b_idx = b_local + (b_local >> sub_bits)`).
     DirectCsr {
         sub_bits: u32,
+        pext_plan: Option<SpacedPextPlan>,
         offsets: Vec<u32>,
         pos_strand: PosStrandVec,
     },
@@ -425,9 +469,37 @@ pub fn use_direct_csr(word_length: usize, ref_total_bases: u64) -> bool {
             && (1u64 << (2 * word_length)) <= 2u64.saturating_mul(ref_total_bases))
 }
 
+/// Effective number of care bases (`weight`) for a contiguous (`None`) or spaced (`Some(sm)`) seed.
+#[inline]
+pub(crate) fn effective_seed_weight(word_length: usize, spaced_mask: Option<u64>) -> usize {
+    spaced_mask.map_or(word_length, |sm| (sm.count_ones() / 2) as usize)
+}
+
+/// Validates that `sm` is a 2-bit-aligned, in-span, palindromic spaced-seed mask with weight >= 4.
+#[inline]
+fn is_valid_2bit_spaced_mask(sm: u64, wl: usize) -> bool {
+    if wl == 0 || wl > 32 {
+        return false;
+    }
+    let bits = sm.count_ones() as usize;
+    if (bits & 1) != 0 || bits < 8 {
+        return false;
+    }
+    let pairs_aligned = ((sm ^ (sm >> 1)) & 0x5555_5555_5555_5555) == 0;
+    let in_span = (sm & !kmer_mask(wl)) == 0;
+    let symmetric = (reverse_32_2bit(sm) >> (64 - 2 * wl)) == sm;
+    pairs_aligned && in_span && symmetric
+}
+
 #[inline]
 fn use_direct_csr_for(word_length: usize, ref_total_bases: u64, spaced_mask: Option<u64>) -> bool {
-    spaced_mask.is_none() && use_direct_csr(word_length, ref_total_bases)
+    match spaced_mask {
+        None => use_direct_csr(word_length, ref_total_bases),
+        Some(sm) => {
+            is_valid_2bit_spaced_mask(sm, word_length)
+                && use_direct_csr((sm.count_ones() / 2) as usize, ref_total_bases)
+        }
+    }
 }
 
 /// Choose Hash-CSR bucket bits `P` in `14..=26` targeting ~3–4 entries per bucket.
@@ -454,10 +526,15 @@ fn choose_hash_part_bits(equiv_total: usize) -> u32 {
 }
 
 /// Compute cache-line-aligned per-partition flat slot capacity for Single-Pass Atomic Scatter.
+///
+/// Uses `mean / 32` (3.125%) slack for higher-skew regimes (`freq_limit >= 20 || spaced_mask.is_some()`)
+/// to prevent repetitive/spaced keys from overflowing individual coarse partitions into the cold
+/// `process_hash_partition_overflow` path, and `mean / 64` (1.56%) otherwise.
 #[inline]
-fn choose_hash_slot_cap(expected_slab_kmers: usize, n_coarse: usize) -> usize {
+fn choose_hash_slot_cap(expected_slab_kmers: usize, n_coarse: usize, high_skew: bool) -> usize {
     let mean = expected_slab_kmers.div_ceil(n_coarse.max(1));
-    let slack = (mean / 64).max(6usize.saturating_mul(mean.isqrt())).max(16);
+    let div = if high_skew { 32 } else { 64 };
+    let slack = (mean / div).max(6usize.saturating_mul(mean.isqrt())).max(16);
     mean.saturating_add(slack).next_multiple_of(64)
 }
 
@@ -604,40 +681,75 @@ pub fn compute_partition_slabs_with_mask_and_strand(
         return slabs;
     }
 
-    // Direct-CSR partitions by top 8 bits of `canon` (or `kf` in forward-only mode),
+    // Direct-CSR partitions by top 8 bits of packed canonical key (or `kf` in forward-only mode),
     // so compute the exact 256-bucket histogram and greedily pack contiguous ranges <= cap.
     let seq = &reference.seq;
-    let sub_bits = (2 * word_length - 8) as u32;
+    let eff_weight = effective_seed_weight(word_length, spaced_mask);
+    let sub_bits = (2 * eff_weight - 8) as u32;
     let max_starts = seq.len.saturating_sub(word_length - 1);
     let ranges = make_chunk_ranges(0, max_starts, seq.len, word_length);
+    let pext_plan = spaced_mask.map(SpacedPextPlan::new);
+    #[cfg(target_arch = "x86_64")]
+    let use_bmi2 = std::arch::is_x86_feature_detected!("bmi2");
     let part_totals = ranges
         .par_iter()
         .map(|&(start, end)| {
-            let mut counts = [0usize; NUM_PARTITIONS];
-            if forward_only {
-                for_each_canonical_kmer_2bit::<true, _>(
-                    seq,
-                    start,
-                    end,
-                    word_length,
-                    soft_mask,
-                    |key, _, _| {
-                        counts[(key >> sub_bits) as usize] += 1;
-                    },
-                );
+            if let Some(sm) = spaced_mask {
+                let plan = pext_plan.unwrap();
+                #[cfg(target_arch = "x86_64")]
+                if use_bmi2 {
+                    return if forward_only {
+                        unsafe {
+                            count_direct_spaced_bmi2::<true, true>(
+                                seq, start, end, word_length, sm, soft_mask, sub_bits, 0,
+                                NUM_PARTITIONS,
+                            )
+                        }
+                    } else {
+                        unsafe {
+                            count_direct_spaced_bmi2::<true, false>(
+                                seq, start, end, word_length, sm, soft_mask, sub_bits, 0,
+                                NUM_PARTITIONS,
+                            )
+                        }
+                    };
+                }
+                if forward_only {
+                    count_direct_spaced_portable::<true, true>(
+                        seq, start, end, word_length, plan, soft_mask, sub_bits, 0, NUM_PARTITIONS,
+                    )
+                } else {
+                    count_direct_spaced_portable::<true, false>(
+                        seq, start, end, word_length, plan, soft_mask, sub_bits, 0, NUM_PARTITIONS,
+                    )
+                }
             } else {
-                for_each_canonical_kmer_2bit::<false, _>(
-                    seq,
-                    start,
-                    end,
-                    word_length,
-                    soft_mask,
-                    |key, _, _| {
-                        counts[(key >> sub_bits) as usize] += 1;
-                    },
-                );
+                let mut counts = [0usize; NUM_PARTITIONS];
+                if forward_only {
+                    for_each_canonical_kmer_2bit::<true, _>(
+                        seq,
+                        start,
+                        end,
+                        word_length,
+                        soft_mask,
+                        |key, _, _| {
+                            counts[(key >> sub_bits) as usize] += 1;
+                        },
+                    );
+                } else {
+                    for_each_canonical_kmer_2bit::<false, _>(
+                        seq,
+                        start,
+                        end,
+                        word_length,
+                        soft_mask,
+                        |key, _, _| {
+                            counts[(key >> sub_bits) as usize] += 1;
+                        },
+                    );
+                }
+                counts
             }
-            counts
         })
         .reduce(
             || [0usize; NUM_PARTITIONS],
@@ -700,7 +812,8 @@ impl RefIndex {
         let threads = rayon::current_num_threads().max(1);
 
         if use_direct_csr_for(word_length, reference.total_bases, spaced_mask) {
-            let sub_keys = 1usize << (2 * word_length - 8);
+            let eff_weight = effective_seed_weight(word_length, spaced_mask);
+            let sub_keys = 1usize << (2 * eff_weight - 8);
             let offsets_bytes = NUM_PARTITIONS * (sub_keys + 1) * std::mem::size_of::<u32>();
             let ps_total = total_kmers.saturating_mul(ps_bytes);
             // Single-slab `rev_ref` is built sequentially AFTER `RefIndex::build` drops transient
@@ -723,7 +836,7 @@ impl RefIndex {
                 .map_or(0, |(sb, _)| {
                     (NUM_PARTITIONS << sb) * std::mem::size_of::<BloomBlock>()
                 });
-            let slot_cap = choose_hash_slot_cap(total_kmers, n_coarse);
+            let slot_cap = choose_hash_slot_cap(total_kmers, n_coarse, true);
             let alloc_total = n_coarse.saturating_mul(slot_cap);
             // In-place split-tag build: `tags` (4 B) + `pos_strand` (4/8 B) are allocated once
             // and rewritten in-place; transient `coarse_mid` (3 B) + Pass-2 `scratch` are
@@ -1084,6 +1197,7 @@ impl RefIndex {
                     part_start,
                     part_end,
                     word_length,
+                    spaced_mask,
                     freq_limit,
                     soft_mask,
                     forward_only,
@@ -1097,6 +1211,7 @@ impl RefIndex {
                     part_start,
                     part_end,
                     word_length,
+                    spaced_mask,
                     freq_limit,
                     soft_mask,
                     forward_only,
@@ -1190,8 +1305,15 @@ impl RefIndex {
         let ps = self.part_start as usize;
         let pe = self.part_end as usize;
         match &self.kind {
-            RefIndexKind::DirectCsr { sub_bits, .. } => {
-                let b = canon_key as usize;
+            RefIndexKind::DirectCsr {
+                sub_bits,
+                pext_plan,
+                ..
+            } => {
+                let b = match pext_plan {
+                    Some(plan) => plan.compress(canon_key) as usize,
+                    None => canon_key as usize,
+                };
                 let p = b >> *sub_bits;
                 if p < ps || p >= pe {
                     return None;
@@ -1309,6 +1431,10 @@ pub(crate) fn probe_sorted_tags(
             // Safety: `use_avx2` verified by `is_x86_feature_detected!("avx2")` and `tags` padded.
             return unsafe { probe_bucket_u32_avx2(tags, start, end, tag) };
         }
+        #[cfg(target_arch = "aarch64")]
+        if start + 4 <= tags.len() {
+            return unsafe { probe_bucket_u32_neon(tags, start, end, tag) };
+        }
         let _ = use_avx2;
         return probe_bucket_linear_u32(tags, start, end, tag);
     }
@@ -1316,7 +1442,7 @@ pub(crate) fn probe_sorted_tags(
     probe_bucket_binary_u32(tags, start, end, tag)
 }
 
-/// Scalar sorted `u32` tag bucket probe (`<= 16` linear with early-exit, `> 16` binary search).
+/// Scalar (or 4-wide NEON on `aarch64`) sorted `u32` tag bucket probe.
 #[inline(always)]
 pub(crate) fn probe_sorted_tags_scalar(
     tags: &[u32],
@@ -1325,10 +1451,71 @@ pub(crate) fn probe_sorted_tags_scalar(
     tag: u32,
 ) -> (usize, usize) {
     let len = end - start;
+    if len == 0 {
+        return (start, start);
+    }
+    #[cfg(target_arch = "aarch64")]
+    if len <= 24 && start + 4 <= tags.len() {
+        return unsafe { probe_bucket_u32_neon(tags, start, end, tag) };
+    }
     if len <= 16 {
         probe_bucket_linear_u32(tags, start, end, tag)
     } else {
         probe_bucket_binary_u32(tags, start, end, tag)
+    }
+}
+
+/// 4-wide ARM NEON branchless sorted `u32` tag probe (requires `tags` padded with >= 4 sentinels).
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+#[inline]
+unsafe fn probe_bucket_u32_neon(
+    tags: &[u32],
+    start: usize,
+    end: usize,
+    tag: u32,
+) -> (usize, usize) {
+    use core::arch::aarch64::*;
+
+    let ptr = tags.as_ptr();
+    let vtag = vdupq_n_u32(tag);
+    let weights = unsafe { vld1q_u32([1u32, 2, 4, 8].as_ptr()) };
+    let len = end - start;
+
+    if len <= 4 {
+        let vcand = unsafe { vld1q_u32(ptr.add(start)) };
+        let eq = vceqq_u32(vcand, vtag);
+        let mask = vaddvq_u32(vandq_u32(eq, weights)) & ((1u32 << len) - 1);
+        if mask == 0 {
+            return (start, start);
+        }
+        let lo = start + mask.trailing_zeros() as usize;
+        let hi = start + (32 - mask.leading_zeros()) as usize;
+        return (lo, hi);
+    }
+
+    let mut j = start;
+    let mut found_lo = usize::MAX;
+    let mut found_hi = 0usize;
+    while j < end {
+        let rem = (end - j).min(4);
+        let vcand = unsafe { vld1q_u32(ptr.add(j)) };
+        let eq = vceqq_u32(vcand, vtag);
+        let mask = vaddvq_u32(vandq_u32(eq, weights)) & ((1u32 << rem) - 1);
+        if mask != 0 {
+            if found_lo == usize::MAX {
+                found_lo = j + mask.trailing_zeros() as usize;
+            }
+            found_hi = j + (32 - mask.leading_zeros()) as usize;
+        } else if found_lo != usize::MAX || unsafe { *ptr.add(j + rem - 1) } > tag {
+            break;
+        }
+        j += 4;
+    }
+    if found_lo == usize::MAX {
+        (start, start)
+    } else {
+        (found_lo, found_hi)
     }
 }
 
@@ -2152,6 +2339,204 @@ unsafe fn emit_filtered_bucket<P: PackedPs, const K_H: usize>(
     }
 }
 
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "bmi2")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn count_direct_spaced_bmi2<const FULL_PARTS: bool, const FWD_ONLY: bool>(
+    seq: &PackedSeq,
+    start: usize,
+    end: usize,
+    wl: usize,
+    sm: u64,
+    soft_mask: bool,
+    sub_bits: u32,
+    part_start: usize,
+    part_end: usize,
+) -> [usize; NUM_PARTITIONS] {
+    let mut counts = [0usize; NUM_PARTITIONS];
+    for_each_canonical_spaced_kmer_2bit::<FWD_ONLY, _>(
+        seq,
+        start,
+        end,
+        wl,
+        sm,
+        soft_mask,
+        |canon, _, _| {
+            let packed = unsafe { compact_spaced_key_bmi2(canon, sm) } as usize;
+            let p = packed >> sub_bits;
+            if FULL_PARTS {
+                counts[p] += 1;
+            } else if p >= part_start && p < part_end {
+                counts[p - part_start] += 1;
+            }
+        },
+    );
+    counts
+}
+
+#[allow(clippy::too_many_arguments)]
+fn count_direct_spaced_portable<const FULL_PARTS: bool, const FWD_ONLY: bool>(
+    seq: &PackedSeq,
+    start: usize,
+    end: usize,
+    wl: usize,
+    plan: SpacedPextPlan,
+    soft_mask: bool,
+    sub_bits: u32,
+    part_start: usize,
+    part_end: usize,
+) -> [usize; NUM_PARTITIONS] {
+    let mut counts = [0usize; NUM_PARTITIONS];
+    for_each_canonical_spaced_kmer_2bit::<FWD_ONLY, _>(
+        seq,
+        start,
+        end,
+        wl,
+        plan.mask,
+        soft_mask,
+        |canon, _, _| {
+            let packed = plan.compress(canon) as usize;
+            let p = packed >> sub_bits;
+            if FULL_PARTS {
+                counts[p] += 1;
+            } else if p >= part_start && p < part_end {
+                counts[p - part_start] += 1;
+            }
+        },
+    );
+    counts
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "bmi2")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn scatter_direct_spaced_bmi2<const FULL_PARTS: bool, const FWD_ONLY: bool, P: PackedPs>(
+    seq: &PackedSeq,
+    start: usize,
+    end: usize,
+    wl: usize,
+    sm: u64,
+    soft_mask: bool,
+    sub_bits: u32,
+    sub_mask: usize,
+    part_start: usize,
+    part_end: usize,
+    buf_k: &mut [[u32; STAGE_CAP]; NUM_PARTITIONS],
+    buf_p: &mut [[P; STAGE_CAP]; NUM_PARTITIONS],
+    buf_len: &mut [u8; NUM_PARTITIONS],
+    write_pos: &mut [usize; NUM_PARTITIONS],
+    kptr: SendMutPtr<u32>,
+    pptr: SendMutPtr<P>,
+) {
+    for_each_canonical_spaced_kmer_2bit::<FWD_ONLY, _>(
+        seq,
+        start,
+        end,
+        wl,
+        sm,
+        soft_mask,
+        |canon, pos, strand| {
+            let packed = unsafe { compact_spaced_key_bmi2(canon, sm) } as usize;
+            let p_glob = packed >> sub_bits;
+            if !FULL_PARTS && (p_glob < part_start || p_glob >= part_end) {
+                return;
+            }
+            let p = if FULL_PARTS {
+                p_glob
+            } else {
+                p_glob - part_start
+            };
+            unsafe {
+                let idx = *buf_len.get_unchecked(p) as usize;
+                *buf_k.get_unchecked_mut(p).get_unchecked_mut(idx) = (packed & sub_mask) as u32;
+                *buf_p.get_unchecked_mut(p).get_unchecked_mut(idx) = P::pack(pos, strand);
+                let next_len = idx + 1;
+                if next_len == STAGE_CAP {
+                    let dst = *write_pos.get_unchecked(p);
+                    std::ptr::copy_nonoverlapping(
+                        buf_k.get_unchecked(p).as_ptr(),
+                        kptr.0.add(dst),
+                        STAGE_CAP,
+                    );
+                    std::ptr::copy_nonoverlapping(
+                        buf_p.get_unchecked(p).as_ptr(),
+                        pptr.0.add(dst),
+                        STAGE_CAP,
+                    );
+                    *write_pos.get_unchecked_mut(p) = dst + STAGE_CAP;
+                    *buf_len.get_unchecked_mut(p) = 0;
+                } else {
+                    *buf_len.get_unchecked_mut(p) = next_len as u8;
+                }
+            }
+        },
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn scatter_direct_spaced_portable<const FULL_PARTS: bool, const FWD_ONLY: bool, P: PackedPs>(
+    seq: &PackedSeq,
+    start: usize,
+    end: usize,
+    wl: usize,
+    plan: SpacedPextPlan,
+    soft_mask: bool,
+    sub_bits: u32,
+    sub_mask: usize,
+    part_start: usize,
+    part_end: usize,
+    buf_k: &mut [[u32; STAGE_CAP]; NUM_PARTITIONS],
+    buf_p: &mut [[P; STAGE_CAP]; NUM_PARTITIONS],
+    buf_len: &mut [u8; NUM_PARTITIONS],
+    write_pos: &mut [usize; NUM_PARTITIONS],
+    kptr: SendMutPtr<u32>,
+    pptr: SendMutPtr<P>,
+) {
+    for_each_canonical_spaced_kmer_2bit::<FWD_ONLY, _>(
+        seq,
+        start,
+        end,
+        wl,
+        plan.mask,
+        soft_mask,
+        |canon, pos, strand| {
+            let packed = plan.compress(canon) as usize;
+            let p_glob = packed >> sub_bits;
+            if !FULL_PARTS && (p_glob < part_start || p_glob >= part_end) {
+                return;
+            }
+            let p = if FULL_PARTS {
+                p_glob
+            } else {
+                p_glob - part_start
+            };
+            unsafe {
+                let idx = *buf_len.get_unchecked(p) as usize;
+                *buf_k.get_unchecked_mut(p).get_unchecked_mut(idx) = (packed & sub_mask) as u32;
+                *buf_p.get_unchecked_mut(p).get_unchecked_mut(idx) = P::pack(pos, strand);
+                let next_len = idx + 1;
+                if next_len == STAGE_CAP {
+                    let dst = *write_pos.get_unchecked(p);
+                    std::ptr::copy_nonoverlapping(
+                        buf_k.get_unchecked(p).as_ptr(),
+                        kptr.0.add(dst),
+                        STAGE_CAP,
+                    );
+                    std::ptr::copy_nonoverlapping(
+                        buf_p.get_unchecked(p).as_ptr(),
+                        pptr.0.add(dst),
+                        STAGE_CAP,
+                    );
+                    *write_pos.get_unchecked_mut(p) = dst + STAGE_CAP;
+                    *buf_len.get_unchecked_mut(p) = 0;
+                } else {
+                    *buf_len.get_unchecked_mut(p) = next_len as u8;
+                }
+            }
+        },
+    );
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_direct_csr_u32(
     reference: &Genome,
@@ -2160,6 +2545,7 @@ fn build_direct_csr_u32(
     part_start: usize,
     part_end: usize,
     wl: usize,
+    spaced_mask: Option<u64>,
     freq_limit: u64,
     soft_mask: bool,
     forward_only: bool,
@@ -2172,6 +2558,7 @@ fn build_direct_csr_u32(
         part_start,
         part_end,
         wl,
+        spaced_mask,
         freq_limit,
         soft_mask,
         forward_only,
@@ -2187,6 +2574,7 @@ fn build_direct_csr_u64(
     part_start: usize,
     part_end: usize,
     wl: usize,
+    spaced_mask: Option<u64>,
     freq_limit: u64,
     soft_mask: bool,
     forward_only: bool,
@@ -2199,6 +2587,7 @@ fn build_direct_csr_u64(
         part_start,
         part_end,
         wl,
+        spaced_mask,
         freq_limit,
         soft_mask,
         forward_only,
@@ -2214,17 +2603,22 @@ fn build_direct_csr<P: PackedPs>(
     part_start: usize,
     part_end: usize,
     wl: usize,
+    spaced_mask: Option<u64>,
     freq_limit: u64,
     soft_mask: bool,
     forward_only: bool,
     build_unique_bm: bool,
 ) -> Result<RefIndex> {
     let seq = &reference.seq;
-    let sub_bits = (2 * wl - 8) as u32;
+    let eff_weight = effective_seed_weight(wl, spaced_mask);
+    let sub_bits = (2 * eff_weight - 8) as u32;
     let sub_keys = 1usize << sub_bits;
     let sub_mask = sub_keys - 1;
     let n_parts = part_end - part_start;
     let full_parts = part_start == 0 && part_end == NUM_PARTITIONS;
+    let pext_plan = spaced_mask.map(SpacedPextPlan::new);
+    #[cfg(target_arch = "x86_64")]
+    let use_bmi2 = std::arch::is_x86_feature_detected!("bmi2");
 
     let ranges = make_chunk_ranges(slab_start, slab_end, seq.len, wl);
     if ranges.is_empty() {
@@ -2232,7 +2626,7 @@ fn build_direct_csr<P: PackedPs>(
             word_length: wl,
             freq_limit,
             soft_mask,
-            spaced_mask: None,
+            spaced_mask,
             ref_data_len: seq.len,
             total_kmers: 0,
             kept_entries: 0,
@@ -2240,6 +2634,7 @@ fn build_direct_csr<P: PackedPs>(
             part_end: part_end as u16,
             kind: RefIndexKind::DirectCsr {
                 sub_bits,
+                pext_plan,
                 offsets: vec![0u32; n_parts * (sub_keys + 1)],
                 pos_strand: P::into_vec(Vec::new()),
             },
@@ -2253,43 +2648,86 @@ fn build_direct_csr<P: PackedPs>(
     let chunk_counts: Vec<[usize; NUM_PARTITIONS]> = ranges
         .par_iter()
         .map(|&(start, end)| {
-            let mut counts = [0usize; NUM_PARTITIONS];
-            macro_rules! count_direct {
-                ($fwd:expr) => {
-                    if full_parts {
-                        for_each_canonical_kmer_2bit::<$fwd, _>(
-                            seq,
-                            start,
-                            end,
-                            wl,
-                            soft_mask,
-                            |canon, _, _| {
-                                counts[(canon >> sub_bits) as usize] += 1;
-                            },
-                        );
-                    } else {
-                        for_each_canonical_kmer_2bit::<$fwd, _>(
-                            seq,
-                            start,
-                            end,
-                            wl,
-                            soft_mask,
-                            |canon, _, _| {
-                                let p = (canon >> sub_bits) as usize;
-                                if p >= part_start && p < part_end {
-                                    counts[p - part_start] += 1;
-                                }
-                            },
-                        );
-                    }
-                };
-            }
-            if forward_only {
-                count_direct!(true);
+            if let Some(sm) = spaced_mask {
+                let plan = pext_plan.unwrap();
+                #[cfg(target_arch = "x86_64")]
+                if use_bmi2 {
+                    return match (full_parts, forward_only) {
+                        (true, true) => unsafe {
+                            count_direct_spaced_bmi2::<true, true>(
+                                seq, start, end, wl, sm, soft_mask, sub_bits, part_start, part_end,
+                            )
+                        },
+                        (true, false) => unsafe {
+                            count_direct_spaced_bmi2::<true, false>(
+                                seq, start, end, wl, sm, soft_mask, sub_bits, part_start, part_end,
+                            )
+                        },
+                        (false, true) => unsafe {
+                            count_direct_spaced_bmi2::<false, true>(
+                                seq, start, end, wl, sm, soft_mask, sub_bits, part_start, part_end,
+                            )
+                        },
+                        (false, false) => unsafe {
+                            count_direct_spaced_bmi2::<false, false>(
+                                seq, start, end, wl, sm, soft_mask, sub_bits, part_start, part_end,
+                            )
+                        },
+                    };
+                }
+                match (full_parts, forward_only) {
+                    (true, true) => count_direct_spaced_portable::<true, true>(
+                        seq, start, end, wl, plan, soft_mask, sub_bits, part_start, part_end,
+                    ),
+                    (true, false) => count_direct_spaced_portable::<true, false>(
+                        seq, start, end, wl, plan, soft_mask, sub_bits, part_start, part_end,
+                    ),
+                    (false, true) => count_direct_spaced_portable::<false, true>(
+                        seq, start, end, wl, plan, soft_mask, sub_bits, part_start, part_end,
+                    ),
+                    (false, false) => count_direct_spaced_portable::<false, false>(
+                        seq, start, end, wl, plan, soft_mask, sub_bits, part_start, part_end,
+                    ),
+                }
             } else {
-                count_direct!(false);
+                let mut counts = [0usize; NUM_PARTITIONS];
+                macro_rules! count_direct {
+                    ($fwd:expr) => {
+                        if full_parts {
+                            for_each_canonical_kmer_2bit::<$fwd, _>(
+                                seq,
+                                start,
+                                end,
+                                wl,
+                                soft_mask,
+                                |canon, _, _| {
+                                    counts[(canon >> sub_bits) as usize] += 1;
+                                },
+                            );
+                        } else {
+                            for_each_canonical_kmer_2bit::<$fwd, _>(
+                                seq,
+                                start,
+                                end,
+                                wl,
+                                soft_mask,
+                                |canon, _, _| {
+                                    let p = (canon >> sub_bits) as usize;
+                                    if p >= part_start && p < part_end {
+                                        counts[p - part_start] += 1;
+                                    }
+                                },
+                            );
+                        }
+                    };
+                }
+                if forward_only {
+                    count_direct!(true);
+                } else {
+                    count_direct!(false);
+                }
+                counts
             }
-            counts
         })
         .collect();
 
@@ -2327,57 +2765,128 @@ fn build_direct_csr<P: PackedPs>(
             let mut write_pos = init_write;
             let mut buf_len = [0u8; NUM_PARTITIONS];
 
-            macro_rules! scatter_direct {
-                ($fwd:expr) => {
-                    for_each_canonical_kmer_2bit::<$fwd, _>(
-                        seq,
-                        start,
-                        end,
-                        wl,
-                        soft_mask,
-                        |canon, pos, strand| {
-                            let p_glob = (canon >> sub_bits) as usize;
-                            if !full_parts && (p_glob < part_start || p_glob >= part_end) {
-                                return;
-                            }
-                            let p = if full_parts {
-                                p_glob
-                            } else {
-                                p_glob - part_start
-                            };
-                            unsafe {
-                                let idx = *buf_len.get_unchecked(p) as usize;
-                                *buf_k.get_unchecked_mut(p).get_unchecked_mut(idx) =
-                                    (canon as usize & sub_mask) as u32;
-                                *buf_p.get_unchecked_mut(p).get_unchecked_mut(idx) =
-                                    P::pack(pos, strand);
-                                let next_len = idx + 1;
-                                if next_len == STAGE_CAP {
-                                    let dst = *write_pos.get_unchecked(p);
-                                    std::ptr::copy_nonoverlapping(
-                                        buf_k.get_unchecked(p).as_ptr(),
-                                        kptr.0.add(dst),
-                                        STAGE_CAP,
-                                    );
-                                    std::ptr::copy_nonoverlapping(
-                                        buf_p.get_unchecked(p).as_ptr(),
-                                        pptr.0.add(dst),
-                                        STAGE_CAP,
-                                    );
-                                    *write_pos.get_unchecked_mut(p) = dst + STAGE_CAP;
-                                    *buf_len.get_unchecked_mut(p) = 0;
-                                } else {
-                                    *buf_len.get_unchecked_mut(p) = next_len as u8;
-                                }
-                            }
+            if let Some(sm) = spaced_mask {
+                let plan = pext_plan.unwrap();
+                #[cfg(target_arch = "x86_64")]
+                if use_bmi2 {
+                    match (full_parts, forward_only) {
+                        (true, true) => unsafe {
+                            scatter_direct_spaced_bmi2::<true, true, P>(
+                                seq, start, end, wl, sm, soft_mask, sub_bits, sub_mask, part_start,
+                                part_end, buf_k, buf_p, &mut buf_len, &mut write_pos, kptr, pptr,
+                            );
                         },
-                    );
-                };
-            }
-            if forward_only {
-                scatter_direct!(true);
+                        (true, false) => unsafe {
+                            scatter_direct_spaced_bmi2::<true, false, P>(
+                                seq, start, end, wl, sm, soft_mask, sub_bits, sub_mask, part_start,
+                                part_end, buf_k, buf_p, &mut buf_len, &mut write_pos, kptr, pptr,
+                            );
+                        },
+                        (false, true) => unsafe {
+                            scatter_direct_spaced_bmi2::<false, true, P>(
+                                seq, start, end, wl, sm, soft_mask, sub_bits, sub_mask, part_start,
+                                part_end, buf_k, buf_p, &mut buf_len, &mut write_pos, kptr, pptr,
+                            );
+                        },
+                        (false, false) => unsafe {
+                            scatter_direct_spaced_bmi2::<false, false, P>(
+                                seq, start, end, wl, sm, soft_mask, sub_bits, sub_mask, part_start,
+                                part_end, buf_k, buf_p, &mut buf_len, &mut write_pos, kptr, pptr,
+                            );
+                        },
+                    }
+                } else {
+                    match (full_parts, forward_only) {
+                        (true, true) => scatter_direct_spaced_portable::<true, true, P>(
+                            seq, start, end, wl, plan, soft_mask, sub_bits, sub_mask, part_start,
+                            part_end, buf_k, buf_p, &mut buf_len, &mut write_pos, kptr, pptr,
+                        ),
+                        (true, false) => scatter_direct_spaced_portable::<true, false, P>(
+                            seq, start, end, wl, plan, soft_mask, sub_bits, sub_mask, part_start,
+                            part_end, buf_k, buf_p, &mut buf_len, &mut write_pos, kptr, pptr,
+                        ),
+                        (false, true) => scatter_direct_spaced_portable::<false, true, P>(
+                            seq, start, end, wl, plan, soft_mask, sub_bits, sub_mask, part_start,
+                            part_end, buf_k, buf_p, &mut buf_len, &mut write_pos, kptr, pptr,
+                        ),
+                        (false, false) => scatter_direct_spaced_portable::<false, false, P>(
+                            seq, start, end, wl, plan, soft_mask, sub_bits, sub_mask, part_start,
+                            part_end, buf_k, buf_p, &mut buf_len, &mut write_pos, kptr, pptr,
+                        ),
+                    }
+                }
+                #[cfg(not(target_arch = "x86_64"))]
+                match (full_parts, forward_only) {
+                    (true, true) => scatter_direct_spaced_portable::<true, true, P>(
+                        seq, start, end, wl, plan, soft_mask, sub_bits, sub_mask, part_start,
+                        part_end, buf_k, buf_p, &mut buf_len, &mut write_pos, kptr, pptr,
+                    ),
+                    (true, false) => scatter_direct_spaced_portable::<true, false, P>(
+                        seq, start, end, wl, plan, soft_mask, sub_bits, sub_mask, part_start,
+                        part_end, buf_k, buf_p, &mut buf_len, &mut write_pos, kptr, pptr,
+                    ),
+                    (false, true) => scatter_direct_spaced_portable::<false, true, P>(
+                        seq, start, end, wl, plan, soft_mask, sub_bits, sub_mask, part_start,
+                        part_end, buf_k, buf_p, &mut buf_len, &mut write_pos, kptr, pptr,
+                    ),
+                    (false, false) => scatter_direct_spaced_portable::<false, false, P>(
+                        seq, start, end, wl, plan, soft_mask, sub_bits, sub_mask, part_start,
+                        part_end, buf_k, buf_p, &mut buf_len, &mut write_pos, kptr, pptr,
+                    ),
+                }
             } else {
-                scatter_direct!(false);
+                macro_rules! scatter_direct {
+                    ($fwd:expr) => {
+                        for_each_canonical_kmer_2bit::<$fwd, _>(
+                            seq,
+                            start,
+                            end,
+                            wl,
+                            soft_mask,
+                            |canon, pos, strand| {
+                                let p_glob = (canon >> sub_bits) as usize;
+                                if !full_parts && (p_glob < part_start || p_glob >= part_end) {
+                                    return;
+                                }
+                                let p = if full_parts {
+                                    p_glob
+                                } else {
+                                    p_glob - part_start
+                                };
+                                unsafe {
+                                    let idx = *buf_len.get_unchecked(p) as usize;
+                                    *buf_k.get_unchecked_mut(p).get_unchecked_mut(idx) =
+                                        (canon as usize & sub_mask) as u32;
+                                    *buf_p.get_unchecked_mut(p).get_unchecked_mut(idx) =
+                                        P::pack(pos, strand);
+                                    let next_len = idx + 1;
+                                    if next_len == STAGE_CAP {
+                                        let dst = *write_pos.get_unchecked(p);
+                                        std::ptr::copy_nonoverlapping(
+                                            buf_k.get_unchecked(p).as_ptr(),
+                                            kptr.0.add(dst),
+                                            STAGE_CAP,
+                                        );
+                                        std::ptr::copy_nonoverlapping(
+                                            buf_p.get_unchecked(p).as_ptr(),
+                                            pptr.0.add(dst),
+                                            STAGE_CAP,
+                                        );
+                                        *write_pos.get_unchecked_mut(p) = dst + STAGE_CAP;
+                                        *buf_len.get_unchecked_mut(p) = 0;
+                                    } else {
+                                        *buf_len.get_unchecked_mut(p) = next_len as u8;
+                                    }
+                                }
+                            },
+                        );
+                    };
+                }
+                if forward_only {
+                    scatter_direct!(true);
+                } else {
+                    scatter_direct!(false);
+                }
             }
 
             for p in 0..n_parts {
@@ -2417,8 +2926,8 @@ fn build_direct_csr<P: PackedPs>(
         Vec::new()
     };
     let unique_atomic: &[AtomicU64] = AtomicU64::from_mut_slice(&mut unique_bm);
-    let need_pal_check = !forward_only && can_key_be_palindrome(wl, None);
-    let mask = kmer_mask(wl);
+    let need_pal_check = !forward_only && (eff_weight & 1) == 0;
+    let packed_mask = kmer_mask(eff_weight);
 
     let part_k_slices = split_by_offsets_mut(&mut coarse_keys, &part_offsets);
     let part_p_slices = split_by_offsets_mut(&mut pos_strand, &part_offsets);
@@ -2487,8 +2996,10 @@ fn build_direct_csr<P: PackedPs>(
                         let ps = unsafe { *scratch_ps.get_unchecked(sub_start) };
                         unsafe { *pp.get_unchecked_mut(write_idx) = ps };
                         write_idx += 1;
-                        let canon = (((part_start + lp) as u64) << sub_bits) | (s as u64);
-                        if !need_pal_check || !is_palindrome_key(canon, wl, mask) {
+                        let packed_canon = (((part_start + lp) as u64) << sub_bits) | (s as u64);
+                        if !need_pal_check
+                            || !is_palindrome_key(packed_canon, eff_weight, packed_mask)
+                        {
                             push_unique_pos(&mut uniq_buf, &mut uniq_len, ps.pos(), unique_atomic);
                         }
                     } else if (cnt as u64) <= freq_limit {
@@ -2547,11 +3058,18 @@ fn build_direct_csr<P: PackedPs>(
 
     drop(coarse_keys);
 
+    let pos_strand = P::into_vec(pos_strand);
+    crate::mem::advise_hugepage(&offsets);
+    match &pos_strand {
+        PosStrandVec::U32(v) => crate::mem::advise_hugepage(v),
+        PosStrandVec::U64(v) => crate::mem::advise_hugepage(v),
+    }
+
     Ok(RefIndex {
         word_length: wl,
         freq_limit,
         soft_mask,
-        spaced_mask: None,
+        spaced_mask,
         ref_data_len: seq.len,
         total_kmers,
         kept_entries,
@@ -2559,8 +3077,9 @@ fn build_direct_csr<P: PackedPs>(
         part_end: part_end as u16,
         kind: RefIndexKind::DirectCsr {
             sub_bits,
+            pext_plan,
             offsets,
-            pos_strand: P::into_vec(pos_strand),
+            pos_strand,
         },
         unique_bm,
         unique_bm_xor: 0,
@@ -3467,8 +3986,9 @@ fn build_hash_csr_inner<P: PackedPs>(
     let sub_shift_hi = 32 - bucket_bits;
 
     let expected_slab_kmers = range_kmers.saturating_mul(n_parts).div_ceil(NUM_PARTITIONS);
+    let high_skew = freq_limit >= 20 || spaced_mask.is_some();
     let slot_cap = slot_cap_override
-        .unwrap_or_else(|| choose_hash_slot_cap(expected_slab_kmers, n_coarse))
+        .unwrap_or_else(|| choose_hash_slot_cap(expected_slab_kmers, n_coarse, high_skew))
         .max(1);
     let alloc_total = n_coarse.checked_mul(slot_cap).ok_or_else(|| {
         GeckoError::InvalidParameter(
@@ -3892,28 +4412,43 @@ fn build_hash_csr_inner<P: PackedPs>(
     }
 
     let mut kept_entries = 0usize;
-    for (kept, append_opt) in part_results {
+    let mut total_append = 0usize;
+    for &(kept, ref append_opt) in &part_results {
         kept_entries += kept;
-        if let Some((lp, tmp_tags, tmp_ps)) = append_opt {
-            let new_base = tags.len();
-            if new_base.saturating_add(tmp_tags.len()) > (u32::MAX as usize) - 8 {
-                return Err(GeckoError::InvalidParameter(
-                    "reference slab overflow exceeds 2^32 Hash-CSR entries; use smaller --memory budget"
-                        .into(),
-                ));
-            }
-            tags.extend_from_slice(&tmp_tags);
-            pos_strand.extend_from_slice(&tmp_ps);
-            let base_u32 = new_base as u32;
-            let off_slice = &mut offsets[lp * (sub_buckets + 1)..(lp + 1) * (sub_buckets + 1)];
-            for slot in off_slice {
-                *slot += base_u32;
+        if let Some((_, ref tmp_tags, _)) = *append_opt {
+            total_append = total_append.saturating_add(tmp_tags.len());
+        }
+    }
+    if total_append > 0 {
+        if tags.len().saturating_add(total_append) > (u32::MAX as usize) - 8 {
+            return Err(GeckoError::InvalidParameter(
+                "reference slab overflow exceeds 2^32 Hash-CSR entries; use smaller --memory budget"
+                    .into(),
+            ));
+        }
+        // Pre-reserve exact final capacity (+8 trailing SIMD padding for `tags`) in a single
+        // reallocation so neither `extend_from_slice` nor trailing `tags.resize` triggers
+        // 2x geometric Vec capacity doubling.
+        tags.reserve_exact(total_append + 8);
+        pos_strand.reserve_exact(total_append);
+        for (_, append_opt) in part_results {
+            if let Some((lp, tmp_tags, tmp_ps)) = append_opt {
+                let new_base = tags.len();
+                tags.extend_from_slice(&tmp_tags);
+                pos_strand.extend_from_slice(&tmp_ps);
+                let base_u32 = new_base as u32;
+                let off_slice =
+                    &mut offsets[lp * (sub_buckets + 1)..(lp + 1) * (sub_buckets + 1)];
+                for slot in off_slice {
+                    *slot += base_u32;
+                }
             }
         }
     }
 
-    // Append the 8 trailing SIMD padding zeros past the final tag entry (zero reallocation on the
-    // common non-append path since `tags` was allocated with capacity `alloc_total + 8`).
+    // Append the 8 trailing SIMD padding zeros past the final tag entry (zero reallocation:
+    // `tags` was pre-sized to `alloc_total + 8` on the non-append path and `reserve_exact`-ed
+    // to `alloc_total + total_append + 8` on the append path).
     tags.resize(tags.len() + 8, 0);
 
     let bloom = bloom_params.map(|(sb, kh)| BlockedBloom {
@@ -3922,6 +4457,17 @@ fn build_hash_csr_inner<P: PackedPs>(
         block_shift: 56 - sb,
         k_h: kh,
     });
+
+    let pos_strand = P::into_vec(pos_strand);
+    crate::mem::advise_hugepage(&offsets);
+    crate::mem::advise_hugepage(&tags);
+    if let Some(ref b) = bloom {
+        crate::mem::advise_hugepage(&b.blocks);
+    }
+    match &pos_strand {
+        PosStrandVec::U32(v) => crate::mem::advise_hugepage(v),
+        PosStrandVec::U64(v) => crate::mem::advise_hugepage(v),
+    }
 
     Ok(RefIndex {
         word_length: wl,
@@ -3938,7 +4484,7 @@ fn build_hash_csr_inner<P: PackedPs>(
             hash_shift,
             offsets,
             tags,
-            pos_strand: P::into_vec(pos_strand),
+            pos_strand,
             bloom,
         },
         unique_bm: non_unique_bm,
@@ -4934,6 +5480,25 @@ mod tests {
         assert_eq!(idx_kept_ov.lookup(canon_a), idx_kept_base.lookup(canon_a));
         assert!(idx_kept_ov.lookup(canon_a).len() >= 5_980);
 
+        // Verify exact capacity reservation on kept-append overflow (zero 2x Vec doubling!).
+        if let RefIndexKind::HashCsr {
+            tags, pos_strand, ..
+        } = &idx_kept_ov.kind
+        {
+            assert_eq!(
+                tags.capacity(),
+                tags.len(),
+                "tags must have exact capacity after overflow append (no 2x doubling)"
+            );
+            assert_eq!(
+                pos_strand.heap_bytes(),
+                pos_strand.len() * std::mem::size_of::<u32>(),
+                "pos_strand must have exact capacity after overflow append (no 2x doubling)"
+            );
+        } else {
+            panic!("expected HashCsr");
+        }
+
         // Spot-check random tail lookups across both overflow paths.
         for pos in (6_050..9_500).step_by(17) {
             let (kf, kr) = encode_kmer(&seq[pos..pos + 16]);
@@ -4958,6 +5523,186 @@ mod tests {
                 (min_mib..=max_mib).contains(&mib),
                 "estimate_bytes_for_kmers({kmers}) = {mib} MiB outside [{min_mib}..={max_mib}]"
             );
+        }
+    }
+
+    #[test]
+    fn estimate_bytes_for_kmers_spaced_direct_csr_w12s18() {
+        use crate::spaced::SpacedSeed;
+        let seed = SpacedSeed::parse("w12s18").unwrap();
+        let big_n = vec![b'N'; 34_000_000];
+        let g = Genome::from_records("big", [("c0", big_n.as_slice())]);
+        let est =
+            RefIndex::estimate_bytes_for_kmers(&g, 16_000_000, seed.span, seed.gapped_mask_2bit(), true);
+        let mib = est / (1024 * 1024);
+        assert!(
+            (160..=260).contains(&mib),
+            "w12s18 DirectCsr estimate = {mib} MiB outside [160..=260] (must use eff_weight=12, not span=18!)"
+        );
+    }
+
+    #[test]
+    fn spaced_direct_csr_vs_hash_csr_exact_lookup_unique_bm_and_multislab_parity() {
+        use crate::spaced::SpacedSeed;
+
+        let alphabet = *b"ACGT";
+        let mut rng = 0xCAFE_BABE_1234_5678u64;
+        let mut seq = Vec::with_capacity(12_000);
+        for _ in 0..12_000 {
+            rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            seq.push(alphabet[((rng >> 32) & 3) as usize]);
+        }
+        // Inject forward repeats, RC repeats, spaced palindromes, N runs, and lowercase soft-masked runs.
+        let motif = b"ACGTACGTACGTTGCATGCA";
+        for &off in &[100usize, 300, 500, 700, 900] {
+            seq[off..off + motif.len()].copy_from_slice(motif);
+        }
+        let pal = b"ACGTACGTACGT";
+        seq[1200..1200 + pal.len()].copy_from_slice(pal);
+        seq[2000..2040].fill(b'N');
+        for b in &mut seq[2500..2550] {
+            *b = b.to_ascii_lowercase();
+        }
+
+        let g_small = Genome::from_records("s", [("c0", seq.as_slice())]);
+        let pad_n = vec![b'N'; 8_400_000];
+        let g_big = Genome::from_records("b", [("c0", seq.as_slice()), ("pad", pad_n.as_slice())]);
+
+        let specs: &[(&str, bool)] = &[
+            ("11011", false),                            // w4s5 (sub_bits=0, even)
+            ("10001000100010001", false),                // w5s17 (odd, no pal check)
+            ("110110011011", false),                     // w8s12 (sub_bits=8)
+            ("1101101001011011", false),                 // w10s16 (sub_bits=12)
+            ("w12s18", true),                            // w12s18 preset (sub_bits=16)
+            ("11101000000110000001100000010111", true),  // w12s32 (bit 63!)
+        ];
+
+        for &(spec, need_big) in specs {
+            let seed = SpacedSeed::parse(spec).unwrap();
+            let sm = seed.mask_2bit;
+            let wl = seed.span;
+            let g = if need_big { &g_big } else { &g_small };
+
+            for &fwd_only in &[false, true] {
+                for &fl in &[0u64, 1, 2, 20] {
+                    let direct = RefIndex::build_with_mask_and_strand(
+                        g,
+                        wl,
+                        Some(sm),
+                        fl,
+                        true,
+                        fwd_only,
+                    )
+                    .unwrap();
+                    let hash = build_hash_csr_inner::<u32>(
+                        g,
+                        0,
+                        g.seq.len,
+                        0,
+                        NUM_PARTITIONS,
+                        wl,
+                        Some(sm),
+                        fl,
+                        true,
+                        fwd_only,
+                        true,
+                        None,
+                        None,
+                    )
+                    .unwrap();
+                    assert!(direct.is_direct(), "expected DirectCsr for {spec}");
+                    assert!(!hash.is_direct(), "expected HashCsr oracle for {spec}");
+                    assert_eq!(direct.total_kmers, hash.total_kmers, "{spec} fl={fl}");
+                    assert_eq!(direct.kept_entries, hash.kept_entries, "{spec} fl={fl}");
+
+                    // Verify every valid position's lookup AND unique_bm bit!
+                    let check_pos = |canon: u64, pos: u64, _strand: u64| {
+                        let p = pos as usize;
+                        assert_eq!(
+                            direct.lookup(canon),
+                            hash.lookup(canon),
+                            "lookup mismatch spec={spec} fwd={fwd_only} fl={fl} pos={p}"
+                        );
+                        if !direct.unique_bm.is_empty() || !hash.unique_bm.is_empty() {
+                            let u_d = if direct.unique_bm.is_empty() {
+                                0
+                            } else {
+                                ((direct.unique_bm[p >> 6] ^ direct.unique_bm_xor) >> (p & 63)) & 1
+                            };
+                            let u_h = if hash.unique_bm.is_empty() {
+                                0
+                            } else {
+                                ((hash.unique_bm[p >> 6] ^ hash.unique_bm_xor) >> (p & 63)) & 1
+                            };
+                            assert_eq!(
+                                u_d, u_h,
+                                "unique_bm mismatch spec={spec} fwd={fwd_only} fl={fl} pos={p}"
+                            );
+                        }
+                    };
+                    if fwd_only {
+                        for_each_canonical_spaced_kmer_2bit::<true, _>(
+                            &g.seq, 0, seq.len() - wl + 1, wl, sm, true, check_pos,
+                        );
+                    } else {
+                        for_each_canonical_spaced_kmer_2bit::<false, _>(
+                            &g.seq, 0, seq.len() - wl + 1, wl, sm, true, check_pos,
+                        );
+                    }
+
+                    // Multi-slab partition parity (4+ slabs) on fl=20.
+                    if fl == 20 {
+                        let slabs = compute_partition_slabs_with_mask_and_strand(
+                            g,
+                            wl,
+                            Some(sm),
+                            true,
+                            2_000,
+                            fwd_only,
+                        );
+                        assert!(slabs.len() >= 4, "expected >=4 slabs for {spec}, got {}", slabs.len());
+                        let built: Vec<RefIndex> = slabs
+                            .iter()
+                            .map(|&(ps, pe)| {
+                                RefIndex::build_range_partitions(
+                                    g,
+                                    0,
+                                    g.seq.len,
+                                    ps as usize,
+                                    pe as usize,
+                                    wl,
+                                    Some(sm),
+                                    fl,
+                                    true,
+                                    fwd_only,
+                                    true,
+                                )
+                                .unwrap()
+                            })
+                            .collect();
+                        let sum_total: usize = built.iter().map(|s| s.total_kmers).sum();
+                        let sum_kept: usize = built.iter().map(|s| s.kept_entries).sum();
+                        assert_eq!(sum_total, direct.total_kmers);
+                        assert_eq!(sum_kept, direct.kept_entries);
+                        let check_slab = |canon: u64, _pos: u64, _strand: u64| {
+                            let mut combined = Vec::new();
+                            for s in &built {
+                                combined.extend_from_slice(&s.lookup(canon));
+                            }
+                            assert_eq!(combined, direct.lookup(canon));
+                        };
+                        if fwd_only {
+                            for_each_canonical_spaced_kmer_2bit::<true, _>(
+                                &g.seq, 0, 2_000, wl, sm, true, check_slab,
+                            );
+                        } else {
+                            for_each_canonical_spaced_kmer_2bit::<false, _>(
+                                &g.seq, 0, 2_000, wl, sm, true, check_slab,
+                            );
+                        }
+                    }
+                }
+            }
         }
     }
 }

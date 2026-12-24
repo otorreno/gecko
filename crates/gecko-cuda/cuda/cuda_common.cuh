@@ -19,6 +19,7 @@
 
 #ifdef __CUDACC__
 #include <cuda_runtime.h>
+#include "cuda_cub_ops.cuh"
 #define GECKO_HD __host__ __device__ __forceinline__
 #else
 #define GECKO_HD static inline
@@ -28,8 +29,11 @@
 #define GECKO_QUERY_TILE_BP    (16ULL * 1024ULL * 1024ULL)
 #define GECKO_MAX_TILE_HITS    (32ULL * 1024ULL * 1024ULL)
 #define GECKO_MAX_TILE_FRAGS   (4ULL * 1024ULL * 1024ULL)
-#define GECKO_SHORT_CAP        512
-#define GECKO_HIT_STAGE_CAP    512U
+#define GECKO_SHORT_CAP        128
+#define GECKO_HIT_STAGE_CAP    1024U
+#define GECKO_EXTEND_SEG_CAP   128U
+#define GECKO_LONG_SEG_CAP     1024U
+#define GECKO_COALESCE_WIDTH   (GECKO_LONG_SEG_CAP / GECKO_EXTEND_SEG_CAP)
 
 #ifdef __CUDACC__
 #define CUDA_CHECK(call)                                                        \
@@ -105,11 +109,11 @@ struct GeckoCudaConfig {
     int32_t  match_score;      /* off 28: > 0 */
     int32_t  mismatch_penalty; /* off 32: >= 0 */
     int32_t  n_penalty;        /* off 36: >= 0 */
-    uint8_t  soft_mask;        /* off 40: 0 or 1 */
-    uint8_t  compare_reverse;  /* off 41: 0 or 1 */
-    uint8_t  seeding_mode;     /* off 42: 0=Exact, 1=Minimizer, 2=Auto */
-    uint8_t  _pad0;            /* off 43: must be 0 */
-    uint32_t _pad1;            /* off 44: explicit tail padding to 48 bytes, must be 0 */
+    uint8_t  soft_mask;          /* off 40: 0 or 1 */
+    uint8_t  compare_reverse;    /* off 41: 0 or 1 */
+    uint8_t  seeding_mode;       /* off 42: 0=Exact, 1=Minimizer, 2=Auto */
+    uint8_t  max_transitions;    /* off 43: 0 = exact seed, 1 = 1-transition-tolerant seed */
+    int32_t  transition_penalty; /* off 44: >= 0 (defaults to mismatch_penalty) */
 };
 static_assert(sizeof(GeckoCudaConfig) == 48, "GeckoCudaConfig must be exactly 48 bytes");
 
@@ -128,6 +132,7 @@ static_assert(sizeof(GeckoCudaScratchPoolStats) == 48, "GeckoCudaScratchPoolStat
 struct GpuSeqView {
     const uint64_t *bits;
     const uint32_t *special_bm;
+    const uint32_t *special_bm_coarse; /* W4-F8: 1 bit per 1,024 bp (+2 zero pad words); nullptr iff special_bm == nullptr */
     const uint32_t *invalid_bm;
     const uint64_t *sep_pos;
     const uint64_t *iupac_pos;
@@ -141,6 +146,8 @@ struct GpuSeqView {
 struct GpuSeqBuf {
     uint64_t *d_bits;
     uint32_t *d_special_bm;
+    uint32_t *d_special_bm_coarse;    /* W4-F8: nullable, freed in free_gpu_seq[_async] */
+    uint64_t special_bm_coarse_words; /* W4-F8: 0 when d_special_bm_coarse == nullptr */
     uint32_t *d_invalid_bm;
     bool owns_invalid_bm;
     GeckoRun *d_special_runs; /* transient GPU run buffer freed in free_gpu_seq (or post-sync) */
@@ -156,6 +163,7 @@ struct GpuSeqBuf {
         GpuSeqView v{};
         v.bits = d_bits;
         v.special_bm = d_special_bm;
+        v.special_bm_coarse = d_special_bm_coarse;
         v.invalid_bm = d_invalid_bm;
         v.sep_pos = d_sep_pos;
         v.iupac_pos = d_iupac_pos;
@@ -167,6 +175,17 @@ struct GpuSeqBuf {
     }
 };
 
+/* W4-F9: Zero-memory-load 5-stage SWAR 2-bit bit-compress plan (cmem[0] value-passed, 0 B stack).
+ * Order-preserving bijection packing 2*weight <= 24 care bits into [0 .. 2^(2*weight) - 1]
+ * for any palindromic spaced seed of weight <= 12 and span <= 32. */
+struct GeckoSpacedPextPlan {
+    uint64_t mask;
+    uint64_t mv[5];
+    uint32_t weight;    /* care bases in 4..=12; wl when contiguous */
+    uint32_t is_spaced; /* 1 if spaced, 0 if contiguous */
+};
+static_assert(sizeof(GeckoSpacedPextPlan) == 56, "GeckoSpacedPextPlan must be exactly 56 bytes");
+
 struct GpuRefIndex {
     uint32_t *d_tags;              /* Hash-CSR: 32-bit hash tags sorted per bucket; Direct-CSR: nullptr */
     uint32_t *d_vals;              /* 32-bit fast path (< 2^31 bp): (posY << 1) | strand_bit */
@@ -177,13 +196,15 @@ struct GpuRefIndex {
     uint32_t n_valid;
     uint32_t n_kept;
     uint32_t num_buckets;          /* Exact bucket count */
-    int bucket_bits;               /* 2*wl for Direct-CSR; 14..26 for Hash-CSR */
+    int bucket_bits;               /* 2*seed_weight for Direct-CSR; 14..26 for Hash-CSR */
     int shift_bits;                /* 0 for Direct-CSR; 64 - bucket_bits for Hash-CSR */
     int tag_shift;                 /* 0 for Direct-CSR; shift_bits - 32 for Hash-CSR */
     uint32_t part_start;           /* active coarse hash partition range [part_start .. part_end) in 0..256 */
     uint32_t part_end;
     uint32_t bucket_base;          /* 0 for Direct-CSR; part_start << (bucket_bits - 8) for Hash-CSR */
-    bool is_direct_csr;            /* F14: true iff contiguous wl <= 12 Direct-CSR */
+    uint32_t seed_weight;          /* W4-F9: effective care bases (wl for contiguous, popcount(eff_mask)/2 for spaced) */
+    GeckoSpacedPextPlan pext_plan; /* W4-F9: 2-bit care-bit compression plan for Direct-CSR */
+    bool is_direct_csr;            /* F14 + W4-F9: true iff contiguous or palindromic spaced weight <= 12 Direct-CSR */
     bool owns_dropped_bitmap;      /* F15: false when borrowing h->d_global_dropped_bm in multi-slab mode */
     bool has_global_dropped_bm;    /* F15: true iff dropped_bitmap reflects global drops across all slabs */
     bool is_wide_vals;             /* true iff d_vals64 is active instead of d_vals */
@@ -428,6 +449,272 @@ GECKO_HD bool gecko_is_palindromic_canon(uint64_t canon, int wl, uint64_t eff_ma
     return rev == canon;
 }
 
+/* ---- W4-F7 / W4-F8: Dual-compiled prefix-nonneg, long-seg coalesce, dedup, warp-step & coarse special_bm ---- */
+
+/* W4-F7: Exact static prefix-nonnegativity check matching gecko-core/src/stream.rs.
+ * MUST return false whenever max_transitions > 0 (handled dynamically via gecko_all_seed_prefixes_nonneg). */
+GECKO_HD bool gecko_spaced_prefix_nonneg(
+    int wl,
+    uint64_t seed_mask,
+    bool is_spaced,
+    int match_score,
+    int mismatch_penalty,
+    int transition_penalty,
+    uint8_t max_transitions
+) {
+    if (max_transitions > 0U) return false;
+    if (!is_spaced) return true;
+    int64_t worst_pen = (mismatch_penalty >= transition_penalty)
+        ? (int64_t)mismatch_penalty
+        : (int64_t)transition_penalty;
+    int64_t s = 0;
+    for (int i = 0; i < wl; i++) {
+        if (((seed_mask >> (2 * i)) & 3ULL) != 0ULL) {
+            s += (int64_t)match_score;
+        } else {
+            s -= worst_pen;
+        }
+        if (s < 0) return false;
+    }
+    return true;
+}
+
+/* W4-F7: Exact dynamic register-only prefix-nonnegativity check over proper prefixes [0 .. wl - 2]
+ * of a 2-bit LSB-first seed XOR diff. (Full seed prefix wl - 1 is checked via seed_fscore >= 0.) */
+template <bool HAS_TS_PEN>
+GECKO_HD bool gecko_all_seed_prefixes_nonneg(
+    uint64_t diff,
+    int wl,
+    int match_score,
+    int mismatch_penalty,
+    int transition_penalty
+) {
+    if (diff == 0ULL) return true;
+    int pref = 0;
+    for (int i = 0; i < wl - 1; i++) {
+        uint32_t d = (uint32_t)(diff & 3ULL);
+        if (d == 0U) {
+            pref += match_score;
+        } else if constexpr (HAS_TS_PEN) {
+            pref -= (d == 2U) ? transition_penalty : mismatch_penalty;
+        } else {
+            pref -= mismatch_penalty;
+        }
+        if (pref < 0) return false;
+        diff >>= 2;
+    }
+    return true;
+}
+
+/* W4-F7: Collision-free 64-bit (strand, raw_diag) sort/scan key for GpuFrag (valid up to 2^62 bp). */
+GECKO_HD uint64_t gecko_frag_sd_key64(const GpuFrag &f) {
+    int64_t raw_diag = (int64_t)f.xStart - (int64_t)f.yStart;
+    uint64_t diag_u = (uint64_t)(raw_diag + (1LL << 62)) & 0x7FFFFFFFFFFFFFFFULL;
+    return ((uint64_t)(f.flags & 1U) << 63) | diag_u;
+}
+
+/* W4-F7: Pack (seg_start, seg_len) for d_long_seeds so bit-bounded SortKeys on [32..32+idx_bits) sorts by seg_start. */
+GECKO_HD uint64_t gecko_pack_long_seg(uint32_t seg_start, uint32_t seg_len) {
+    return ((uint64_t)seg_start << 32) | (uint64_t)seg_len;
+}
+
+GECKO_HD uint64_t gecko_hit_strand_diag_tile(HitKeyLayout lay, uint64_t key) {
+    return key >> lay.x_bits;
+}
+
+/* W4-F7: Host reference implementation matching coalesce_long_segs_kernel (aligned block coalescing). */
+static inline std::vector<uint64_t> gecko_coalesce_long_segs_host(
+    const uint64_t *hits,
+    const uint64_t *sorted_segs,
+    uint32_t n_long,
+    HitKeyLayout key_layout
+) {
+    constexpr uint32_t CW = GECKO_COALESCE_WIDTH;
+    std::vector<uint64_t> out;
+    out.reserve(n_long);
+    for (uint32_t i = 0U; i < n_long; i++) {
+        uint64_t seg_i = sorted_segs[i];
+        uint32_t s_i = (uint32_t)(seg_i >> 32);
+        uint32_t l_i = (uint32_t)(seg_i & 0xFFFFFFFFULL);
+        uint64_t sd_i = gecko_hit_strand_diag_tile(key_layout, hits[s_i]);
+        if (i > 0U && ((i & (CW - 1U)) != 0U)) {
+            uint64_t prev = sorted_segs[i - 1U];
+            uint32_t ps = (uint32_t)(prev >> 32);
+            uint32_t pl = (uint32_t)(prev & 0xFFFFFFFFULL);
+            if (ps + pl == s_i && gecko_hit_strand_diag_tile(key_layout, hits[ps]) == sd_i) {
+                continue;
+            }
+        }
+        uint32_t max_j = (i & ~(CW - 1U)) + CW;
+        if (max_j > n_long) max_j = n_long;
+        uint32_t cur_end = s_i + l_i;
+        for (uint32_t j = i + 1U; j < max_j; j++) {
+            uint64_t nxt = sorted_segs[j];
+            uint32_t ns = (uint32_t)(nxt >> 32);
+            uint32_t nl = (uint32_t)(nxt & 0xFFFFFFFFULL);
+            if (ns != cur_end || gecko_hit_strand_diag_tile(key_layout, hits[ns]) != sd_i) {
+                break;
+            }
+            cur_end += nl;
+        }
+        out.push_back(gecko_pack_long_seg(s_i, cur_end - s_i));
+    }
+    return out;
+}
+
+/* W4-F8b: Exact 100% lossless single-pass backward wl-block rejected-HSP skip (host mirror of
+ * GPU gecko_rejected_skip_warp). Because suf_min[b] is monotonically non-decreasing in b,
+ * (forall b < safe_b: blk_max[b] <= suf_min[b+1] && blk_min[b] > 0) is mathematically
+ * equivalent to (forall b < safe_b: max_{j<=b} blk_max[j] <= suf_min[b+1] && blk_min[b] > 0)
+ * (matching crates/gecko-core/src/extend.rs::exact_rejected_skip_impl with lookahead=1).
+ * Processes 32 wl-bp blocks per warp group walking backward from xfilmax to posX with 0 arrays. */
+static inline int64_t gecko_rejected_skip_blocks_host(
+    const int *base_deltas,
+    uint32_t span,
+    int64_t posX,
+    int64_t xfilmax,
+    int fwd_fscoreMax,
+    int wl,
+    bool is_spaced
+) {
+    if (wl <= 0 || wl > 32) return posX;
+    uint32_t wl_u = (uint32_t)wl;
+    uint32_t n_blocks = (span + wl_u - 1U) / wl_u;
+    if (n_blocks <= 1U) return posX;
+
+    uint32_t n_groups = (n_blocks + 31U) >> 5;
+    int running_end_s = fwd_fscoreMax;
+    int running_suf_min = 0x7FFFFFFF;
+    uint32_t safe_b = n_blocks - 1U;
+
+    for (int g = (int)n_groups - 1; g >= 0; g--) {
+        int c_sum[32], c_min_pref[32], c_max_pref[32];
+        int incl_sum[32];
+        int acc = 0;
+        for (uint32_t lane = 0U; lane < 32U; lane++) {
+            uint32_t b = ((uint32_t)g << 5) + lane;
+            if (b < n_blocks) {
+                uint32_t boff = b * wl_u;
+                uint32_t blen = (span - boff < wl_u) ? (span - boff) : wl_u;
+                int pref = 0;
+                int mn = 0x7FFFFFFF;
+                int mx = 0;
+                for (uint32_t s = 0U; s < blen; s++) {
+                    pref += base_deltas[boff + s];
+                    if (pref < mn) mn = pref;
+                    if (pref > mx) mx = pref;
+                }
+                c_sum[lane] = pref;
+                c_min_pref[lane] = mn;
+                c_max_pref[lane] = mx;
+            } else {
+                c_sum[lane] = 0;
+                c_min_pref[lane] = 0x7FFFFFFF;
+                c_max_pref[lane] = 0;
+            }
+            acc += c_sum[lane];
+            incl_sum[lane] = acc;
+        }
+        int blk_total = incl_sum[31];
+        int blk_start_s = running_end_s - blk_total;
+        int c_min[32], c_max[32], suf_min[32];
+        for (uint32_t lane = 0U; lane < 32U; lane++) {
+            uint32_t b = ((uint32_t)g << 5) + lane;
+            int enter_s = blk_start_s + (incl_sum[lane] - c_sum[lane]);
+            c_min[lane] = (b < n_blocks) ? (enter_s + c_min_pref[lane]) : 0x7FFFFFFF;
+            c_max[lane] = (b < n_blocks) ? (enter_s + c_max_pref[lane]) : (-0x7FFFFFFF - 1);
+        }
+        int cur_sm = running_suf_min;
+        for (int lane = 31; lane >= 0; lane--) {
+            if (c_min[lane] < cur_sm) cur_sm = c_min[lane];
+            suf_min[lane] = cur_sm;
+        }
+        for (uint32_t lane = 0U; lane < 32U; lane++) {
+            uint32_t b = ((uint32_t)g << 5) + lane;
+            if (b + 1U < n_blocks) {
+                int next_sm = (lane < 31U) ? suf_min[lane + 1U] : running_suf_min;
+                if (!(c_min[lane] > 0 && c_max[lane] <= next_sm)) {
+                    safe_b = b;
+                    break; /* earliest failing lane in this group == __ffs(bad_mask) - 1 */
+                }
+            }
+        }
+        running_end_s = blk_start_s;
+        running_suf_min = suf_min[0];
+    }
+
+    if (running_end_s != 0 || safe_b == 0U) return posX;
+    int64_t raw_end = posX + (int64_t)((uint64_t)safe_b * (uint64_t)wl_u) - 1LL;
+    int64_t max_sp = is_spaced ? (xfilmax - (int64_t)(wl - 1)) : xfilmax;
+    int64_t res = (raw_end < max_sp) ? raw_end : max_sp;
+    return (res > posX) ? res : posX;
+}
+
+/* W4-F8: Exact 32-bp clean chunk prefix summary for 1,024-bp parallel warp stepping.
+ * - FORWARD=true:  d64 LSB = step s=0, MSB = step s=31 (scan right: d64 & 3, d64 >>= 2).
+ * - FORWARD=false: d64 MSB = step s=0, LSB = step s=31 (scan left:  d64 >> 62, d64 <<= 2, zero rev!).
+ * - out_min_pref   = min_{0 <= s < 32} P(s)  (exact earliest <0 detection, incl. negative enter_score).
+ * - out_max_pref   = max(0, max_{0 <= s < 32, d_s==0} P(s)) in [0 .. 32*match_score] (0-overflow proof).
+ * - out_max_packed = (best_s & 31U) | ((best_matches & 63U) << 5)  (11 bits in 1 uint32_t). */
+template <bool FORWARD, bool HAS_TS_PEN>
+GECKO_HD void gecko_score_32bp_clean_chunk(
+    uint64_t d64,
+    int match_score,
+    int mismatch_penalty,
+    int transition_penalty,
+    int &out_sum,
+    int &out_matches,
+    int &out_min_pref,
+    int &out_max_pref,
+    uint32_t &out_max_packed
+) {
+    if (d64 == 0ULL) {
+        int full = 32 * match_score;
+        out_sum = full;
+        out_matches = 32;
+        out_min_pref = match_score;
+        out_max_pref = full;
+        out_max_packed = 31U | (32U << 5);
+        return;
+    }
+    int pref = 0;
+    int matches = 0;
+    int min_p = 0x7FFFFFFF; /* INT_MAX; unconditionally overwritten at s == 0 */
+    int max_p = 0;
+    uint32_t max_pk = 0U;
+#if defined(__CUDA_ARCH__)
+    #pragma unroll 1
+#endif
+    for (int s = 0; s < 32; s++) {
+        uint32_t d;
+        if constexpr (FORWARD) {
+            d = (uint32_t)(d64 & 3ULL);
+            d64 >>= 2;
+        } else {
+            d = (uint32_t)(d64 >> 62);
+            d64 <<= 2;
+        }
+        if (d == 0U) {
+            pref += match_score;
+            matches++;
+            if (pref > max_p) {
+                max_p = pref;
+                max_pk = (uint32_t)s | ((uint32_t)matches << 5);
+            }
+        } else if constexpr (HAS_TS_PEN) {
+            pref -= (d == 2U) ? transition_penalty : mismatch_penalty;
+        } else {
+            pref -= mismatch_penalty;
+        }
+        if (pref < min_p) min_p = pref;
+    }
+    out_sum = pref;
+    out_matches = matches;
+    out_min_pref = min_p;
+    out_max_pref = max_p;
+    out_max_packed = max_pk;
+}
+
 /* ---- W3-F14 / W3-F15: Dual-compiled Minimizer, mix48, 2-bit expand, two-hit & ScratchPool ---- */
 
 static constexpr int      GECKO_MINIMIZER_MIN_K      = 18;
@@ -461,12 +748,13 @@ GECKO_HD bool gecko_cuda_should_use_minimizer(
     int wl,
     bool is_spaced,
     uint32_t two_hit_window,
-    uint32_t freq_limit
+    uint32_t freq_limit,
+    uint8_t max_transitions = 0U
 ) {
     if (seeding_mode != GECKO_SEEDING_MINIMIZER && seeding_mode != GECKO_SEEDING_AUTO) {
         return false;
     }
-    if (is_spaced || two_hit_window > 0U || freq_limit == 0U) return false;
+    if (is_spaced || two_hit_window > 0U || freq_limit == 0U || max_transitions > 0U) return false;
     int kp = 0, w = 0;
     return gecko_minimizer_params(wl, kp, w);
 }
@@ -614,6 +902,434 @@ GECKO_HD bool gecko_is_bit_set(const uint32_t *bm, PosT pos) {
 #else
     return ((bm[pos >> 5] >> ((uint32_t)pos & 31U)) & 1U) != 0U;
 #endif
+}
+
+/* W4-F8: Word count for 1-bit-per-1,024-bp coarse special_bm (+2 trailing zero padding words) */
+static inline uint64_t gecko_coarse_special_words(uint64_t len) {
+    if (len == 0ULL) return 0ULL;
+    uint64_t n_coarse_bits = (len + 1023ULL) >> 10;
+    return ((n_coarse_bits + 31ULL) >> 5) + 2ULL;
+}
+
+/* W4-F8: Host reference builder matching build_coarse_special_bm_kernel bit-for-bit */
+static inline void gecko_build_coarse_special_bm_host(
+    const uint32_t *special_bm,
+    uint64_t len,
+    uint32_t *out_coarse_bm
+) {
+    if (!special_bm || !out_coarse_bm || len == 0ULL) return;
+    uint64_t n_bm_words = (len + 31ULL) >> 5;
+    uint64_t n_coarse_bits = (len + 1023ULL) >> 10;
+    uint64_t n_out_words = (n_coarse_bits + 31ULL) >> 5;
+    for (uint64_t cw = 0ULL; cw < n_out_words; cw++) {
+        uint32_t out_word = 0U;
+        uint64_t base_w = cw << 10;
+        for (uint32_t bit = 0U; bit < 32U; bit++) {
+            uint64_t w_lo = base_w + ((uint64_t)bit << 5);
+            uint64_t w_hi = w_lo + 32ULL;
+            if (w_hi > n_bm_words) w_hi = n_bm_words;
+            uint32_t acc = 0U;
+            for (uint64_t w = w_lo; w < w_hi; w++) {
+                acc |= special_bm[w];
+            }
+            if (acc != 0U) out_word |= (1U << bit);
+        }
+        out_coarse_bm[cw] = out_word;
+    }
+    out_coarse_bm[n_out_words] = 0U;
+    out_coarse_bm[n_out_words + 1ULL] = 0U;
+}
+
+/* W4-F8: Fast branch-minimal conservative window-clean check for ANY window with
+ * 1 <= win_len <= 1024 (32, 64, 96, 110, 160, 512, 1024 bp, arbitrary alignment, 32/64-bit coords).
+ * Guaranteed: returns true => EVERY bit in special_bm[start .. start + win_len) is 0.
+ * Relies on +2 trailing zero padding words on coarse_bm for safe w0 + 1 access. */
+template <typename PosT>
+GECKO_HD bool gecko_coarse_window_clean_le1024(
+    const uint32_t *coarse_bm,
+    PosT start,
+    uint32_t win_len
+) {
+    if (!coarse_bm || win_len == 0U) return true;
+    PosT b0 = start >> 10;
+    PosT b1 = (start + (PosT)(win_len - 1U)) >> 10;
+    PosT w0 = b0 >> 5;
+    uint32_t bit0 = (uint32_t)b0 & 31U;
+#ifdef __CUDA_ARCH__
+    uint32_t word0 = __ldg(&coarse_bm[w0]);
+#else
+    uint32_t word0 = coarse_bm[w0];
+#endif
+    uint32_t cross = (uint32_t)(b1 != b0);          /* 0 or 1 (since win_len <= 1024 => b1 <= b0 + 1) */
+    uint32_t mask0 = (1U + (cross << 1)) << bit0;   /* 1U<<bit0 if same block; 3U<<bit0 if crossing */
+    if ((word0 & mask0) != 0U) return false;
+    if (cross != 0U && bit0 == 31U) {
+#ifdef __CUDA_ARCH__
+        return (__ldg(&coarse_bm[w0 + (PosT)1]) & 1U) == 0U;
+#else
+        return (coarse_bm[w0 + (PosT)1] & 1U) == 0U;
+#endif
+    }
+    return true;
+}
+
+/* W4-F8: General conservative window-clean check for ANY win_len >= 1 (incl. > 1024 bp) */
+template <typename PosT>
+GECKO_HD bool gecko_coarse_window_clean(
+    const uint32_t *coarse_bm,
+    PosT start,
+    uint32_t win_len
+) {
+    if (!coarse_bm || win_len == 0U) return true;
+    if (win_len <= 1024U) {
+        return gecko_coarse_window_clean_le1024<PosT>(coarse_bm, start, win_len);
+    }
+    PosT b0 = start >> 10;
+    PosT b1 = (start + (PosT)(win_len - 1U)) >> 10;
+    PosT w0 = b0 >> 5;
+    PosT w1 = b1 >> 5;
+    uint32_t bit0 = (uint32_t)b0 & 31U;
+    uint32_t bit1 = (uint32_t)b1 & 31U;
+#ifdef __CUDA_ARCH__
+    uint32_t word0 = __ldg(&coarse_bm[w0]);
+#else
+    uint32_t word0 = coarse_bm[w0];
+#endif
+    if (w0 == w1) {
+        uint32_t mask = (0xFFFFFFFFU << bit0) & (0xFFFFFFFFU >> (31U - bit1));
+        return (word0 & mask) == 0U;
+    }
+    if ((word0 & (0xFFFFFFFFU << bit0)) != 0U) return false;
+    for (PosT w = w0 + (PosT)1; w < w1; w++) {
+#ifdef __CUDA_ARCH__
+        if (__ldg(&coarse_bm[w]) != 0U) return false;
+#else
+        if (coarse_bm[w] != 0U) return false;
+#endif
+    }
+#ifdef __CUDA_ARCH__
+    uint32_t word1 = __ldg(&coarse_bm[w1]);
+#else
+    uint32_t word1 = coarse_bm[w1];
+#endif
+    return (word1 & (0xFFFFFFFFU >> (31U - bit1))) == 0U;
+}
+
+/* ---- W4-F9 + W4-F10: Spaced Direct-CSR PEXT, Density-Aware Tiling & 1-Sector Exact Clean Pre-Reject ---- */
+
+GECKO_HD uint32_t gecko_popcount64(uint64_t x) {
+#ifdef __CUDA_ARCH__
+    return (uint32_t)__popcll((unsigned long long)x);
+#else
+    return (uint32_t)__builtin_popcountll((unsigned long long)x);
+#endif
+}
+
+/* Validate 2-bit-aligned, in-span, palindromic spaced-seed mask with weight >= 4 (mirrors ref_index.rs). */
+GECKO_HD bool gecko_is_valid_2bit_spaced_mask(uint64_t sm, int wl) {
+    if (wl <= 0 || wl > 32) return false;
+    uint32_t bits = gecko_popcount64(sm);
+    if ((bits & 1U) != 0U || bits < 8U) return false;
+    if (((sm ^ (sm >> 1)) & 0x5555555555555555ULL) != 0ULL) return false;
+    uint64_t span_mask = (wl == 32) ? ~0ULL : ((1ULL << (2 * wl)) - 1ULL);
+    if ((sm & ~span_mask) != 0ULL) return false;
+    uint64_t rev = gecko_reverse_32_2bit(sm) >> (64 - 2 * wl);
+    return rev == sm;
+}
+
+/* Build 5-stage 2-bit-aligned Hacker's Delight compress_right plan (mirrors crates/gecko-core/src/spaced.rs). */
+GECKO_HD GeckoSpacedPextPlan gecko_make_spaced_pext_plan(uint64_t eff_mask, int wl, bool is_spaced) {
+    GeckoSpacedPextPlan plan{};
+    plan.mask = eff_mask;
+    plan.weight = is_spaced ? (gecko_popcount64(eff_mask) / 2U) : (uint32_t)wl;
+    plan.is_spaced = is_spaced ? 1U : 0U;
+    if (!is_spaced) {
+        return plan;
+    }
+    uint64_t m = eff_mask;
+    uint64_t mk = (~m) << 1;
+    for (int i = 0; i < 6; i++) {
+        uint64_t mp = mk ^ (mk << 1);
+        mp ^= mp << 2;
+        mp ^= mp << 4;
+        mp ^= mp << 8;
+        mp ^= mp << 16;
+        mp ^= mp << 32;
+        uint64_t mv = mp & m;
+        if (i > 0) {
+            plan.mv[i - 1] = mv;
+        }
+        uint32_t shift = 1U << i;
+        m = (m ^ mv) | (mv >> shift);
+        mk &= ~mp;
+    }
+    return plan;
+}
+
+/* Zero-memory-load, 0-stack order-preserving bit-compress packing 2*weight <= 24 care bits into [0..2^(2*weight)). */
+GECKO_HD uint32_t gecko_spaced_pext(uint64_t x, const GeckoSpacedPextPlan &plan) {
+    if (!plan.is_spaced) return (uint32_t)x;
+    uint64_t v = x & plan.mask;
+    uint64_t t;
+    t = v & plan.mv[0]; v = (v ^ t) | (t >> 2);
+    t = v & plan.mv[1]; v = (v ^ t) | (t >> 4);
+    t = v & plan.mv[2]; v = (v ^ t) | (t >> 8);
+    t = v & plan.mv[3]; v = (v ^ t) | (t >> 16);
+    t = v & plan.mv[4]; v = (v ^ t) | (t >> 32);
+    return (uint32_t)v;
+}
+
+/* W4-F9: Unified Direct-CSR eligibility for contiguous wl <= 12 AND palindromic spaced weight <= 12 (incl. w12s18). */
+GECKO_HD bool gecko_direct_csr_eligible(
+    bool is_spaced,
+    bool part_filter,
+    uint32_t n_valid,
+    int wl,
+    uint64_t eff_mask,
+    int &out_weight
+) {
+    int weight = is_spaced ? (int)(gecko_popcount64(eff_mask) / 2U) : wl;
+    out_weight = weight;
+    if (part_filter || n_valid == 0U || weight < 8 || weight > 12) return false;
+    if (is_spaced && !gecko_is_valid_2bit_spaced_mask(eff_mask, wl)) return false;
+    return (weight <= 10) || ((1ULL << (2 * weight)) <= 4ULL * (uint64_t)n_valid);
+}
+
+/* W4-F10: Density-aware initial tile sizing targeting est_hits <= 0.65 * hits_cap while leaving
+ * minimizer and default contiguous k >= 16 paths 100% unchanged. */
+GECKO_HD uint64_t gecko_choose_init_tile_bp(
+    bool is_minimizer,
+    int wl,
+    uint32_t seed_weight,
+    bool is_spaced,
+    uint32_t n_kept,
+    uint8_t max_transitions,
+    bool soft_mask,
+    bool prereject_active,
+    uint32_t hits_cap
+) {
+    if (is_minimizer) {
+        return (wl >= 24) ? (64ULL << 20) : (32ULL << 20);
+    }
+    /* Default contiguous k >= 16 (T=0): preserve exact baseline tile size (0% regression). */
+    if (!is_spaced && max_transitions == 0U && wl >= 16) {
+        uint64_t tile = (wl <= 19) ? (4ULL << 20) : GECKO_QUERY_TILE_BP;
+        if (!soft_mask && tile > (1ULL << 20)) tile >>= 1;
+        return tile;
+    }
+
+    uint64_t tile = GECKO_QUERY_TILE_BP;
+    uint32_t eff_w = (seed_weight > 0U) ? seed_weight : (uint32_t)wl;
+    if (eff_w <= 11U) {
+        tile = 1ULL << 20;
+    } else if (eff_w <= 14U) {
+        tile = (hits_cap >= (16U << 20)) ? (4ULL << 20) : (1ULL << 20);
+    } else if (eff_w <= 19U) {
+        tile = 4ULL << 20;
+    }
+    if (max_transitions > 0U) {
+        uint64_t ts_cap = (eff_w <= 14U) ? (512ULL << 10) : (1ULL << 20);
+        if (tile > ts_cap) tile = ts_cap;
+    }
+    if (!soft_mask && tile > (1ULL << 20)) {
+        tile >>= 1;
+    }
+
+    /* Density-aware refinement for low-weight spaced/Direct-CSR or T=1 workloads */
+    if (n_kept > 0U && hits_cap > 0U && eff_w <= 14U) {
+        double canon_space = (double)(1ULL << (2U * eff_w - 1U));
+        double mean_occ = (double)n_kept / canon_space;
+        if (mean_occ < 1.0) mean_occ = 1.0;
+        double skew = soft_mask ? 0.9 : 2.2;
+        double probes = (max_transitions > 0U) ? (double)(1U + eff_w) : 1.0;
+        double est_hits_per_bp = mean_occ * skew * probes;
+        if (prereject_active) {
+            /* Conservative 4x reduction (empirical pre-reject drops 80-92% of noise hits) */
+            est_hits_per_bp *= 0.25;
+        }
+        double target_hits = 0.70 * (double)hits_cap;
+        if (est_hits_per_bp > 0.0) {
+            uint64_t max_bp = (uint64_t)(target_hits / est_hits_per_bp);
+            /* Floor to power of 2 in [256 KiB .. tile] */
+            uint64_t pow2 = 256ULL << 10;
+            while ((pow2 << 1) <= tile && (pow2 << 1) <= max_bp) {
+                pow2 <<= 1;
+            }
+            if (pow2 < tile) tile = pow2;
+        }
+    }
+    return tile;
+}
+
+/* W6-F1: 100% lossless 64-bp bidirectional clean pre-reject helper (popcnt seed + 64-bp fwd +
+ * 64-bp bwd + optional conservative FP32 similarity rejection).
+ * Returns true IFF the hit provably cannot produce an accepted HSP:
+ *  1) [posX - 64 .. posX + wl + 64) and [posY_s - 64 .. posY_s + wl + 64) are in-bounds AND
+ *     100% special-free per the conservative coarse special_bm summary,
+ *  2) exact seed_fscore >= 0 (computed via 1-cycle popcnt),
+ *  3) forward clean extension strictly reaches fscore < 0 within <= 64 bp,
+ *  4) backward clean extension (starting at fscoreMax) strictly reaches bscore < 0 within <= 64 bp,
+ *  5) exact length <= min_len, OR (sim_th > 0 && exact score strictly below sim_th - 0.05%).
+ * Zero stack, zero bit-reversal, zero FP64, dual host+device for ASan/UBSan parity testing. */
+GECKO_HD int gecko_popcnt64(uint64_t x) {
+#if defined(__CUDA_ARCH__)
+    return __popcll(x);
+#else
+    return __builtin_popcountll(x);
+#endif
+}
+
+template <bool HAS_TS_PEN, typename PosT>
+GECKO_HD bool gecko_clean_64bp_prereject(
+    const uint64_t *seqX_bits,
+    const uint32_t *seqX_coarse,
+    uint64_t seqX_len,
+    const uint64_t *seqY_s_bits,
+    const uint32_t *seqY_s_coarse,
+    uint64_t seqY_s_len,
+    PosT posX,
+    PosT posY_s,
+    int wl,
+    uint32_t min_len,
+    float sim_th,
+    int match_score,
+    int mismatch_penalty,
+    int transition_penalty
+) {
+    if (min_len < 32U || wl <= 0 || wl > 32) return false;
+    if ((uint64_t)posX < 32ULL || (uint64_t)posY_s < 32ULL) return false;
+    if ((uint64_t)posX + (uint64_t)wl + 32ULL > seqX_len ||
+        (uint64_t)posY_s + (uint64_t)wl + 32ULL > seqY_s_len) {
+        return false;
+    }
+
+    uint32_t max_bwd_chunks = ((uint64_t)posX >= 64ULL && (uint64_t)posY_s >= 64ULL) ? 2U : 1U;
+    uint32_t max_fwd_chunks = ((uint64_t)posX + (uint64_t)wl + 64ULL <= seqX_len &&
+                               (uint64_t)posY_s + (uint64_t)wl + 64ULL <= seqY_s_len) ? 2U : 1U;
+    uint32_t bwd_span = max_bwd_chunks << 5;
+    uint32_t fwd_span = max_fwd_chunks << 5;
+    uint32_t win_len = bwd_span + (uint32_t)wl + fwd_span; /* <= 160 <= 1024 */
+    if (!gecko_coarse_window_clean_le1024<PosT>(seqX_coarse, (PosT)(posX - (PosT)bwd_span), win_len) ||
+        !gecko_coarse_window_clean_le1024<PosT>(seqY_s_coarse, (PosT)(posY_s - (PosT)bwd_span), win_len)) {
+        return false;
+    }
+
+    /* Step 1: O(1) popcnt exact seed score over wl bases */
+    uint64_t span_mask = (wl == 32) ? ~0ULL : ((1ULL << (2 * wl)) - 1ULL);
+    uint64_t d_seed = (gecko_load_32_2bit<PosT>(seqX_bits, posX)
+                     ^ gecko_load_32_2bit<PosT>(seqY_s_bits, posY_s)) & span_mask;
+    int seed_fscore;
+    if constexpr (HAS_TS_PEN) {
+        int ts = gecko_popcnt64(((d_seed >> 1) & ~d_seed) & 0x5555555555555555ULL);
+        int tv = gecko_popcnt64(d_seed & 0x5555555555555555ULL);
+        int ident = wl - ts - tv;
+        seed_fscore = ident * match_score - ts * transition_penalty - tv * mismatch_penalty;
+    } else {
+        int mm = gecko_popcnt64((d_seed | (d_seed >> 1)) & 0x5555555555555555ULL);
+        int ident = wl - mm;
+        seed_fscore = ident * match_score - mm * mismatch_penalty;
+    }
+    if (seed_fscore < 0) return false;
+
+    /* Step 2: Forward clean extension up to 64 bp (1-2 x 32 bp) */
+    int fscore = seed_fscore;
+    int fscoreMax = seed_fscore;
+    uint32_t fwd_best = 0U;
+    bool fwd_died = false;
+    for (uint32_t chunk = 0U; chunk < max_fwd_chunks && !fwd_died; chunk++) {
+        uint32_t base_off = chunk << 5;
+        uint64_t df = gecko_load_32_2bit<PosT>(seqX_bits, (PosT)(posX + (PosT)(wl + (int)base_off)))
+                    ^ gecko_load_32_2bit<PosT>(seqY_s_bits, (PosT)(posY_s + (PosT)(wl + (int)base_off)));
+#if defined(__CUDA_ARCH__)
+        #pragma unroll 1
+#endif
+        for (uint32_t s = 0U; s < 32U; s++) {
+            uint32_t d = (uint32_t)(df & 3ULL);
+            df >>= 2;
+            if (d == 0U) {
+                fscore += match_score;
+                if (fscore > fscoreMax) {
+                    fscoreMax = fscore;
+                    fwd_best = base_off + s + 1U;
+                }
+            } else if constexpr (HAS_TS_PEN) {
+                fscore -= (d == 2U) ? transition_penalty : mismatch_penalty;
+                if (fscore < 0) { fwd_died = true; break; }
+            } else {
+                fscore -= mismatch_penalty;
+                if (fscore < 0) { fwd_died = true; break; }
+            }
+        }
+    }
+    if (!fwd_died) return false;
+    if (sim_th <= 0.0f && ((uint32_t)wl + fwd_best) > min_len) return false;
+
+    /* Step 3: Backward clean extension up to 64 bp (1-2 x 32 bp, MSB-first, zero bit-reversal) */
+    int bscore = fscoreMax;
+    int bscoreMax = fscoreMax;
+    uint32_t bwd_best = 0U;
+    bool bwd_died = false;
+    for (uint32_t chunk = 0U; chunk < max_bwd_chunks && !bwd_died; chunk++) {
+        uint32_t base_off = chunk << 5;
+        uint64_t db = gecko_load_32_2bit<PosT>(seqX_bits, (PosT)(posX - (PosT)(32U + base_off)))
+                    ^ gecko_load_32_2bit<PosT>(seqY_s_bits, (PosT)(posY_s - (PosT)(32U + base_off)));
+#if defined(__CUDA_ARCH__)
+        #pragma unroll 1
+#endif
+        for (uint32_t s = 0U; s < 32U; s++) {
+            uint32_t d = (uint32_t)(db >> 62);
+            db <<= 2;
+            if (d == 0U) {
+                bscore += match_score;
+                if (bscore > bscoreMax) {
+                    bscoreMax = bscore;
+                    bwd_best = base_off + s + 1U;
+                }
+            } else if constexpr (HAS_TS_PEN) {
+                bscore -= (d == 2U) ? transition_penalty : mismatch_penalty;
+                if (bscore < 0) { bwd_died = true; break; }
+            } else {
+                bscore -= mismatch_penalty;
+                if (bscore < 0) { bwd_died = true; break; }
+            }
+        }
+    }
+    if (!bwd_died) return false;
+
+    uint32_t length = (uint32_t)wl + fwd_best + bwd_best;
+    if (length <= min_len) return true;
+    if (sim_th > 0.0f) {
+        if (bscoreMax <= 0) return true;
+        float thresh = (sim_th > 0.05f) ? (sim_th - 0.05f) : 0.0f;
+        if (((float)bscoreMax * 100.0f) < thresh * ((float)length * (float)match_score)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/* Backwards-compatible wrapper for legacy 1-sector probe callers & host unit tests. */
+template <bool HAS_TS_PEN, typename PosT>
+GECKO_HD bool gecko_clean_1sector_prereject(
+    const uint64_t *seqX_bits,
+    const uint32_t *seqX_coarse,
+    uint64_t seqX_len,
+    const uint64_t *seqY_s_bits,
+    const uint32_t *seqY_s_coarse,
+    uint64_t seqY_s_len,
+    PosT posX,
+    PosT posY_s,
+    int wl,
+    uint32_t min_len,
+    int match_score,
+    int mismatch_penalty,
+    int transition_penalty
+) {
+    return gecko_clean_64bp_prereject<HAS_TS_PEN, PosT>(
+        seqX_bits, seqX_coarse, seqX_len,
+        seqY_s_bits, seqY_s_coarse, seqY_s_len,
+        posX, posY_s, wl, min_len, 0.0f,
+        match_score, mismatch_penalty, transition_penalty);
 }
 
 /* Pack / unpack tile-relative hit keys (dual-compiled for GPU kernels & host parity tests) */
@@ -998,10 +1714,12 @@ struct GeckoCudaProfile {
     double l2_scatter_ms = 0.0;
     double l2_probe_ms = 0.0;
     double mono_probe_ms = 0.0;
+    double prerej_ms = 0.0;
     double sort_hits_ms = 0.0;
     double two_hit_ms = 0.0;
     double extend_short_ms = 0.0;
     double extend_long_ms = 0.0;
+    double dedup_frags_ms = 0.0;
     double d2h_frags_ms = 0.0;
 
     /* Ref-level metadata (preserved across repeated CudaPreparedRef::query calls) */
@@ -1018,6 +1736,7 @@ struct GeckoCudaProfile {
     uint32_t num_tiles = 0U;
     uint32_t two_hit_window = 0U;
     uint64_t two_hit_dropped = 0ULL;
+    uint64_t prerej_dropped = 0ULL;
     uint64_t tile0_valid_q = 0ULL;
     uint64_t tile0_bypassed_q = 0ULL;
     uint64_t long_seeds = 0ULL;
@@ -1056,10 +1775,12 @@ struct GeckoCudaProfile {
         l2_scatter_ms = 0.0;
         l2_probe_ms = 0.0;
         mono_probe_ms = 0.0;
+        prerej_ms = 0.0;
         sort_hits_ms = 0.0;
         two_hit_ms = 0.0;
         extend_short_ms = 0.0;
         extend_long_ms = 0.0;
+        dedup_frags_ms = 0.0;
         d2h_frags_ms = 0.0;
         h2d_recorded = false;
         h2d_bm_recorded = false;
@@ -1067,6 +1788,7 @@ struct GeckoCudaProfile {
         num_tiles = 0U;
         two_hit_window = 0U;
         two_hit_dropped = 0ULL;
+        prerej_dropped = 0ULL;
         tile0_valid_q = 0ULL;
         tile0_bypassed_q = 0ULL;
         long_seeds = 0ULL;
@@ -1240,6 +1962,20 @@ __device__ __forceinline__ uint32_t load_32_1bit(const uint32_t * __restrict__ b
     return (lo >> shift) | (hi << (32U - shift));
 }
 
+template <typename PosT>
+__device__ __forceinline__ bool coarse_window_clean_le1024(
+    const uint32_t * __restrict__ coarse_bm, PosT start, uint32_t win_len
+) {
+    return gecko_coarse_window_clean_le1024<PosT>(coarse_bm, start, win_len);
+}
+
+template <typename PosT>
+__device__ __forceinline__ bool coarse_window_clean(
+    const uint32_t * __restrict__ coarse_bm, PosT start, uint32_t win_len
+) {
+    return gecko_coarse_window_clean<PosT>(coarse_bm, start, win_len);
+}
+
 __device__ __forceinline__ uint8_t base_2bit_to_ascii(uint32_t b) {
     return (b == 0U) ? (uint8_t)'A' : (b == 1U) ? (uint8_t)'C' : (b == 2U) ? (uint8_t)'G' : (uint8_t)'T';
 }
@@ -1339,6 +2075,13 @@ int gpu_fill_runs_bitmap(
     cudaStream_t stream = 0
 );
 
+int gpu_build_coarse_special_bm(
+    const uint32_t *d_special_bm,
+    uint64_t len,
+    uint32_t *d_coarse_bm,
+    cudaStream_t stream = 0
+);
+
 void gpu_build_revcomp_2bit(
     const uint64_t *d_src_bits,
     uint64_t *d_dst_bits,
@@ -1346,7 +2089,8 @@ void gpu_build_revcomp_2bit(
     uint32_t *d_dst_special_bm,
     uint64_t len,
     GeckoCudaProfile *prof = nullptr,
-    cudaStream_t stream = 0
+    cudaStream_t stream = 0,
+    uint32_t *d_dst_special_bm_coarse = nullptr
 );
 
 uint64_t gpu_count_valid_kmers(
@@ -1401,6 +2145,12 @@ uint32_t gpu_query_tile_left_maximal(
     uint64_t seed_mask,
     bool compare_reverse,
     uint32_t two_hit_window,
+    uint8_t max_transitions,
+    uint32_t min_len,
+    float sim_th,
+    int match_score,
+    int mismatch_penalty,
+    int transition_penalty,
     uint64_t tile_start,
     uint64_t tile_end,
     HitKeyLayout key_layout,
@@ -1422,6 +2172,7 @@ uint32_t gpu_query_tile_left_maximal(
     uint64_t *out_valid_q = nullptr,
     uint64_t *out_bypassed_q = nullptr,
     uint32_t *out_two_hit_dropped = nullptr,
+    uint64_t *out_prerejected_hits = nullptr,
     GeckoCudaProfile *prof = nullptr,
     cudaStream_t stream = 0
 );
@@ -1468,6 +2219,17 @@ uint32_t gpu_query_tile_minimizer(
     cudaStream_t stream = 0
 );
 
+/* W4-F7: CUB bit-bounded SortKeys on d_long_seeds (defined in cuda_bridge.cu so cuda_extend.cu stays 100% CUB-free) */
+uint64_t *gpu_sort_long_segs_cub(
+    uint64_t *d_buf_a,
+    uint64_t *d_buf_b,
+    uint32_t n_long,
+    uint32_t n_hits,
+    void *&d_cub_temp,
+    size_t &cub_temp_cap,
+    cudaStream_t stream = 0
+);
+
 uint32_t gpu_extend_tile_two_tier(
     const uint64_t *d_filtered_hits,
     uint32_t n_hits,
@@ -1476,14 +2238,18 @@ uint32_t gpu_extend_tile_two_tier(
     const GpuSeqView &seqY,
     const GpuSeqView &seqY_rc,
     int wl,
-    bool is_spaced,
+    uint32_t seed_flags,
     uint32_t min_len,
     float sim_th,
     int match_score,
     int mismatch_penalty,
+    int transition_penalty,
     int n_penalty,
     uint64_t *d_long_seeds,
     uint32_t *d_long_count,
+    uint32_t hits_cap,
+    void *&d_cub_temp,
+    size_t &cub_temp_cap,
     GpuFrag *d_out_frags,
     uint32_t *d_frag_count,
     uint32_t max_frags,

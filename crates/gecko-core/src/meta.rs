@@ -85,7 +85,11 @@ impl MetaReference {
             .map(|p| Genome::from_fasta_path(p).map(|g| (p.clone(), g)))
             .collect::<Result<Vec<_>>>()?;
 
-        let est_bases: usize = loaded.iter().map(|(_, g)| g.total_bases as usize).sum();
+        let est_bases: usize = loaded
+            .iter()
+            .map(|(_, g)| g.seq.len)
+            .sum::<usize>()
+            .saturating_add(loaded.len());
         let mut builder = PackedSeqBuilder::with_capacity_bases(est_bases);
         let mut all_records: Vec<SeqRecord> = Vec::new();
         let mut genomes: Vec<RefGenomeInfo> = Vec::with_capacity(loaded.len());
@@ -95,25 +99,22 @@ impl MetaReference {
         for (genome_id, (path, g)) in loaded.into_iter().enumerate() {
             let first_record = all_records.len();
             let genome_start_no_sep = total_bases;
-            let raw_ascii = g.seq.to_ascii_vec();
+            if !all_records.is_empty() && !g.records.is_empty() {
+                builder.push_sep();
+            }
+            let genome_base_with_sep = builder.len() as u64;
+            builder.push_packed_seq(&g.seq);
 
             for rec in &g.records {
-                if !all_records.is_empty() {
-                    builder.push_sep();
-                }
-                let start_with_sep = builder.len() as u64;
-                let s = rec.start_with_sep as usize;
-                let e = s + rec.len as usize;
-                let added = builder.push_fasta_bytes(&raw_ascii[s..e]);
                 all_records.push(SeqRecord {
                     id: rec.id.clone(),
                     header: rec.header.clone(),
-                    start_with_sep,
+                    start_with_sep: genome_base_with_sep + rec.start_with_sep,
                     start_no_sep: total_bases,
-                    len: added,
+                    len: rec.len,
                 });
                 record_to_genome.push(genome_id);
-                total_bases += added;
+                total_bases += rec.len;
             }
 
             genomes.push(RefGenomeInfo {
@@ -729,14 +730,17 @@ pub fn collect_sequence_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<()> 
     Ok(())
 }
 
-/// Check whether a path looks like a FASTA/FASTQ sequence file (plain or `.gz`).
+/// Check whether a path looks like a FASTA/FASTQ sequence file (plain, `.gz`, or `.bgz`).
 pub fn is_sequence_filename(path: &Path) -> bool {
     let fname = path
         .file_name()
         .and_then(|s| s.to_str())
         .unwrap_or("")
         .to_ascii_lowercase();
-    let base = fname.strip_suffix(".gz").unwrap_or(&fname);
+    let base = fname
+        .strip_suffix(".gz")
+        .or_else(|| fname.strip_suffix(".bgz"))
+        .unwrap_or(&fname);
     matches!(
         base.rsplit_once('.').map(|(_, ext)| ext),
         Some("fa" | "fna" | "fasta" | "fas" | "ffn" | "fq" | "fastq")

@@ -29,7 +29,9 @@ use crate::extend::{
     extend_single_hit_with_seed_portable, has_avx2, has_bmi2, has_popcnt,
 };
 #[cfg(target_arch = "x86_64")]
-use crate::extend::{extend_single_hit_with_seed_avx2_bmi2, extend_single_hit_with_seed_avx2_swar};
+use crate::extend::{
+    extend_single_hit_with_seed_avx2_bmi2, extend_single_hit_with_seed_avx2_swar, has_avx512f,
+};
 use crate::formats::frags::Fragment;
 use crate::hits::Hit;
 use crate::pipeline::{CompareConfig, CompareResult, CompareStats, profile_enabled};
@@ -86,7 +88,7 @@ const SCORE_MASK: u32 = !POS_MASK; // 0xFFFF_FE00 (top 23 bits)
 const KP_CANON_MASK: u64 = (1u64 << 42) - 1; // 2 * max_kp (42 bits)
 const BLOCK_WINS: usize = 256; // exact 4 x u64 words in emit_bm[0..4]
 const MAX_W: usize = 16; // strictly > max window (12)
-const BUF_LEN: usize = 288; // >= BLOCK_WINS + MAX_W + 8 (8-lane aligned pad)
+const BUF_LEN: usize = 304; // >= BLOCK_WINS + MAX_W + 32 (16-lane AVX-512 aligned pad)
 
 // Flat 2-level radix Pass-1 staging constants (`W3-F8a`).
 const STAGE_CAP: usize = 64;
@@ -182,6 +184,7 @@ impl MinScratch {
 }
 
 /// Branchless binary-step sliding-window minimum over `src[0..n_wins + w - 1]` (portable).
+#[cfg_attr(target_arch = "aarch64", allow(dead_code))]
 #[inline]
 fn sliding_min_u32_portable(
     src: &[u32; BUF_LEN],
@@ -259,6 +262,7 @@ fn sliding_min_u32_portable(
 }
 
 /// Portable branchless block minimizer extractor (identical bit-for-bit output to AVX2 kernel).
+#[cfg_attr(target_arch = "aarch64", allow(dead_code))]
 #[allow(clippy::too_many_arguments)]
 fn extract_block_minimizers_portable<const NEED_RIGHT: bool, const FWD_ONLY: bool>(
     seq: &PackedSeq,
@@ -684,8 +688,571 @@ unsafe fn extract_block_minimizers_avx2<const NEED_RIGHT: bool, const FWD_ONLY: 
     }
 }
 
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f")]
+unsafe fn sliding_min_u32_avx512(
+    src: &[u32; BUF_LEN],
+    s2: &mut [u32; BUF_LEN],
+    s4: &mut [u32; BUF_LEN],
+    out: &mut [u32],
+    n_wins: usize,
+    w: usize,
+) {
+    use core::arch::x86_64::*;
+
+    let n_kps = n_wins + w - 1;
+    let sp = src.as_ptr();
+    let p2 = s2.as_mut_ptr();
+    let p4 = s4.as_mut_ptr();
+    let op = out.as_mut_ptr();
+
+    if w == 1 {
+        let mut i = 0;
+        while i < n_wins {
+            unsafe {
+                _mm512_storeu_si512(
+                    op.add(i) as *mut __m512i,
+                    _mm512_loadu_si512(sp.add(i) as *const __m512i),
+                );
+            }
+            i += 16;
+        }
+        return;
+    }
+    if w == 2 {
+        let mut i = 0;
+        while i < n_wins {
+            unsafe {
+                let a = _mm512_loadu_si512(sp.add(i) as *const __m512i);
+                let b = _mm512_loadu_si512(sp.add(i + 1) as *const __m512i);
+                _mm512_storeu_si512(op.add(i) as *mut __m512i, _mm512_min_epu32(a, b));
+            }
+            i += 16;
+        }
+        return;
+    }
+    let len_s2 = n_kps - 1;
+    let mut i = 0;
+    while i < len_s2 {
+        unsafe {
+            let a = _mm512_loadu_si512(sp.add(i) as *const __m512i);
+            let b = _mm512_loadu_si512(sp.add(i + 1) as *const __m512i);
+            _mm512_storeu_si512(p2.add(i) as *mut __m512i, _mm512_min_epu32(a, b));
+        }
+        i += 16;
+    }
+    if w <= 4 {
+        let d = w - 2;
+        let mut i = 0;
+        while i < n_wins {
+            unsafe {
+                let a = _mm512_loadu_si512(p2.add(i) as *const __m512i);
+                let b = _mm512_loadu_si512(p2.add(i + d) as *const __m512i);
+                _mm512_storeu_si512(op.add(i) as *mut __m512i, _mm512_min_epu32(a, b));
+            }
+            i += 16;
+        }
+        return;
+    }
+    let len_s4 = n_kps - 3;
+    let mut i = 0;
+    while i < len_s4 {
+        unsafe {
+            let a = _mm512_loadu_si512(p2.add(i) as *const __m512i);
+            let b = _mm512_loadu_si512(p2.add(i + 2) as *const __m512i);
+            _mm512_storeu_si512(p4.add(i) as *mut __m512i, _mm512_min_epu32(a, b));
+        }
+        i += 16;
+    }
+    if w <= 8 {
+        let d = w - 4;
+        let mut i = 0;
+        while i < n_wins {
+            unsafe {
+                let a = _mm512_loadu_si512(p4.add(i) as *const __m512i);
+                let b = _mm512_loadu_si512(p4.add(i + d) as *const __m512i);
+                _mm512_storeu_si512(op.add(i) as *mut __m512i, _mm512_min_epu32(a, b));
+            }
+            i += 16;
+        }
+    } else if w <= 12 {
+        let d = w - 4;
+        let mut i = 0;
+        while i < n_wins {
+            unsafe {
+                let a = _mm512_loadu_si512(p4.add(i) as *const __m512i);
+                let b = _mm512_loadu_si512(p4.add(i + 4) as *const __m512i);
+                let c = _mm512_loadu_si512(p4.add(i + d) as *const __m512i);
+                let ab = _mm512_min_epu32(a, b);
+                _mm512_storeu_si512(op.add(i) as *mut __m512i, _mm512_min_epu32(ab, c));
+            }
+            i += 16;
+        }
+    } else {
+        let len_s8 = n_kps - 7;
+        let mut i = 0;
+        while i < len_s8 {
+            unsafe {
+                let a = _mm512_loadu_si512(p4.add(i) as *const __m512i);
+                let b = _mm512_loadu_si512(p4.add(i + 4) as *const __m512i);
+                _mm512_storeu_si512(p2.add(i) as *mut __m512i, _mm512_min_epu32(a, b));
+            }
+            i += 16;
+        }
+        let d = w - 8;
+        let mut i = 0;
+        while i < n_wins {
+            unsafe {
+                let a = _mm512_loadu_si512(p2.add(i) as *const __m512i);
+                let b = _mm512_loadu_si512(p2.add(i + d) as *const __m512i);
+                _mm512_storeu_si512(op.add(i) as *mut __m512i, _mm512_min_epu32(a, b));
+            }
+            i += 16;
+        }
+    }
+}
+
+/// 16-lane AVX-512 block minimizer extractor: 8-wide canonicalization + 16-lane `vpminud`
+/// binary-step sliding-window min + 16-lane `vpcmpneqd` k-mask change/tie detection.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx2")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn extract_block_minimizers_avx512<const NEED_RIGHT: bool, const FWD_ONLY: bool>(
+    seq: &PackedSeq,
+    base_pos: usize,
+    start_idx: usize,
+    n_wins: usize,
+    kp: usize,
+    w: usize,
+    kp_mask: u64,
+    sc: &mut MinScratch,
+    emit_bm: &mut [u64; 5],
+) {
+    use core::arch::x86_64::*;
+
+    let n_kps = n_wins + w - 1;
+    let rc_base = 2 * (32 - kp);
+    let can_pal = !FWD_ONLY && (kp & 1) == 0;
+
+    let v_mask = _mm256_set1_epi64x(kp_mask as i64);
+    let v_fsh0 = _mm256_setr_epi64x(0, 2, 4, 6);
+    let v_fsh1 = _mm256_setr_epi64x(8, 10, 12, 14);
+    let v_rsh0 = _mm256_setr_epi64x(
+        rc_base as i64,
+        (rc_base - 2) as i64,
+        (rc_base - 4) as i64,
+        (rc_base - 6) as i64,
+    );
+    let v_rsh1 = _mm256_setr_epi64x(
+        (rc_base - 8) as i64,
+        (rc_base - 10) as i64,
+        (rc_base - 12) as i64,
+        (rc_base - 14) as i64,
+    );
+    let v_bit62 = _mm256_set1_epi64x(1i64 << 62);
+    let v_bit63 = _mm256_set1_epi64x(i64::MIN);
+    let v_salt32 = _mm256_set1_epi64x(ORDER_SALT as i64);
+    let v_mul32 = _mm256_set1_epi64x(ORDER_MUL as i64);
+    let v_score_mask = _mm256_set1_epi32(SCORE_MASK as i32);
+    let v_eight = _mm256_set1_epi32(8);
+
+    let mut idx = start_idx;
+    let mut v_idx = _mm256_add_epi32(
+        _mm256_set1_epi32(idx as i32),
+        _mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7),
+    );
+    while idx + 8 <= n_kps {
+        let word = seq.load_32(base_pos + idx);
+        let vw = _mm256_set1_epi64x(word as i64);
+        let kf0 = _mm256_and_si256(_mm256_srlv_epi64(vw, v_fsh0), v_mask);
+        let kf1 = _mm256_and_si256(_mm256_srlv_epi64(vw, v_fsh1), v_mask);
+
+        let (c0, c1, ck0, ck1) = if FWD_ONLY {
+            (kf0, kf1, kf0, kf1)
+        } else {
+            let rc = !crate::seq::reverse_32_2bit(word);
+            let vrc = _mm256_set1_epi64x(rc as i64);
+            let kr0 = _mm256_and_si256(_mm256_srlv_epi64(vrc, v_rsh0), v_mask);
+            let kr1 = _mm256_and_si256(_mm256_srlv_epi64(vrc, v_rsh1), v_mask);
+            let gt0 = _mm256_cmpgt_epi64(kf0, kr0);
+            let gt1 = _mm256_cmpgt_epi64(kf1, kr1);
+            let c0 = _mm256_blendv_epi8(kf0, kr0, gt0);
+            let c1 = _mm256_blendv_epi8(kf1, kr1, gt1);
+            let mut ck0 = _mm256_or_si256(c0, _mm256_and_si256(gt0, v_bit62));
+            let mut ck1 = _mm256_or_si256(c1, _mm256_and_si256(gt1, v_bit62));
+            if can_pal {
+                let eq0 = _mm256_cmpeq_epi64(kf0, kr0);
+                let eq1 = _mm256_cmpeq_epi64(kf1, kr1);
+                ck0 = _mm256_or_si256(ck0, _mm256_and_si256(eq0, v_bit63));
+                ck1 = _mm256_or_si256(ck1, _mm256_and_si256(eq1, v_bit63));
+            }
+            (c0, c1, ck0, ck1)
+        };
+        unsafe {
+            _mm256_storeu_si256(sc.canon_kind.as_mut_ptr().add(idx) as *mut __m256i, ck0);
+            _mm256_storeu_si256(sc.canon_kind.as_mut_ptr().add(idx + 4) as *mut __m256i, ck1);
+        }
+
+        let f0 = _mm256_xor_si256(_mm256_xor_si256(c0, _mm256_srli_epi64(c0, 21)), v_salt32);
+        let p0 = _mm256_mul_epu32(f0, v_mul32);
+        let h0 = _mm256_xor_si256(p0, _mm256_srli_epi64(p0, 32));
+
+        let f1 = _mm256_xor_si256(_mm256_xor_si256(c1, _mm256_srli_epi64(c1, 21)), v_salt32);
+        let p1 = _mm256_mul_epu32(f1, v_mul32);
+        let h1 = _mm256_xor_si256(p1, _mm256_srli_epi64(p1, 32));
+
+        let shuf = _mm256_castps_si256(_mm256_shuffle_ps(
+            _mm256_castsi256_ps(h0),
+            _mm256_castsi256_ps(h1),
+            0x88,
+        ));
+        let h8 = _mm256_permute4x64_epi64(shuf, 0xD8);
+        let packed8 = _mm256_or_si256(_mm256_and_si256(h8, v_score_mask), v_idx);
+        unsafe {
+            _mm256_storeu_si256(sc.packed_l.as_mut_ptr().add(idx) as *mut __m256i, packed8);
+        }
+
+        v_idx = _mm256_add_epi32(v_idx, v_eight);
+        idx += 8;
+    }
+
+    if idx < n_kps {
+        let word = seq.load_32(base_pos + idx);
+        let rc = if FWD_ONLY {
+            0
+        } else {
+            !crate::seq::reverse_32_2bit(word)
+        };
+        for j in 0..(n_kps - idx) {
+            let kf = (word >> (2 * j)) & kp_mask;
+            let (canon, kind) = if FWD_ONLY {
+                (kf, 0u8)
+            } else {
+                let kr = (rc >> (rc_base - 2 * j)) & kp_mask;
+                let knd = u8::from(kr < kf) | (u8::from(kf == kr) << 1);
+                (kf.min(kr), knd)
+            };
+            let s = minimizer_order_hash(canon);
+            let t = idx + j;
+            unsafe {
+                *sc.canon_kind.get_unchecked_mut(t) = canon | ((kind as u64) << 62);
+                *sc.packed_l.get_unchecked_mut(t) = (s << POS_BITS) | (t as u32);
+            }
+        }
+    }
+
+    unsafe {
+        sliding_min_u32_avx512(
+            &sc.packed_l,
+            &mut sc.s2,
+            &mut sc.s4,
+            &mut sc.out_l[1..],
+            n_wins,
+            w,
+        );
+    }
+    sc.out_l[0] = u32::MAX;
+
+    let v_pmask512 = _mm512_set1_epi32(POS_MASK as i32);
+    if NEED_RIGHT {
+        let mut i = 0usize;
+        while i < n_kps {
+            unsafe {
+                let v = _mm512_loadu_si512(sc.packed_l.as_ptr().add(i) as *const __m512i);
+                _mm512_storeu_si512(
+                    sc.packed_r.as_mut_ptr().add(i) as *mut __m512i,
+                    _mm512_xor_si512(v, v_pmask512),
+                );
+            }
+            i += 16;
+        }
+        unsafe {
+            sliding_min_u32_avx512(
+                &sc.packed_r,
+                &mut sc.s2,
+                &mut sc.s4,
+                &mut sc.out_r,
+                n_wins,
+                w,
+            );
+        }
+    }
+
+    let mut i = 0usize;
+    while i < n_wins {
+        let valid_mask = if i + 16 <= n_wins {
+            0xFFFFu32
+        } else {
+            (1u32 << (n_wins - i)) - 1
+        };
+        unsafe {
+            let cur = _mm512_loadu_si512(sc.out_l.as_ptr().add(1 + i) as *const __m512i);
+            let prev = _mm512_loadu_si512(sc.out_l.as_ptr().add(i) as *const __m512i);
+            let mut changed = (_mm512_cmpneq_epi32_mask(cur, prev) as u32) & valid_mask;
+            while changed != 0 {
+                let b = changed.trailing_zeros() as usize;
+                changed &= changed - 1;
+                let pl = (*sc.out_l.get_unchecked(1 + i + b) & POS_MASK) as usize;
+                *emit_bm.get_unchecked_mut(pl >> 6) |= 1u64 << (pl & 63);
+            }
+            if NEED_RIGHT {
+                let cur_r = _mm512_loadu_si512(sc.out_r.as_ptr().add(i) as *const __m512i);
+                let mut ties = (_mm512_cmpneq_epi32_mask(_mm512_xor_si512(cur, v_pmask512), cur_r)
+                    as u32)
+                    & valid_mask;
+                while ties != 0 {
+                    let b = ties.trailing_zeros() as usize;
+                    ties &= ties - 1;
+                    let pr = ((*sc.out_r.get_unchecked(i + b) ^ POS_MASK) & POS_MASK) as usize;
+                    *emit_bm.get_unchecked_mut(pr >> 6) |= 1u64 << (pr & 63);
+                }
+            }
+        }
+        i += 16;
+    }
+}
+
+/// 4-lane ARM NEON branchless binary-step sliding-window minimum over `src[0..n_wins + w - 1]`.
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+#[inline]
+unsafe fn sliding_min_u32_neon(
+    src: &[u32; BUF_LEN],
+    s2: &mut [u32; BUF_LEN],
+    s4: &mut [u32; BUF_LEN],
+    out: &mut [u32],
+    n_wins: usize,
+    w: usize,
+) {
+    use core::arch::aarch64::*;
+
+    let n_kps = n_wins + w - 1;
+    let sp = src.as_ptr();
+    let p2 = s2.as_mut_ptr();
+    let p4 = s4.as_mut_ptr();
+    let op = out.as_mut_ptr();
+
+    if w == 1 {
+        let mut i = 0;
+        while i < n_wins {
+            unsafe {
+                vst1q_u32(op.add(i), vld1q_u32(sp.add(i)));
+            }
+            i += 4;
+        }
+        return;
+    }
+    if w == 2 {
+        let mut i = 0;
+        while i < n_wins {
+            unsafe {
+                let a = vld1q_u32(sp.add(i));
+                let b = vld1q_u32(sp.add(i + 1));
+                vst1q_u32(op.add(i), vminq_u32(a, b));
+            }
+            i += 4;
+        }
+        return;
+    }
+    let len_s2 = n_kps - 1;
+    let mut i = 0;
+    while i < len_s2 {
+        unsafe {
+            let a = vld1q_u32(sp.add(i));
+            let b = vld1q_u32(sp.add(i + 1));
+            vst1q_u32(p2.add(i), vminq_u32(a, b));
+        }
+        i += 4;
+    }
+    if w <= 4 {
+        let d = w - 2;
+        let mut i = 0;
+        while i < n_wins {
+            unsafe {
+                let a = vld1q_u32(p2.add(i));
+                let b = vld1q_u32(p2.add(i + d));
+                vst1q_u32(op.add(i), vminq_u32(a, b));
+            }
+            i += 4;
+        }
+        return;
+    }
+    let len_s4 = n_kps - 3;
+    let mut i = 0;
+    while i < len_s4 {
+        unsafe {
+            let a = vld1q_u32(p2.add(i));
+            let b = vld1q_u32(p2.add(i + 2));
+            vst1q_u32(p4.add(i), vminq_u32(a, b));
+        }
+        i += 4;
+    }
+    if w <= 8 {
+        let d = w - 4;
+        let mut i = 0;
+        while i < n_wins {
+            unsafe {
+                let a = vld1q_u32(p4.add(i));
+                let b = vld1q_u32(p4.add(i + d));
+                vst1q_u32(op.add(i), vminq_u32(a, b));
+            }
+            i += 4;
+        }
+    } else if w <= 12 {
+        let d = w - 4;
+        let mut i = 0;
+        while i < n_wins {
+            unsafe {
+                let a = vld1q_u32(p4.add(i));
+                let b = vld1q_u32(p4.add(i + 4));
+                let c = vld1q_u32(p4.add(i + d));
+                vst1q_u32(op.add(i), vminq_u32(vminq_u32(a, b), c));
+            }
+            i += 4;
+        }
+    } else {
+        let len_s8 = n_kps - 7;
+        let mut i = 0;
+        while i < len_s8 {
+            unsafe {
+                let a = vld1q_u32(p4.add(i));
+                let b = vld1q_u32(p4.add(i + 4));
+                vst1q_u32(p2.add(i), vminq_u32(a, b));
+            }
+            i += 4;
+        }
+        let d = w - 8;
+        let mut i = 0;
+        while i < n_wins {
+            unsafe {
+                let a = vld1q_u32(p2.add(i));
+                let b = vld1q_u32(p2.add(i + d));
+                vst1q_u32(op.add(i), vminq_u32(a, b));
+            }
+            i += 4;
+        }
+    }
+}
+
+/// ARM NEON block minimizer extractor (4-lane `vminq_u32` sliding min + `vceqq_u32` change/tie).
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn extract_block_minimizers_neon<const NEED_RIGHT: bool, const FWD_ONLY: bool>(
+    seq: &PackedSeq,
+    base_pos: usize,
+    start_idx: usize,
+    n_wins: usize,
+    kp: usize,
+    w: usize,
+    kp_mask: u64,
+    sc: &mut MinScratch,
+    emit_bm: &mut [u64; 5],
+) {
+    use core::arch::aarch64::*;
+
+    let n_kps = n_wins + w - 1;
+    let rc_base = 2 * (32 - kp);
+
+    let mut idx = start_idx;
+    while idx < n_kps {
+        let batch_n = (n_kps - idx).min(8);
+        let word = seq.load_32(base_pos + idx);
+        let rc = if FWD_ONLY {
+            0
+        } else {
+            !crate::seq::reverse_32_2bit(word)
+        };
+        for j in 0..batch_n {
+            let kf = (word >> (2 * j)) & kp_mask;
+            let (canon, kind) = if FWD_ONLY {
+                (kf, 0u8)
+            } else {
+                let kr = (rc >> (rc_base - 2 * j)) & kp_mask;
+                let knd = u8::from(kr < kf) | (u8::from(kf == kr) << 1);
+                (kf.min(kr), knd)
+            };
+            let s = minimizer_order_hash(canon);
+            let t = idx + j;
+            unsafe {
+                *sc.canon_kind.get_unchecked_mut(t) = canon | ((kind as u64) << 62);
+                *sc.packed_l.get_unchecked_mut(t) = (s << POS_BITS) | (t as u32);
+            }
+        }
+        idx += batch_n;
+    }
+
+    unsafe {
+        sliding_min_u32_neon(
+            &sc.packed_l,
+            &mut sc.s2,
+            &mut sc.s4,
+            &mut sc.out_l[1..],
+            n_wins,
+            w,
+        );
+    }
+    sc.out_l[0] = u32::MAX;
+
+    let v_pmask = vdupq_n_u32(POS_MASK);
+    if NEED_RIGHT {
+        let mut i = 0usize;
+        while i < n_kps {
+            unsafe {
+                let v = vld1q_u32(sc.packed_l.as_ptr().add(i));
+                vst1q_u32(sc.packed_r.as_mut_ptr().add(i), veorq_u32(v, v_pmask));
+            }
+            i += 4;
+        }
+        unsafe {
+            sliding_min_u32_neon(
+                &sc.packed_r,
+                &mut sc.s2,
+                &mut sc.s4,
+                &mut sc.out_r,
+                n_wins,
+                w,
+            );
+        }
+    }
+
+    let weights = unsafe { vld1q_u32([1u32, 2, 4, 8].as_ptr()) };
+    let mut i = 0usize;
+    while i < n_wins {
+        let valid_mask = if i + 4 <= n_wins {
+            0xFu32
+        } else {
+            (1u32 << (n_wins - i)) - 1
+        };
+        unsafe {
+            let cur = vld1q_u32(sc.out_l.as_ptr().add(1 + i));
+            let prev = vld1q_u32(sc.out_l.as_ptr().add(i));
+            let eq = vceqq_u32(cur, prev);
+            let mut changed = (!vaddvq_u32(vandq_u32(eq, weights))) & valid_mask;
+            while changed != 0 {
+                let b = changed.trailing_zeros() as usize;
+                changed &= changed - 1;
+                let pl = (*sc.out_l.get_unchecked(1 + i + b) & POS_MASK) as usize;
+                *emit_bm.get_unchecked_mut(pl >> 6) |= 1u64 << (pl & 63);
+            }
+            if NEED_RIGHT {
+                let cur_r = vld1q_u32(sc.out_r.as_ptr().add(i));
+                let eq_tie = vceqq_u32(veorq_u32(cur, v_pmask), cur_r);
+                let mut ties = (!vaddvq_u32(vandq_u32(eq_tie, weights))) & valid_mask;
+                while ties != 0 {
+                    let b = ties.trailing_zeros() as usize;
+                    ties &= ties - 1;
+                    let pr = ((*sc.out_r.get_unchecked(i + b) ^ POS_MASK) & POS_MASK) as usize;
+                    *emit_bm.get_unchecked_mut(pr >> 6) |= 1u64 << (pr & 63);
+                }
+            }
+        }
+        i += 4;
+    }
+}
+
 /// Extract canonical minimizers from `[start .. end)` of `seq` using block-wide branchless
-/// AVX2 (`vpminud` + `vpmuludq`) or portable binary-step sliding-window minimum.
+/// AVX-512 / AVX2 (`vpminud` + `vpmuludq`), ARM NEON (`vminq_u32`), or portable binary-step min.
 ///
 /// - When `EMIT_TIES == true` and `!FWD_ONLY` (reference dual-strand indexing): emits both
 ///   `p_left` and `p_right` per valid `k`-mer window (strictly increasing `pos`, zero duplicates),
@@ -714,6 +1281,8 @@ fn for_each_minimizer<const EMIT_TIES: bool, const FWD_ONLY: bool, F>(
     let kp_mask = (1u64 << (2 * kp)) - 1;
     let overlap = w - 1;
     #[cfg(target_arch = "x86_64")]
+    let use_avx512 = has_avx512f() && has_avx2();
+    #[cfg(target_arch = "x86_64")]
     let use_avx2 = has_avx2();
 
     let mut sc = MinScratch::new();
@@ -732,7 +1301,35 @@ fn for_each_minimizer<const EMIT_TIES: bool, const FWD_ONLY: bool, F>(
             let base_pos = rs + win_done;
 
             #[cfg(target_arch = "x86_64")]
-            if use_avx2 {
+            if use_avx512 {
+                unsafe {
+                    if EMIT_TIES && !FWD_ONLY {
+                        extract_block_minimizers_avx512::<true, FWD_ONLY>(
+                            seq,
+                            base_pos,
+                            carried,
+                            n_wins,
+                            kp,
+                            w,
+                            kp_mask,
+                            &mut sc,
+                            &mut emit_bm,
+                        );
+                    } else {
+                        extract_block_minimizers_avx512::<false, FWD_ONLY>(
+                            seq,
+                            base_pos,
+                            carried,
+                            n_wins,
+                            kp,
+                            w,
+                            kp_mask,
+                            &mut sc,
+                            &mut emit_bm,
+                        );
+                    }
+                }
+            } else if use_avx2 {
                 unsafe {
                     if EMIT_TIES && !FWD_ONLY {
                         extract_block_minimizers_avx2::<true, FWD_ONLY>(
@@ -785,7 +1382,35 @@ fn for_each_minimizer<const EMIT_TIES: bool, const FWD_ONLY: bool, F>(
                     &mut emit_bm,
                 );
             }
-            #[cfg(not(target_arch = "x86_64"))]
+            #[cfg(target_arch = "aarch64")]
+            unsafe {
+                if EMIT_TIES && !FWD_ONLY {
+                    extract_block_minimizers_neon::<true, FWD_ONLY>(
+                        seq,
+                        base_pos,
+                        carried,
+                        n_wins,
+                        kp,
+                        w,
+                        kp_mask,
+                        &mut sc,
+                        &mut emit_bm,
+                    );
+                } else {
+                    extract_block_minimizers_neon::<false, FWD_ONLY>(
+                        seq,
+                        base_pos,
+                        carried,
+                        n_wins,
+                        kp,
+                        w,
+                        kp_mask,
+                        &mut sc,
+                        &mut emit_bm,
+                    );
+                }
+            }
+            #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
             {
                 if EMIT_TIES && !FWD_ONLY {
                     extract_block_minimizers_portable::<true, FWD_ONLY>(
@@ -1110,7 +1735,306 @@ impl OverflowKmerCsr {
             + self.bloom.as_ref().map_or(0, BlockedBloom::heap_bytes)
     }
 
-    fn build(mut items: Vec<(u64, u64)>, use_u32_ps: bool) -> Option<Self> {
+    const PARALLEL_THRESHOLD: usize = 16_384;
+
+    /// Build `OverflowKmerCsr` directly from per-partition `ov_kmers` slices (`W4-F6`).
+    ///
+    /// For `total >= 16_384`, uses a 256-partition parallel radix scatter + parallel per-partition
+    /// sort/dedup + parallel CSR/Bloom construction (zero serial merge, zero global sort, zero
+    /// cross-partition Bloom contention), producing bit-identical output to `build_serial`.
+    fn build_from_parts(parts: &[&[(u64, u64)]], use_u32_ps: bool) -> Option<Self> {
+        let total: usize = parts.iter().map(|s| s.len()).sum();
+        if total == 0 {
+            return None;
+        }
+        if total < Self::PARALLEL_THRESHOLD {
+            let mut items = Vec::with_capacity(total);
+            for s in parts {
+                items.extend_from_slice(s);
+            }
+            return Self::build_serial(items, use_u32_ps);
+        }
+
+        let bucket_bits = (total / 4)
+            .max(64)
+            .next_power_of_two()
+            .trailing_zeros()
+            .clamp(8, 24);
+        let hash_shift = 64 - bucket_bits;
+        let n_buckets = 1usize << bucket_bits;
+        let sub_buckets = n_buckets >> 8;
+
+        // Pass 1a: Parallel per-slice 256-way top-byte histogram (`p = kh >> 56`).
+        let slice_counts: Vec<[u32; NUM_PARTITIONS]> = parts
+            .par_iter()
+            .map(|slice| {
+                let mut counts = [0u32; NUM_PARTITIONS];
+                for &(kh, _) in *slice {
+                    unsafe {
+                        *counts.get_unchecked_mut((kh >> 56) as usize) += 1;
+                    }
+                }
+                counts
+            })
+            .collect();
+
+        // Prefix-sum across slices and 256 partitions to obtain exact disjoint scatter offsets.
+        let mut part_totals = [0usize; NUM_PARTITIONS];
+        for sc in &slice_counts {
+            for p in 0..NUM_PARTITIONS {
+                part_totals[p] += sc[p] as usize;
+            }
+        }
+        let mut part_starts = [0usize; NUM_PARTITIONS + 1];
+        for p in 0..NUM_PARTITIONS {
+            part_starts[p + 1] = part_starts[p] + part_totals[p];
+        }
+        debug_assert_eq!(part_starts[NUM_PARTITIONS], total);
+
+        let mut slice_offs: Vec<[usize; NUM_PARTITIONS]> = Vec::with_capacity(parts.len());
+        let mut running = [0usize; NUM_PARTITIONS];
+        running.copy_from_slice(&part_starts[..NUM_PARTITIONS]);
+        for sc in &slice_counts {
+            slice_offs.push(running);
+            for p in 0..NUM_PARTITIONS {
+                running[p] += sc[p] as usize;
+            }
+        }
+
+        // Pass 1b: Parallel scatter converting `kh -> idx_hash_to_sort_key(kh, hash_shift)` in-flight.
+        let mut scattered: Vec<MaybeUninit<(u64, u64)>> = Vec::with_capacity(total);
+        unsafe { scattered.set_len(total) };
+        let scat_ptr = SendMutPtr(scattered.as_mut_ptr());
+        parts
+            .par_iter()
+            .zip(slice_offs.into_par_iter())
+            .for_each(|(slice, mut dst)| {
+                let sp = scat_ptr;
+                for &(kh, ps) in *slice {
+                    let p = (kh >> 56) as usize;
+                    let sk = idx_hash_to_sort_key(kh, hash_shift);
+                    unsafe {
+                        let off = dst.get_unchecked_mut(p);
+                        let pos = *off;
+                        *off = pos + 1;
+                        (*sp.0.add(pos)).write((sk, ps));
+                    }
+                }
+            });
+
+        // SAFETY: Every index in `0..total` was written exactly once by Pass 1b.
+        let mut scattered: Vec<(u64, u64)> = unsafe {
+            let ptr = scattered.as_mut_ptr() as *mut (u64, u64);
+            let len = scattered.len();
+            let cap = scattered.capacity();
+            std::mem::forget(scattered);
+            Vec::from_raw_parts(ptr, len, cap)
+        };
+
+        // Pass 2a: Parallel L2-resident sort + in-place dedup per top-byte partition.
+        let scat_data = SendMutPtr(scattered.as_mut_ptr());
+        let part_kept: Vec<usize> = (0..NUM_PARTITIONS)
+            .into_par_iter()
+            .map(|p| {
+                let s = part_starts[p];
+                let e = part_starts[p + 1];
+                let len = e - s;
+                if len == 0 {
+                    return 0;
+                }
+                let sp = scat_data;
+                let slice = unsafe { std::slice::from_raw_parts_mut(sp.0.add(s), len) };
+                slice.sort_unstable();
+                let mut w = 1usize;
+                for r in 1..len {
+                    if slice[r] != slice[w - 1] {
+                        slice[w] = slice[r];
+                        w += 1;
+                    }
+                }
+                w
+            })
+            .collect();
+
+        let mut out_starts = [0usize; NUM_PARTITIONS + 1];
+        for p in 0..NUM_PARTITIONS {
+            out_starts[p + 1] = out_starts[p] + part_kept[p];
+        }
+        let kept_entries = out_starts[NUM_PARTITIONS];
+
+        // Exact same Blocked Bloom parameterization as `build_serial` using post-dedup `kept_entries`.
+        let (mut bloom_blocks, bloom_shift, bloom_k_h, bloom_sub_bits) = if kept_entries >= 1024 {
+            let n_blocks = kept_entries
+                .saturating_mul(10)
+                .div_ceil(512)
+                .next_power_of_two()
+                .clamp(16, 1 << 18);
+            let b_bits = n_blocks.trailing_zeros();
+            let b_shift = 64 - b_bits;
+            let bpe = (n_blocks * 512) as f64 / (kept_entries as f64);
+            let kh = (bpe * std::f64::consts::LN_2).round().clamp(1.0, 7.0) as u8;
+            (vec![BloomBlock([0u64; 8]); n_blocks], b_shift, kh, b_bits)
+        } else {
+            (Vec::new(), 64u32, 0u8, 0u32)
+        };
+        let parallel_bloom = bloom_blocks.len() >= NUM_PARTITIONS;
+        let bloom_bpp = if parallel_bloom {
+            bloom_blocks.len() >> 8
+        } else {
+            0
+        };
+
+        let mut offsets = vec![0u32; n_buckets + 1];
+        let mut tags: Vec<MaybeUninit<u32>> = Vec::with_capacity(kept_entries);
+        unsafe { tags.set_len(kept_entries) };
+        let mut ps_u32: Vec<MaybeUninit<u32>> = if use_u32_ps {
+            let mut v = Vec::with_capacity(kept_entries);
+            unsafe { v.set_len(kept_entries) };
+            v
+        } else {
+            Vec::new()
+        };
+        let mut ps_u64: Vec<MaybeUninit<u64>> = if use_u32_ps {
+            Vec::new()
+        } else {
+            let mut v = Vec::with_capacity(kept_entries);
+            unsafe { v.set_len(kept_entries) };
+            v
+        };
+
+        // Pass 2b: Parallel per-partition CSR offset counts, tags/pos_strand fill, and (when >=256
+        // blocks) partition-owned contention-free Bloom insertion.
+        let scat_ro = SendConstPtr(scattered.as_ptr());
+        let off_ptr = SendMutPtr(offsets.as_mut_ptr());
+        let tag_ptr = SendMutPtr(tags.as_mut_ptr() as *mut u32);
+        let ps32_ptr = SendMutPtr(ps_u32.as_mut_ptr() as *mut u32);
+        let ps64_ptr = SendMutPtr(ps_u64.as_mut_ptr() as *mut u64);
+        let bloom_ptr = SendMutPtr(bloom_blocks.as_mut_ptr());
+
+        (0..NUM_PARTITIONS).into_par_iter().for_each(|p| {
+            let kept_p = part_kept[p];
+            if kept_p == 0 {
+                return;
+            }
+            let sr = scat_ro;
+            let op = off_ptr;
+            let tp = tag_ptr;
+            let p32 = ps32_ptr;
+            let p64 = ps64_ptr;
+            let bp = bloom_ptr;
+            let slice = unsafe { std::slice::from_raw_parts(sr.0.add(part_starts[p]), kept_p) };
+            let out_base = out_starts[p];
+            let b_base = p * sub_buckets;
+            let mut prev_sk = u64::MAX;
+            for (i, &(sk, ps)) in slice.iter().enumerate() {
+                let kh = sort_key_to_idx_hash(sk, hash_shift);
+                let b = (kh >> hash_shift) as usize;
+                debug_assert!(b >= b_base && b < b_base + sub_buckets);
+                let tag = kh as u32;
+                unsafe {
+                    *op.0.add(b + 1) += 1;
+                    *tp.0.add(out_base + i) = tag;
+                    if use_u32_ps {
+                        *p32.0.add(out_base + i) = ps as u32;
+                    } else {
+                        *p64.0.add(out_base + i) = ps;
+                    }
+                    if parallel_bloom && sk != prev_sk {
+                        let blk = (kh >> bloom_shift) as usize;
+                        debug_assert!(blk >= p * bloom_bpp && blk < (p + 1) * bloom_bpp);
+                        insert_in_bloom_block(&mut *bp.0.add(blk), tag, bloom_k_h as usize);
+                        prev_sk = sk;
+                    }
+                }
+            }
+        });
+
+        // Rare edge case: `total >= 16_384` but dedup shrank `kept_entries` into `[1024 .. 12800)`
+        // where `n_blocks < 256` — fill the tiny Bloom serially for exact bit-parity.
+        if !bloom_blocks.is_empty() && !parallel_bloom {
+            for p in 0..NUM_PARTITIONS {
+                let kept_p = part_kept[p];
+                if kept_p == 0 {
+                    continue;
+                }
+                let mut prev_sk = u64::MAX;
+                for &(sk, _) in &scattered[part_starts[p]..part_starts[p] + kept_p] {
+                    if sk != prev_sk {
+                        let kh = sort_key_to_idx_hash(sk, hash_shift);
+                        let blk = (kh >> bloom_shift) as usize;
+                        insert_in_bloom_block(
+                            &mut bloom_blocks[blk],
+                            kh as u32,
+                            bloom_k_h as usize,
+                        );
+                        prev_sk = sk;
+                    }
+                }
+            }
+        }
+
+        // Prefix-sum `offsets` in parallel per partition (each partition starts at `out_starts[p]`).
+        offsets[0] = 0;
+        offsets[1..=n_buckets]
+            .par_chunks_mut(sub_buckets)
+            .enumerate()
+            .for_each(|(p, chunk)| {
+                let mut acc = out_starts[p] as u32;
+                for slot in chunk.iter_mut() {
+                    acc += *slot;
+                    *slot = acc;
+                }
+            });
+
+        // SAFETY: Every element in `0..kept_entries` was initialized in Pass 2b.
+        let tags: Vec<u32> = unsafe {
+            let ptr = tags.as_mut_ptr() as *mut u32;
+            let len = tags.len();
+            let cap = tags.capacity();
+            std::mem::forget(tags);
+            Vec::from_raw_parts(ptr, len, cap)
+        };
+        let pos_strand = if use_u32_ps {
+            let v: Vec<u32> = unsafe {
+                let ptr = ps_u32.as_mut_ptr() as *mut u32;
+                let len = ps_u32.len();
+                let cap = ps_u32.capacity();
+                std::mem::forget(ps_u32);
+                Vec::from_raw_parts(ptr, len, cap)
+            };
+            PosStrandVec::U32(v)
+        } else {
+            let v: Vec<u64> = unsafe {
+                let ptr = ps_u64.as_mut_ptr() as *mut u64;
+                let len = ps_u64.len();
+                let cap = ps_u64.capacity();
+                std::mem::forget(ps_u64);
+                Vec::from_raw_parts(ptr, len, cap)
+            };
+            PosStrandVec::U64(v)
+        };
+        let bloom = if !bloom_blocks.is_empty() {
+            Some(BlockedBloom {
+                blocks: bloom_blocks,
+                sub_bits: bloom_sub_bits,
+                block_shift: bloom_shift,
+                k_h: bloom_k_h,
+            })
+        } else {
+            None
+        };
+
+        Some(Self {
+            hash_shift,
+            offsets,
+            tags,
+            pos_strand,
+            bloom,
+            kept_entries,
+        })
+    }
+
+    fn build_serial(mut items: Vec<(u64, u64)>, use_u32_ps: bool) -> Option<Self> {
         if items.is_empty() {
             return None;
         }
@@ -1269,6 +2193,11 @@ unsafe impl<T> Send for SendMutPtr<T> {}
 unsafe impl<T> Sync for SendMutPtr<T> {}
 
 #[derive(Clone, Copy)]
+struct SendConstPtr<T>(*const T);
+unsafe impl<T> Send for SendConstPtr<T> {}
+unsafe impl<T> Sync for SendConstPtr<T> {}
+
+#[derive(Clone, Copy)]
 struct MinOverflowEntry<P: MinPackedPs> {
     lp: u8,
     tag: u32,
@@ -1350,7 +2279,8 @@ struct Pass2Scratch<P: MinPackedPs> {
     scratch_p: Vec<P>,
     sort_buf: Vec<(u64, P)>,
     cand_r: Vec<usize>,
-    kmer_items: Vec<(u64, u8, usize)>,
+    /// Packed 16-byte `(kc, ((ks as u64) << 63) | (r as u64))` preserving exact `(kc, ks, r)` order.
+    kmer_items: Vec<(u64, u64)>,
     dropped_local: Vec<usize>,
 }
 
@@ -1549,7 +2479,7 @@ unsafe fn compact_min_buckets<P: MinPackedPs, const K_H: usize>(
                 sc.kmer_items.reserve(sc.cand_r.len());
                 for &r in &sc.cand_r {
                     let (kc, ks) = load_kmer_canon_strand(seq, r, word_length, forward_only);
-                    sc.kmer_items.push((kc, ks, r));
+                    sc.kmer_items.push((kc, ((ks as u64) << 63) | (r as u64)));
                 }
                 sc.kmer_items.sort_unstable();
 
@@ -1557,25 +2487,29 @@ unsafe fn compact_min_buckets<P: MinPackedPs, const K_H: usize>(
                 let route_overflow = run_len > MINIMIZER_OVERFLOW_CAP;
                 let mut ov_emitted = false;
                 let mut ka = 0usize;
+                const POS_MASK63: u64 = (1u64 << 63) - 1;
                 while ka < sc.kmer_items.len() {
-                    let (kc, ks, _) = sc.kmer_items[ka];
+                    let (kc, packed_a) = sc.kmer_items[ka];
+                    let ks_bit = packed_a >> 63;
                     let mut kb = ka + 1;
                     while kb < sc.kmer_items.len()
                         && sc.kmer_items[kb].0 == kc
-                        && sc.kmer_items[kb].1 == ks
+                        && (sc.kmer_items[kb].1 >> 63) == ks_bit
                     {
                         kb += 1;
                     }
                     if ((kb - ka) as u64) > freq_limit {
-                        for &(_, _, r) in &sc.kmer_items[ka..kb] {
+                        for &(_, packed) in &sc.kmer_items[ka..kb] {
+                            let r = (packed & POS_MASK63) as usize;
                             sc.dropped_local.push(r);
                             dropped_r.push(r);
                         }
                     } else if route_overflow {
                         let kh = fmix64(kc);
                         ov_kmers.reserve(kb - ka);
-                        for &(_, _, r) in &sc.kmer_items[ka..kb] {
-                            ov_kmers.push((kh, ((r as u64) << 1) | (ks as u64)));
+                        for &(_, packed) in &sc.kmer_items[ka..kb] {
+                            let r = packed & POS_MASK63;
+                            ov_kmers.push((kh, (r << 1) | ks_bit));
                         }
                         ov_emitted = true;
                     }
@@ -1824,7 +2758,7 @@ fn run_min_pass2_const<P: MinPackedPs, const K_H: usize>(
     bloom_sub_mask: usize,
     flat_lens: &[usize],
     ov_by_part: &[Vec<MinOverflowEntry<P>>],
-    coarse_mid: &[u8],
+    coarse_mid_ptr: SendConstPtr<u8>,
     tags: &mut [MaybeUninit<u32>],
     pos_strand: &mut [MaybeUninit<P>],
     offsets: &mut [MaybeUninit<u32>],
@@ -1843,6 +2777,7 @@ fn run_min_pass2_const<P: MinPackedPs, const K_H: usize>(
             |sc, (lp, ((ptag, pp), poff))| {
                 let _ = n_parts;
                 let bp = bloom_base_ptr;
+                let mb = coarse_mid_ptr;
                 let part_off = lp * slot_cap;
                 let flat_len = flat_lens[lp];
                 let ov = &ov_by_part[lp];
@@ -1870,7 +2805,11 @@ fn run_min_pass2_const<P: MinPackedPs, const K_H: usize>(
                     };
                 }
 
-                let pmid = &coarse_mid[lp * mid_stride..lp * mid_stride + mid_stride + 1];
+                // Safety: `[lp * mid_stride .. lp * mid_stride + flat_len * 3 + 1)` is 100%
+                // initialized by Pass 1 plus the per-partition sentinel zero bytes.
+                let pmid = unsafe {
+                    std::slice::from_raw_parts(mb.0.add(lp * mid_stride), flat_len * 3 + 1)
+                };
 
                 if !ov.is_empty() {
                     return unsafe {
@@ -2055,7 +2994,8 @@ fn build_minimizer_typed<P: MinPackedPs>(
     unsafe { tags.set_len(alloc_total) };
     let mut pos_strand: Vec<MaybeUninit<P>> = Vec::with_capacity(alloc_total);
     unsafe { pos_strand.set_len(alloc_total) };
-    let mut coarse_mid: Vec<u8> = vec![0u8; alloc_total * 3 + 1];
+    // W4-F6: Uninitialized `coarse_mid` (per-partition sentinel zero bytes written after Pass 1).
+    let mut coarse_mid: Vec<u8> = Vec::with_capacity(alloc_total * 3 + 1);
     let part_cursors: Vec<PaddedAtomicUsize> = (0..n_parts)
         .map(|_| PaddedAtomicUsize(AtomicUsize::new(0)))
         .collect();
@@ -2262,6 +3202,21 @@ fn build_minimizer_typed<P: MinPackedPs>(
         Vec::new()
     };
 
+    // W4-F6: Write 1 sentinel zero byte past each partition's `flat_len * 3` slice (only when
+    // `fl < slot_cap`, so we never clobber byte 0 of partition `lp + 1` when `fl == slot_cap`;
+    // if `fl == slot_cap`, byte `(lp + 1) * slot_cap * 3` is already initialized by partition
+    // `lp + 1` or by the final sentinel at `alloc_total * 3`).
+    {
+        let mid_spare = coarse_mid.spare_capacity_mut();
+        for (lp, &fl) in flat_lens.iter().enumerate() {
+            if fl < slot_cap {
+                mid_spare[(lp * slot_cap + fl) * 3].write(0);
+            }
+        }
+        mid_spare[alloc_total * 3].write(0);
+    }
+    let coarse_mid_ptr = SendConstPtr(coarse_mid.as_ptr());
+
     let kp_mask = (1u64 << (2 * kp)) - 1;
 
     // Pass 2: Dispatch ONCE on compile-time `bloom_k_h` (0 indirect jumps!).
@@ -2286,7 +3241,7 @@ fn build_minimizer_typed<P: MinPackedPs>(
                 bloom_sub_mask,
                 &flat_lens,
                 &ov_by_part,
-                &coarse_mid,
+                coarse_mid_ptr,
                 &mut tags,
                 &mut pos_strand,
                 &mut offsets,
@@ -2336,34 +3291,46 @@ fn build_minimizer_typed<P: MinPackedPs>(
 
     let mut kept_entries = 0usize;
     let mut any_dropped = false;
-    let mut total_ov_kmers = 0usize;
+    let mut total_append = 0usize;
     for po in &part_outs {
         kept_entries += po.kept;
         any_dropped |= !po.dropped_r.is_empty();
-        total_ov_kmers += po.ov_kmers.len();
+        if let Some((_, ref tmp_t, _)) = po.append {
+            total_append += tmp_t.len();
+        }
     }
+
+    if total_append > 0 {
+        if tags.len().saturating_add(total_append) > u32::MAX as usize {
+            return Err(GeckoError::InvalidParameter(
+                "minimizer overflow append exceeds 32-bit CSR limit".into(),
+            ));
+        }
+        tags.reserve_exact(total_append);
+        pos_strand_raw.reserve_exact(total_append);
+    }
+
+    // W4-F6: Build OverflowKmerCsr directly from per-partition slices (zero serial merge!).
+    let ov_slices: Vec<&[(u64, u64)]> = part_outs
+        .iter()
+        .filter(|po| !po.ov_kmers.is_empty())
+        .map(|po| po.ov_kmers.as_slice())
+        .collect();
+    let overflow = OverflowKmerCsr::build_from_parts(&ov_slices, use_u32_ps);
 
     let mut dropped_kmer_bm = if any_dropped {
         vec![0u64; seq.len.div_ceil(64)]
     } else {
         Vec::new()
     };
-    let mut all_ov_kmers = Vec::with_capacity(total_ov_kmers);
     let off_stride = sub_buckets + 1;
 
     for po in part_outs {
         for r in po.dropped_r {
             dropped_kmer_bm[r >> 6] |= 1u64 << (r & 63);
         }
-        all_ov_kmers.extend_from_slice(&po.ov_kmers);
         if let Some((lp, tmp_t, tmp_p)) = po.append {
-            let base = tags.len();
-            if base + tmp_t.len() > u32::MAX as usize {
-                return Err(GeckoError::InvalidParameter(
-                    "minimizer overflow append exceeds 32-bit CSR limit".into(),
-                ));
-            }
-            let base_u32 = base as u32;
+            let base_u32 = tags.len() as u32;
             tags.extend_from_slice(&tmp_t);
             pos_strand_raw.extend_from_slice(&tmp_p);
             for slot in &mut offsets[lp * off_stride..(lp + 1) * off_stride] {
@@ -2371,8 +3338,6 @@ fn build_minimizer_typed<P: MinPackedPs>(
             }
         }
     }
-
-    let overflow = OverflowKmerCsr::build(all_ov_kmers, use_u32_ps);
 
     let bloom = if let Some((sb, kh)) = bloom_params {
         Some(BlockedBloom {
@@ -2384,6 +3349,17 @@ fn build_minimizer_typed<P: MinPackedPs>(
     } else {
         None
     };
+
+    let pos_strand = P::into_ps_vec(pos_strand_raw);
+    crate::mem::advise_hugepage(&offsets);
+    crate::mem::advise_hugepage(&tags);
+    if let Some(ref b) = bloom {
+        crate::mem::advise_hugepage(&b.blocks);
+    }
+    match &pos_strand {
+        PosStrandVec::U32(v) => crate::mem::advise_hugepage(v),
+        PosStrandVec::U64(v) => crate::mem::advise_hugepage(v),
+    }
 
     Ok(MinimizerIndex {
         word_length,
@@ -2398,7 +3374,7 @@ fn build_minimizer_typed<P: MinPackedPs>(
         hash_shift,
         offsets,
         tags,
-        pos_strand: P::into_ps_vec(pos_strand_raw),
+        pos_strand,
         bloom,
         overflow,
         dropped_kmer_bm,
@@ -4876,5 +5852,93 @@ mod tests {
         let res_mn = compare_genomes(&q, &r, &cfg_min_tiny, None).unwrap();
         assert_eq!(res_ex.fragments, res_mn.fragments);
         assert_eq!(res_mn.fragments.len(), 2);
+    }
+
+    #[test]
+    fn overflow_kmer_csr_parallel_2level_matches_serial_bit_exact() {
+        let assert_csr_eq = |a: &OverflowKmerCsr, b: &OverflowKmerCsr| {
+            assert_eq!(a.hash_shift, b.hash_shift);
+            assert_eq!(a.kept_entries, b.kept_entries);
+            assert_eq!(a.offsets, b.offsets);
+            assert_eq!(a.tags, b.tags);
+            match (&a.pos_strand, &b.pos_strand) {
+                (PosStrandVec::U32(va), PosStrandVec::U32(vb)) => assert_eq!(va, vb),
+                (PosStrandVec::U64(va), PosStrandVec::U64(vb)) => assert_eq!(va, vb),
+                _ => panic!("mismatched PosStrandVec variants"),
+            }
+            match (&a.bloom, &b.bloom) {
+                (None, None) => {}
+                (Some(ba), Some(bb)) => {
+                    assert_eq!(ba.sub_bits, bb.sub_bits);
+                    assert_eq!(ba.block_shift, bb.block_shift);
+                    assert_eq!(ba.k_h, bb.k_h);
+                    assert_eq!(ba.blocks.len(), bb.blocks.len());
+                    for (xa, xb) in ba.blocks.iter().zip(bb.blocks.iter()) {
+                        assert_eq!(xa.0, xb.0);
+                    }
+                }
+                _ => panic!("mismatched BlockedBloom presence"),
+            }
+        };
+
+        assert!(OverflowKmerCsr::build_from_parts(&[], true).is_none());
+
+        let mut rng = 0xD1B5_4A32_D192_ED03u64;
+        let mut next_u64 = || {
+            rng ^= rng >> 12;
+            rng ^= rng << 25;
+            rng ^= rng >> 27;
+            rng.wrapping_mul(2685821657736338717)
+        };
+
+        // Case 1: Large parallel path (>= 16,384 items) with duplicates across 37 uneven slices,
+        // both u32 and u64 pos_strand (Bloom >= 256 blocks -> parallel Bloom path).
+        for &use_u32 in &[true, false] {
+            let mut raw = Vec::with_capacity(42_000);
+            for i in 0..30_000usize {
+                let kh = fmix64(next_u64());
+                let ps = if use_u32 {
+                    ((i as u64) << 1) | (next_u64() & 1)
+                } else {
+                    (((i as u64) + (1u64 << 33)) << 1) | (next_u64() & 1)
+                };
+                raw.push((kh, ps));
+                if i % 3 == 0 {
+                    raw.push((kh, ps)); // exact duplicate
+                }
+                if i % 15 == 0 {
+                    raw.push((kh, ps ^ 1)); // same kh, different ps
+                }
+            }
+            let mut parts: Vec<Vec<(u64, u64)>> = vec![Vec::new(); 37];
+            for (idx, item) in raw.iter().copied().enumerate() {
+                parts[idx % 37].push(item);
+            }
+            let slices: Vec<&[(u64, u64)]> = parts.iter().map(Vec::as_slice).collect();
+            let par = OverflowKmerCsr::build_from_parts(&slices, use_u32).unwrap();
+            let ser = OverflowKmerCsr::build_serial(raw, use_u32).unwrap();
+            assert_csr_eq(&par, &ser);
+        }
+
+        // Case 2: Heavy dedup shrink (`total >= 16,384` but `kept_entries < 12,800` -> n_blocks < 256
+        // serial Bloom fallback inside parallel builder).
+        let mut base = Vec::with_capacity(3_000);
+        for i in 0..3_000u64 {
+            base.push((fmix64(i * 13 + 7), (i << 1) | (i & 1)));
+        }
+        let mut heavy = Vec::with_capacity(21_000);
+        for _ in 0..7 {
+            heavy.extend_from_slice(&base);
+        }
+        let slices: Vec<&[(u64, u64)]> = heavy.chunks(1_000).collect();
+        let par = OverflowKmerCsr::build_from_parts(&slices, true).unwrap();
+        let ser = OverflowKmerCsr::build_serial(heavy, true).unwrap();
+        assert_csr_eq(&par, &ser);
+
+        // Case 3: Small path (< 16,384).
+        let small: Vec<(u64, u64)> = (0..500u64).map(|i| (fmix64(i), i << 1)).collect();
+        let par = OverflowKmerCsr::build_from_parts(&[small.as_slice()], true).unwrap();
+        let ser = OverflowKmerCsr::build_serial(small, true).unwrap();
+        assert_csr_eq(&par, &ser);
     }
 }

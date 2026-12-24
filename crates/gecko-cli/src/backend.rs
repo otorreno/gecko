@@ -117,7 +117,10 @@ pub fn resolve_backend(
     cache_dir: Option<&Path>,
 ) -> Result<SelectedBackend> {
     let cuda_eligible = cache_dir.is_none() && (8..=32).contains(&config.word_length);
-    let wgpu_eligible = cuda_eligible && config.two_hit_window.is_none();
+    let wgpu_eligible = cuda_eligible
+        && config.two_hit_window.is_none()
+        && config.max_transitions == 0
+        && !config.scoring.has_transition_weight();
     match requested {
         BackendArg::Cpu => Ok(SelectedBackend::Cpu),
         BackendArg::Cuda => {
@@ -144,6 +147,16 @@ pub fn resolve_backend(
             }
             if config.two_hit_window.is_some() {
                 bail!("--two-hit is currently supported on `--backend cpu` and `--backend cuda`");
+            }
+            if config.max_transitions > 0 {
+                bail!(
+                    "--transitions is currently supported on `--backend cpu` and `--backend cuda`"
+                );
+            }
+            if config.scoring.has_transition_weight() {
+                bail!(
+                    "--transition-penalty is currently supported on `--backend cpu` and `--backend cuda`"
+                );
             }
             Ok(SelectedBackend::Wgpu)
         }
@@ -269,6 +282,7 @@ pub fn run_compare_from_paths(
 ///
 /// Used by MetaGECKO so a multi-genome reference database is indexed **once** (on GPU or CPU)
 /// and reused across every streaming read batch and every metagenomic sample.
+#[allow(clippy::enum_variant_names)]
 pub enum PreparedRefSession<'a> {
     #[cfg(feature = "cuda")]
     Cuda {
@@ -355,31 +369,20 @@ impl<'a> PreparedRefSession<'a> {
                         config.memory_budget,
                     )
                 {
-                    let (min_index, rev_ref) = if config.compare_reverse {
-                        let (idx_res, rev) = rayon::join(
-                            || {
-                                gecko_core::minimizer::MinimizerIndex::build(
-                                    reference,
-                                    config.word_length,
-                                    config.freq_limit,
-                                    config.soft_mask,
-                                    forward_only,
-                                )
-                            },
-                            || Some(Box::new(reference.reverse_complement())),
-                        );
-                        (idx_res?, rev)
+                    // Build index first on Main Thread (glibc Arena 0), then compute internally
+                    // parallel `reverse_complement()` after transient radix keys are freed so
+                    // `rev_ref` reuses freed heap space without Rayon worker arena stranding.
+                    let min_index = gecko_core::minimizer::MinimizerIndex::build(
+                        reference,
+                        config.word_length,
+                        config.freq_limit,
+                        config.soft_mask,
+                        forward_only,
+                    )?;
+                    let rev_ref = if config.compare_reverse {
+                        Some(Box::new(reference.reverse_complement()))
                     } else {
-                        (
-                            gecko_core::minimizer::MinimizerIndex::build(
-                                reference,
-                                config.word_length,
-                                config.freq_limit,
-                                config.soft_mask,
-                                forward_only,
-                            )?,
-                            None,
-                        )
+                        None
                     };
                     return Ok(Self::CpuMinimizer {
                         reference,
@@ -398,33 +401,18 @@ impl<'a> PreparedRefSession<'a> {
                     config.compare_reverse,
                     config.memory_budget,
                 ) {
-                    let (ref_index, rev_ref) = if config.compare_reverse {
-                        let (idx_res, rev) = rayon::join(
-                            || {
-                                gecko_core::ref_index::RefIndex::build_with_mask_and_strand(
-                                    reference,
-                                    config.word_length,
-                                    spaced_mask,
-                                    config.freq_limit,
-                                    config.soft_mask,
-                                    forward_only,
-                                )
-                            },
-                            || Some(Box::new(reference.reverse_complement())),
-                        );
-                        (idx_res?, rev)
+                    let ref_index = gecko_core::ref_index::RefIndex::build_with_mask_and_strand(
+                        reference,
+                        config.word_length,
+                        spaced_mask,
+                        config.freq_limit,
+                        config.soft_mask,
+                        forward_only,
+                    )?;
+                    let rev_ref = if config.compare_reverse {
+                        Some(Box::new(reference.reverse_complement()))
                     } else {
-                        (
-                            gecko_core::ref_index::RefIndex::build_with_mask_and_strand(
-                                reference,
-                                config.word_length,
-                                spaced_mask,
-                                config.freq_limit,
-                                config.soft_mask,
-                                forward_only,
-                            )?,
-                            None,
-                        )
+                        None
                     };
                     Ok(Self::CpuInMem {
                         reference,
